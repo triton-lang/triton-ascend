@@ -23,98 +23,124 @@
 #ifndef TRITON_MEMORY_ACCESS_LOWERING_H
 #define TRITON_MEMORY_ACCESS_LOWERING_H
 
-#include "AccessFacts.h"
-#include "Utils/Utils.h"
+#include "../MemoryStages.h"
+#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace mlir::triton::memory_access {
 
-/// Register one entry per TT memory op. Each entry selects a structured
-/// implementation before the general exact-address fallback. Once selected,
-/// an emission error fails conversion. Both paths use the same pointer facts.
+// Integer CAS and floating updates can address the same storage. Snapshot
+// all users of each element width before conversion changes their uses.
+// An isolated fetch can still use the locked block DMA path.
+struct AtomicFacts {
+  unsigned gpuUpdates = 0;
+  bool needsReadback = false;
+  bool hasGpuUnsignedExtremum = false;
+  bool needsSingleAiv = false;
+
+  bool needsSharedProtocol() const {
+    return hasGpuUnsignedExtremum || (gpuUpdates > 1 && needsReadback);
+  }
+};
+
+using AtomicGroups = DenseMap<std::pair<Operation *, unsigned>, AtomicFacts>;
+/// Collect source atomic dependencies and set the MIX core ratio if required.
+LogicalResult prepareAtomicGroups(ModuleOp module, AccessTarget target,
+                                  AtomicGroups &groups);
+bool hasDmaAtomic(triton::AtomicRMWOp op);
+
+/// The complete source write graph is needed only for these dependencies.
 void populateAccessPatterns(RewritePatternSet &patterns,
-                            const TypeConverter &typeConverter,
-                            const AccessFacts &facts, bool compileOn91095,
-                            triton::ascend::CompileMode compileMode,
-                            bool singleAiv);
+                            ptr::PtrAnalysis &analysis,
+                            const DenseSet<Operation *> &volatileLoads,
+                            const AtomicGroups &groups, AccessTarget target);
 
-/// Lower Ascend indirect, strided, gather/scatter and indexed memory helpers.
-void populateAscendMemoryOpPatterns(RewritePatternSet &patterns,
-                                    const MemoryPointerInfos &infos);
-
-// A non-owning view of one access in the pre-conversion snapshot. The
-// rectangle alone can describe a block only if no residual mask remains.
-struct Access {
-  const ptr::PtrInfo &info;
+struct AccessInfo {
+  ptr::PtrInfo info;
+  MaskDecomposition mask;
   RankedTensorType tile;
-  const MaskState *bounds;
-  Value residual;
-  ArrayRef<bool> invariantAxes;
+
+  const MaskState *bounds() const {
+    return mask.bounds ? &*mask.bounds : nullptr;
+  }
 
   bool isStructured() const {
     return info.hasScalarBase() && info.offsets.hasStructuredForm();
   }
 
-  bool canUseBlock() const;
+  bool canCopyWhole() const;
 };
+
+struct LaneAddress;
+FailureOr<Value> emitLoadLane(LoadOp op, LaneAddress addr,
+                              ConversionPatternRewriter &rw);
+LogicalResult emitStoreLane(StoreOp op, Value value, LaneAddress addr,
+                            Value buffer, ConversionPatternRewriter &rw);
+Value loadPadding(LoadOp op, Type element, ConversionPatternRewriter &rw);
 
 enum class MatrixLoad { Rows, DynamicPitch, DynamicInner, Gather };
 
 Value initializeLoadBuffer(Value buffer, Value other, Location loc,
                            ConversionPatternRewriter &rewriter,
                            bool partialCopy = false);
-LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
-                                const AccessFacts &facts, const Access &access,
-                                bool parallelRows,
-                                ConversionPatternRewriter &rw);
+Value copyTileToTensor(Value source, RankedTensorType tile, Location loc,
+                       ConversionPatternRewriter &rw);
 FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
-                                const AccessFacts &facts, const Access &access,
-                                MatrixLoad plan, int64_t run, bool regBase,
+                                ptr::PtrAnalysis &analysis,
+                                const AccessInfo &access, MatrixLoad plan,
+                                int64_t run, bool regBase,
                                 ConversionPatternRewriter &rw);
-LogicalResult emitUniformLoad(LoadOp op, LoadOp::Adaptor adaptor,
-                              const AccessFacts &facts, const Access &access,
-                              bool templates, ConversionPatternRewriter &rw);
 LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
-                                    const AccessFacts &facts,
-                                    const Access &access,
+                                    ptr::PtrAnalysis &analysis,
+                                    const AccessInfo &access,
                                     ConversionPatternRewriter &rw);
 LogicalResult emitPitchedStore(StoreOp op, StoreOp::Adaptor adaptor,
-                               const AccessFacts &facts, const Access &access,
+                               ptr::PtrAnalysis &analysis,
+                               const AccessInfo &access, AccessTarget target,
                                ConversionPatternRewriter &rw);
 
 /// Emit a view-based access selected by LowerAccess. The rectangle contains
 /// source SSA values and must be remapped before use.
 LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
-                            const MemoryPointerInfos &pointerInfos,
-                            const MaskState *rectangle, bool tryDeinterleave,
+                            ptr::PtrAnalysis &analysis,
+                            const AccessInfo &access, AccessTarget target,
                             ConversionPatternRewriter &rewriter);
+void storeToView(Value value, Value destination, Location loc,
+                 ConversionPatternRewriter &rw);
 LogicalResult emitBlockStore(triton::StoreOp op,
                              triton::StoreOp::Adaptor adaptor,
-                             const MemoryPointerInfos &pointerInfos,
-                             const MaskState *rectangle,
+                             ptr::PtrAnalysis &analysis,
+                             const AccessInfo &access, AccessTarget target,
                              ConversionPatternRewriter &rewriter);
 LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
                                  triton::AtomicRMWOp::Adaptor adaptor,
-                                 const MemoryPointerInfos &pointerInfos,
-                                 const MaskState *rectangle,
+                                 ptr::PtrAnalysis &analysis,
+                                 const MaskState *rectangle, bool regBase,
+                                 bool shareLock,
                                  ConversionPatternRewriter &rewriter);
 LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
                                  triton::AtomicCASOp::Adaptor adaptor,
-                                 const MemoryPointerInfos &pointerInfos,
+                                 ptr::PtrAnalysis &analysis,
                                  ConversionPatternRewriter &rewriter);
-
-/// True when a GM DMA store can perform this update in hardware.
-bool hasDmaAtomic(triton::AtomicRMWOp op);
 
 template <typename Op>
 LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
                              const ptr::PtrInfo &info,
                              ConversionPatternRewriter &rw);
 
+/// Enter a no-result VECTOR scope inside an existing insertion guard.
+/// Any value needed outside must first be written to its result buffer.
+void enterAtomicVectorScope(Location loc, ConversionPatternRewriter &rw);
+
 /// The view names one active GM element. The returned scalar is the value
 /// observed by that update when the caller consumes the atomic result.
+Value emitLockedScalarRMW(AtomicRMWOp op, Value value, Value view,
+                          ConversionPatternRewriter &rw);
 FailureOr<Value> emitAtomicLane(AtomicRMWOp op, Value value, Value view,
-                                bool templates, ConversionPatternRewriter &rw);
+                                bool templates, bool forceCas,
+                                ConversionPatternRewriter &rw);
 FailureOr<Value> emitAtomicLane(AtomicCASOp op, Value value, Value compare,
                                 Value view, bool templates,
                                 ConversionPatternRewriter &rw);

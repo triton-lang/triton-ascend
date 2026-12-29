@@ -1,10 +1,18 @@
+// RUN: triton-opt %s --triton-decompose-pointers --verify-each | FileCheck %s --check-prefix=DECOMP
 // RUN: triton-opt %s --triton-decompose-pointers --triton-optimize-memory-access --verify-each | FileCheck %s
 
 // The stride changes on each iteration. A fully structured recurrence only
 // needs the scalar origin and stride, even with a nonuniform increment.
+// DECOMP-LABEL: tt.func public @varying_stride
+// DECOMP: scf.for {{.*}} iter_args({{.*}}) -> (index, index)
+// DECOMP: scf.yield {{.*}} : index, index
+// DECOMP: tt.load
 // CHECK-LABEL: tt.func public @varying_stride
-// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (index, index)
-// CHECK: scf.yield {{.*}} : index, index
+// CHECK: %[[ONE:.*]] = arith.constant 1 : index
+// CHECK: %[[FINAL:.*]] = scf.for {{.*}} iter_args(%[[P:[^ ]+]] = %[[ONE]]) -> (index)
+// CHECK: %[[INC:.*]] = arith.addi %[[P]], %[[ONE]] : index
+// CHECK: scf.yield %[[INC]] : index
+// CHECK: arith.index_cast %[[FINAL]] : index to i64
 // CHECK: tt.load
 tt.func public @varying_stride(%src: !tt.ptr<f32>, %n: index) -> tensor<16xf32> {
   %c0 = arith.constant 0 : index

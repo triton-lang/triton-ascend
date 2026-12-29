@@ -1,13 +1,25 @@
+// RUN: triton-opt %s '--triton-optimize-memory-access=compile-on-910-95=true compile-mode=simd' --verify-each | FileCheck %s --check-prefixes=OPT,OSIMD --implicit-check-not=scf.for --implicit-check-not=tensor.insert_slice --implicit-check-not=memref.copy
+// RUN: triton-opt %s '--triton-optimize-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefixes=OPT,OTEMPLATE --implicit-check-not=scf.for --implicit-check-not=tensor.insert_slice --implicit-check-not=memref.copy
 // RUN: triton-opt %s --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,BUFFER,SIMD --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
 // RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd' --bubble-up-operation --triton-to-linalg=compile-on-910-95=true --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE,SIMD
 // RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg=compile-on-910-95=true --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE,TEMPLATE
 
-// Both load paths must use the memref materialized from public pointer facts.
-// Adjacent complementary reads cover the entire widened transfer.
+// Both slices must come from the same transfer.
+// OPT-LABEL: tt.func public @unmasked_pair(
+// OPT-NOT: tt.load
+// OPT: %[[WIDE:.*]] = tt.load {{.*}} : tensor<32x!tt.ptr<f32>>
+// OPT: tensor.extract_slice %[[WIDE]][0] [16] [2]
+// OPT: tensor.extract_slice %[[WIDE]][1] [16] [2]
+// OPT-NOT: tt.load
+// OPT: tt.return
 // CHECK-LABEL: func.func @unmasked_pair
-// CHECK: memref.reinterpret_cast {{.*}} to offset: [64], sizes: [32], strides: [1]
-// CHECK: tensor.extract_slice {{.*}}[0] [16] [2]
-// CHECK: tensor.extract_slice {{.*}}[1] [16] [2]
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast {{.*}} to offset: [64], sizes: [32], strides: [1]
+// CHECK: memref.copy %[[VIEW]], %[[TMP:[a-zA-Z0-9_]+]]
+// CHECK: %[[LOADED:.*]] = bufferization.to_tensor %[[TMP]]
+// CHECK: tensor.extract_slice %[[LOADED]][0] [16] [2]
+// CHECK-NOT: memref.copy
+// CHECK: tensor.extract_slice %[[LOADED]][1] [16] [2]
+// CHECK-NOT: memref.copy
 // CHECK: return
 module {
   tt.func public @unmasked_pair(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
@@ -33,6 +45,12 @@ module {
 
   // The shifted pair still covers 32 contiguous elements. The two
   // outputs select alternating lanes of that one transfer.
+  // OPT-LABEL: tt.func public @shifted_pair(
+  // OPT: %[[SHIFT:.*]] = tt.load {{.*}} : tensor<32x!tt.ptr<f32>>
+  // OPT: tensor.extract_slice %[[SHIFT]][0] [16] [2]
+  // OPT: tensor.extract_slice %[[SHIFT]][1] [16] [2]
+  // OPT-NOT: tt.load
+  // OPT: tt.return
   // CHECK-LABEL: func.func @shifted_pair
   // CHECK-NOT: scf.for
   // CHECK: %[[PAIR:.*]] = memref.reinterpret_cast {{.*}} sizes: [32], strides: [1]
@@ -99,15 +117,23 @@ module {
 
   // A data-dependent row base still allows one contiguous read per row
   // when both complementary loads are present.
+  // OPT-LABEL: tt.func public @discrete_pair(
+  // OPT: tt.load {{.*}} : tensor<4x!tt.ptr<i32>>
+  // OPT-NOT: tt.load
+  // OPT: %[[TILE_LOAD:.*]] = tt.load {{.*}} : tensor<4x16x!tt.ptr<f32>>
+  // OPT: tensor.extract_slice %[[TILE_LOAD]][0, 0] [4, 8] [1, 2]
+  // OPT: tensor.extract_slice %[[TILE_LOAD]][0, 1] [4, 8] [1, 2]
+  // OPT-NOT: tt.load
+  // OPT: tt.return
   // CHECK-LABEL: func.func @discrete_pair
   // CHECK: %[[IDS:.*]] = bufferization.to_tensor {{.*}} : memref<4xi32>
   // CHECK: %[[TILE:.*]] = memref.alloc() : memref<4x16xf32>
   // CHECK: scf.for %[[R:.*]] = %c0 to %c4 step %c1
-  // CHECK: %[[ROW_DST:.*]] = memref.subview %[[TILE]][%[[R]], 0] [1, 16]
   // CHECK: %[[ROW:.*]] = tensor.extract %[[IDS]][%[[R]]]
   // CHECK: %[[ROWOFF:.*]] = arith.muli %[[ROW]], %c24_i32 : i32
   // CHECK: %[[OFF:.*]] = arith.index_cast %[[ROWOFF]] : i32 to index
   // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFF]]], sizes: [16], strides: [1]
+  // CHECK: %[[ROW_DST:.*]] = memref.subview %[[TILE]][%[[R]], 0] [1, 16]
   // CHECK: memref.copy %[[SRC]], %[[ROW_DST]]
   // BUFFER-NEXT: } {ExtractedLoadOrStore}
   // REGBASE-NEXT: } {ExtractedLoadOrStore, hivm.parallel_loop}
@@ -157,6 +183,14 @@ module {
 
   // The two loads cover only 16 bytes per row. Keep the indirect reads
   // when the widened destination rows would share a UB block.
+  // OPT-LABEL: tt.func public @short_pair(
+  // OSIMD: %[[SHORT:.*]] = tt.load {{.*}} : tensor<4x4x!tt.ptr<f32>>
+  // OSIMD: tensor.extract_slice %[[SHORT]][0, 0] [4, 2] [1, 2]
+  // OSIMD: tensor.extract_slice %[[SHORT]][0, 1] [4, 2] [1, 2]
+  // OTEMPLATE-COUNT-2: tt.load {{.*}} : tensor<4x2x!tt.ptr<f32>>
+  // OTEMPLATE-NOT: tensor.extract_slice
+  // OPT-NOT: tt.load
+  // OPT: tt.return
   // CHECK-LABEL: func.func @short_pair
   // SIMD: } {ExtractedLoadOrStore}
   // TEMPLATE-NOT: scf.for

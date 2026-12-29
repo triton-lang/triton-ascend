@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --split-input-file %s | FileCheck %s --implicit-check-not='scf.{{(for|while|condition|yield).*}}!tt.ptr'
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --split-input-file %s | FileCheck %s --implicit-check-not='scf.{{(for|while|condition|yield).*}}!tt.ptr'
 
 // CHECK-LABEL: tt.func public @test_kernel(
 // CHECK: scf.for {{.*}} -> (tensor<128xi32>, index, index)

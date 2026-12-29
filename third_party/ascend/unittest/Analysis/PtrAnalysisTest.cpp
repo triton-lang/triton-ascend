@@ -101,6 +101,36 @@ TEST(PtrAnalysis, UnsupportedInputTypesEmitErrors) {
   EXPECT_TRUE(failed(analysis.setInfo(func.getArgument(3), wideBinding)));
 }
 
+TEST(PtrAnalysis, TakeResultsKeepsOnlyRequestedCachedValues) {
+  MLIRContext context;
+  context.loadDialect<arith::ArithDialect, triton::TritonDialect>();
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module { tt.func @snapshot(%ptr: !tt.ptr<f32>, %i: i32, %unused: i32) {
+      %p = tt.addptr %ptr, %i : !tt.ptr<f32>, i32
+      tt.return
+    } }
+  )mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto func = *module->getOps<triton::FuncOp>().begin();
+  Value ptr = func.getBody().front().front().getResult(0);
+  OpBuilder builder(&context);
+  PtrAnalysis analysis(builder);
+  auto info = analysis.analyze(ptr);
+  ASSERT_TRUE(succeeded(info));
+  ASSERT_TRUE(analysis.findCached(func.getArgument(1)));
+  auto results =
+      std::move(analysis).takeResults({ptr, func.getArgument(2), ptr});
+  ASSERT_EQ(results.size(), 1u);
+  auto found = results.find(ptr);
+  ASSERT_NE(found, results.end());
+  EXPECT_EQ(found->second.base, func.getArgument(0));
+  EXPECT_EQ(found->second.offsets.fullOffsets, info->offsets.fullOffsets);
+  EXPECT_TRUE(found->second.offsets.hasStructuredForm());
+  EXPECT_FALSE(analysis.findCached(ptr));
+  EXPECT_FALSE(analysis.findCached(func.getArgument(1)));
+}
+
 TEST(PtrAnalysis, MakeRangeKeepsSignedOrigins) {
   MLIRContext context;
   context.loadDialect<arith::ArithDialect, triton::TritonDialect>();

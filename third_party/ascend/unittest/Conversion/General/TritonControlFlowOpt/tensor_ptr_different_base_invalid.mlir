@@ -1,7 +1,7 @@
 // RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not='!tt.ptr' --implicit-check-not=tt.load
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not='!tt.ptr' --implicit-check-not=tt.load
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not='!tt.ptr' --implicit-check-not=tt.load
+// RUN: triton-opt --triton-control-flow-opt '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not='!tt.ptr' --implicit-check-not=tt.load
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @if_tensor_ptr_different_base(

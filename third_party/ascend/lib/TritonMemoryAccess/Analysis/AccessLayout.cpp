@@ -21,6 +21,7 @@
  */
 
 #include "TritonMemoryAccess/Analysis/AccessLayout.h"
+#include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -30,16 +31,16 @@
 
 namespace mlir::triton::memory_access {
 
-// A block store must cover distinct addresses. Sort strides so permutations
-// are accepted too. The occupied span includes gaps and can exceed numel.
-bool hasDisjointLanes(const ptr::OffsetInfo &offsets) {
+// Sort strides to accept permutations. The span includes gaps between lanes.
+bool hasDisjointLanes(ArrayRef<int64_t> shape, ArrayRef<OpFoldResult> strides,
+                      int64_t laneWidth) {
   SmallVector<std::pair<int64_t, int64_t>> axes;
-  for (auto [axis, size] : llvm::zip_equal(offsets.axes, offsets.getShape())) {
+  for (auto [step, size] : llvm::zip_equal(strides, shape)) {
     if (size == 1)
       continue;
-    if (!axis.stride)
+    if (!step)
       return false;
-    auto stride = getConstantIntValue(axis.stride);
+    auto stride = getConstantIntValue(step);
     if (!stride || *stride == 0 ||
         *stride == std::numeric_limits<int64_t>::min() ||
         ShapedType::isDynamic(size))
@@ -47,7 +48,8 @@ bool hasDisjointLanes(const ptr::OffsetInfo &offsets) {
     axes.emplace_back(std::abs(*stride), size);
   }
   llvm::sort(axes);
-  int64_t span = 1;
+  assert(laneWidth > 0 && "expected a positive lane width");
+  int64_t span = laneWidth;
   for (auto [stride, size] : axes) {
     int64_t delta;
     if (stride < span || llvm::MulOverflow(stride, size - 1, delta) ||
@@ -55,6 +57,32 @@ bool hasDisjointLanes(const ptr::OffsetInfo &offsets) {
       return false;
   }
   return true;
+}
+
+bool hasDisjointLanes(const ptr::OffsetInfo &offsets, int64_t laneWidth) {
+  return hasDisjointLanes(offsets.getShape(), ptr::detail::axisStrides(offsets),
+                          laneWidth);
+}
+
+uint64_t getContiguousBytes(const ptr::OffsetInfo &offsets, Type element,
+                            int64_t innerRun) {
+  // A sub-axis ends at the digit boundary. Otherwise the contiguous suffix
+  // can include complete preceding axes, regardless of the emitted loop nest.
+  int64_t elements = innerRun;
+  if (innerRun == offsets.getShape().back()) {
+    for (int i = static_cast<int>(offsets.axes.size()) - 2; i >= 0; --i) {
+      int64_t size = offsets.getShape()[i];
+      if (size == 1)
+        continue;
+      if (size < 1 || !offsets.axes[i].stride ||
+          !isConstantIntValue(offsets.axes[i].stride, elements))
+        break;
+      if (llvm::MulOverflow(elements, size, elements))
+        return std::numeric_limits<uint64_t>::max();
+    }
+  }
+  return llvm::SaturatingMultiply<uint64_t>(
+      elements, llvm::divideCeil(element.getIntOrFloatBitWidth(), 8u));
 }
 
 int64_t getContiguousElements(const ptr::OffsetInfo &offsets,
@@ -88,8 +116,8 @@ SmallVector<int32_t> getMemoryAccessPermutation(const ptr::PtrInfo &pointer) {
     return order == identity ? SmallVector<int32_t>{} : order;
   }
   for (auto [axis, info] : llvm::enumerate(offsets.axes)) {
-    // Mixed-radix axes need a reshape in addition to permutation. Preserve
-    // their original form for the access lowerer's contiguous-subaxis path.
+    // Mixed-radix axes need a change of shape, handled separately
+    // from rank-preserving permutations.
     if (info.kind == ptr::AxisKind::Unknown && !info.subAxes.empty())
       return {};
     // Repeated lanes are handled by MemoryShape, which also checks mask/value

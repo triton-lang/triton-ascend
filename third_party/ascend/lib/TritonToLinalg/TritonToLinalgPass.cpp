@@ -377,6 +377,8 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
   if (existDot) {
     // mix also works for pure cube kernel by using the same MAGIC_ELF keyword
     kernelMixMode = "mix";
+    if (auto ratio = func->getAttr("hivm.core_ratio"))
+      funcFunc->setAttr("hivm.core_ratio", ratio);
   }
   // Set mix_mode in the func attrs so that the backend could know
   // the mix_mode by parse the func attrs.
@@ -673,7 +675,6 @@ void TritonToLinalgPass::runOnOperation() {
 
   compileOn91095Flag = compileOn91095;
   bool hasCubeOps = FunctionConverter::requiresCube(moduleOp);
-  existDotFlag = hasCubeOps;
   bool hasSimtOps = FunctionConverter::requiresSimt(moduleOp);
   if (failed(FunctionConverter::inlineDeviceCalls(moduleOp)) ||
       failed(addProgramInfo(moduleOp, globalKernel)) ||

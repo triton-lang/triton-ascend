@@ -21,69 +21,42 @@
  */
 
 #include "ascend/include/Utils/InterleaveOptimization.h"
-#include "ascend/include/Utils/Utils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
-#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/IRMapping.h"
-#include "mlir/IR/OpDefinition.h"
-#include "mlir/IR/OperationSupport.h"
-#include "mlir/IR/SymbolTable.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
-#include "mlir/Support/LogicalResult.h"
-
-#include "mlir/IR/Operation.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Support/Debug.h"
 #include <cassert>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <utility>
 
 namespace mlir {
 namespace triton {
-// For origin MemRefType of ReinterpretCastOp under interleave state, here wanna
-// adjust its shape info by expanding last dimension double.
-static MemRefType expandInterleaveMemRefType(
-    MemRefType originType,
-    std::optional<OpFoldResult> castOffset = std::nullopt) {
-  // Double the last dimension shape
+namespace {
+enum class IndexMode { Even, Odd };
+
+// Both lanes use the same allocation. Keep its memory space and the outer
+// pitches, and use the normalized offset of the first element in the pair.
+static MemRefType expandInterleaveMemRefType(MemRefType originType,
+                                             OpFoldResult castOffset) {
   SmallVector<int64_t> shape(originType.getShape());
-  shape.back() = shape.back() * 2;
-
-  // Adjuest layout attribute
-  StridedLayoutAttr originLayout =
-      llvm::dyn_cast<StridedLayoutAttr>(originType.getLayout());
-  // If offset is static, just reset it to 0.
-  auto offset = originLayout.getOffset() == ShapedType::kDynamic
-                    ? originLayout.getOffset()
-                    : 0;
-  // A reinterpret_cast result type must agree with its offset operand.  The
-  // original interleaved view can carry layout offset 0 while the normalized
-  // base is a non-zero static offset, so use the new cast offset whenever it
-  // is available.
-  if (castOffset) {
-    if (auto staticOffset = getConstantIntValue(*castOffset))
-      offset = staticOffset.value();
-    else
-      offset = ShapedType::kDynamic;
-  }
-  // Set last dimension stride to 1
-  SmallVector<int64_t> stride(originLayout.getStrides());
-  stride.back() = 1;
-
-  return MemRefType::get(
-      shape, originType.getElementType(),
-      StridedLayoutAttr::get(originType.getContext(), offset, stride));
+  shape.back() *= 2;
+  auto strides = originType.getStridesAndOffset().first;
+  strides.back() = 1;
+  // An SSA offset stays dynamic in the type, including a negative constant.
+  int64_t offset = isa<Attribute>(castOffset) ? *getConstantIntValue(castOffset)
+                                              : ShapedType::kDynamic;
+  auto layout =
+      StridedLayoutAttr::get(originType.getContext(), offset, strides);
+  return MemRefType::get(shape, originType.getElementType(), layout,
+                         originType.getMemorySpace());
 }
 
 // The last dimension of an interleaved view has stride 2.  The address can be
@@ -95,10 +68,10 @@ static MemRefType expandInterleaveMemRefType(
 // a constant such as the RoPE region offset (+64) is part of the base, not an
 // odd-lane marker.  Keep the analysis side-effect free so callers can safely
 // return failure and use the normal lowering path.
-struct DeinterleaveOffsetInfo {
+struct InterleaveOffsetInfo {
   SmallVector<Value> baseTerms;
   int64_t baseConstant = 0;
-  IndexMode indexMode = IndexMode::EVEN_MODE;
+  IndexMode indexMode = IndexMode::Even;
   // Reuse the original SSA base whenever the outermost +1 unambiguously
   // selects the odd lane. This preserves the existing offset def-use chain
   // instead of recreating an equivalent arithmetic expression during type
@@ -114,9 +87,9 @@ static bool addStaticOffset(int64_t offset, int64_t &sum) {
   return true;
 }
 
-static bool collectDeinterleaveOffsetTerms(OpFoldResult offset,
-                                           SmallVectorImpl<Value> &baseTerms,
-                                           int64_t &staticOffset) {
+static bool collectInterleaveOffsetTerms(OpFoldResult offset,
+                                         SmallVectorImpl<Value> &baseTerms,
+                                         int64_t &staticOffset) {
   if (auto constant = getConstantIntValue(offset))
     return addStaticOffset(constant.value(), staticOffset);
 
@@ -125,10 +98,10 @@ static bool collectDeinterleaveOffsetTerms(OpFoldResult offset,
     return false;
 
   if (auto addOp = value.getDefiningOp<arith::AddIOp>()) {
-    return collectDeinterleaveOffsetTerms(addOp.getLhs(), baseTerms,
-                                          staticOffset) &&
-           collectDeinterleaveOffsetTerms(addOp.getRhs(), baseTerms,
-                                          staticOffset);
+    return collectInterleaveOffsetTerms(addOp.getLhs(), baseTerms,
+                                        staticOffset) &&
+           collectInterleaveOffsetTerms(addOp.getRhs(), baseTerms,
+                                        staticOffset);
   }
 
   // The expression below this value is an opaque base term.  Do not recurse
@@ -138,12 +111,12 @@ static bool collectDeinterleaveOffsetTerms(OpFoldResult offset,
   return true;
 }
 
-static FailureOr<DeinterleaveOffsetInfo>
-normalizeDeinterleaveOffset(OpFoldResult originOffset) {
-  DeinterleaveOffsetInfo result;
+static FailureOr<InterleaveOffsetInfo>
+normalizeInterleaveOffset(OpFoldResult originOffset) {
+  InterleaveOffsetInfo result;
   int64_t staticOffset = 0;
-  if (!collectDeinterleaveOffsetTerms(originOffset, result.baseTerms,
-                                      staticOffset))
+  if (!collectInterleaveOffsetTerms(originOffset, result.baseTerms,
+                                    staticOffset))
     return failure();
 
   for (Value term : result.baseTerms) {
@@ -152,17 +125,16 @@ normalizeDeinterleaveOffset(OpFoldResult originOffset) {
   }
 
   // Keep the base pair-aligned relative to the original view.  This also
-  // supports folded constants, e.g. +65 becomes base +64 and ODD_MODE.
+  // handles folded offsets such as +65 (base +64, odd lane).
   int64_t laneOffset = staticOffset % 2;
   if (laneOffset < 0)
     laneOffset += 2;
   result.baseConstant = staticOffset - laneOffset;
-  result.indexMode =
-      laneOffset == 0 ? IndexMode::EVEN_MODE : IndexMode::ODD_MODE;
+  result.indexMode = laneOffset == 0 ? IndexMode::Even : IndexMode::Odd;
 
   if (auto value = llvm::dyn_cast<Value>(originOffset)) {
     Value base = value;
-    if (result.indexMode == IndexMode::ODD_MODE) {
+    if (result.indexMode == IndexMode::Odd) {
       auto addOp = value.getDefiningOp<arith::AddIOp>();
       if (addOp) {
         if (auto lhsConstant = getConstantIntValue(addOp.getLhs());
@@ -182,8 +154,8 @@ normalizeDeinterleaveOffset(OpFoldResult originOffset) {
   return result;
 }
 
-static bool hasEquivalentDeinterleaveBase(const DeinterleaveOffsetInfo &lhs,
-                                          const DeinterleaveOffsetInfo &rhs) {
+static bool hasEquivalentInterleaveBase(const InterleaveOffsetInfo &lhs,
+                                        const InterleaveOffsetInfo &rhs) {
   if (lhs.baseConstant != rhs.baseConstant ||
       lhs.baseTerms.size() != rhs.baseTerms.size())
     return false;
@@ -207,12 +179,19 @@ static bool hasEquivalentDeinterleaveBase(const DeinterleaveOffsetInfo &lhs,
 }
 
 static OpFoldResult
-materializeDeinterleaveBaseOffset(const DeinterleaveOffsetInfo &offsetInfo,
-                                  OpBuilder &builder, Location loc) {
+materializeInterleaveBaseOffset(const InterleaveOffsetInfo &offsetInfo,
+                                OpBuilder &builder, Location loc) {
   if (offsetInfo.materializedBaseOffset)
     return *offsetInfo.materializedBaseOffset;
-  if (offsetInfo.baseTerms.empty())
+  if (offsetInfo.baseTerms.empty()) {
+    // Match MemoryView: a pointer into an allocation may reach earlier
+    // elements, but reinterpret_cast rejects a negative static offset.
+    if (offsetInfo.baseConstant < 0)
+      return builder
+          .create<arith::ConstantIndexOp>(loc, offsetInfo.baseConstant)
+          .getResult();
     return builder.getIndexAttr(offsetInfo.baseConstant);
+  }
 
   Value base = offsetInfo.baseTerms.front();
   for (Value term : llvm::drop_begin(offsetInfo.baseTerms))
@@ -226,291 +205,7 @@ materializeDeinterleaveBaseOffset(const DeinterleaveOffsetInfo &offsetInfo,
   return base;
 }
 
-FailureOr<InterleavedLoadView>
-expandInterleavedLoadView(Value ptr, Location loc, OpBuilder &builder) {
-  auto cast = ptr.getDefiningOp<memref::ReinterpretCastOp>();
-  if (!cast)
-    return failure();
-
-  auto offset = cast.getConstifiedMixedOffset();
-  auto sizes = cast.getConstifiedMixedSizes();
-  auto strides = cast.getConstifiedMixedStrides();
-  auto width = getConstantIntValue(sizes.back());
-  if (!width)
-    return failure();
-  sizes.back() = builder.getIndexAttr(*width * 2);
-  strides.back() = builder.getIndexAttr(1);
-
-  auto info = normalizeDeinterleaveOffset(offset);
-  if (failed(info))
-    return failure();
-  auto base = materializeDeinterleaveBaseOffset(*info, builder, loc);
-  auto type = expandInterleaveMemRefType(cast.getType(), base);
-  auto view = builder.create<memref::ReinterpretCastOp>(
-      loc, type, cast.getViewSource(), base, sizes, strides);
-  return InterleavedLoadView{view, info->indexMode};
-}
-
-namespace {
-struct DiscreteDeinterleaveGather {
-  scf::ForOp loop;
-  memref::AllocOp buffer;
-  bufferization::ToTensorOp tensor;
-  int64_t parity;
-};
-
-// Moving the lane extraction out of the loop removes the per-iteration
-// scratch buffer. Each iteration then writes a disjoint row of the wide tile,
-// so the parallel hint is valid without suppressing a scratch-buffer hazard.
-static FailureOr<DiscreteDeinterleaveGather>
-hoistDiscreteDeinterleave(bufferization::MaterializeInDestinationOp write,
-                          IRRewriter &rewriter) {
-  auto loop = dyn_cast<scf::ForOp>(write->getParentOp());
-  auto row = write.getDest().getDefiningOp<memref::SubViewOp>();
-  auto slice = write.getSource().getDefiningOp<tensor::ExtractSliceOp>();
-  if (!loop || !loop->hasAttr("ExtractedLoadOrStore") ||
-      loop.getNumResults() != 0 || !row || !slice || !slice->hasOneUse())
-    return failure();
-  auto full = row.getSource().getDefiningOp<memref::AllocOp>();
-  auto tensor = slice.getSource().getDefiningOp<bufferization::ToTensorOp>();
-  if (!full || !tensor || !tensor->hasOneUse() ||
-      full->getBlock() != loop->getBlock())
-    return failure();
-  auto scratch = tensor->getOperand(0).getDefiningOp<memref::AllocOp>();
-  if (!scratch || scratch->getParentOp() != loop ||
-      row->getParentOp() != loop || tensor->getParentOp() != loop ||
-      slice->getParentOp() != loop)
-    return failure();
-  auto fullType = full.getType();
-  auto rowType = row.getType();
-  auto scratchType = scratch.getType();
-  int64_t rank = fullType.getRank();
-  if (rank < 2 || !fullType.hasStaticShape() || !rowType.hasStaticShape() ||
-      !scratchType.hasStaticShape() || rowType.getRank() != rank ||
-      scratchType.getRank() != rank || !fullType.getLayout().isIdentity() ||
-      rowType.getElementType() != scratchType.getElementType())
-    return failure();
-  auto offsets = row.getMixedOffsets();
-  auto step = getConstantIntValue(loop.getStep());
-  if (!step || *step <= 0 || rowType.getDimSize(0) != *step ||
-      offsets.front().dyn_cast<Value>() != loop.getInductionVar())
-    return failure();
-  int64_t parity = slice.getStaticOffsets().back();
-  if (parity != 0 && parity != 1)
-    return failure();
-  for (int64_t dim = 0; dim < rank; ++dim) {
-    bool last = dim == rank - 1;
-    if (row.getStaticStrides()[dim] != 1 ||
-        (dim != 0 && (!isConstantIntValue(offsets[dim], 0) ||
-                      rowType.getDimSize(dim) != fullType.getDimSize(dim))) ||
-        scratchType.getDimSize(dim) !=
-            rowType.getDimSize(dim) * (last ? 2 : 1) ||
-        slice.getStaticOffsets()[dim] != (last ? parity : 0) ||
-        slice.getStaticSizes()[dim] != rowType.getDimSize(dim) ||
-        slice.getStaticStrides()[dim] != (last ? 2 : 1))
-      return failure();
-  }
-  bufferization::ToTensorOp fullTensor;
-  for (Operation *user : full->getUsers()) {
-    if (user == row)
-      continue;
-    auto candidate = dyn_cast<bufferization::ToTensorOp>(user);
-    if (!candidate || fullTensor || user->getBlock() != loop->getBlock() ||
-        !loop->isBeforeInBlock(user))
-      return failure();
-    fullTensor = candidate;
-  }
-  if (!fullTensor || !row->hasOneUse())
-    return failure();
-
-  SmallVector<memref::SubViewOp> maskedViews;
-  SmallVector<linalg::FillOp> fills;
-  memref::CopyOp copy;
-  auto collectCopy = [&](Value target) {
-    for (Operation *user : target.getUsers()) {
-      if (auto candidate = dyn_cast<memref::CopyOp>(user)) {
-        if (copy || candidate.getTarget() != target)
-          return false;
-        copy = candidate;
-      } else {
-        return false;
-      }
-    }
-    return true;
-  };
-  for (Operation *user : scratch->getUsers()) {
-    if (user == tensor)
-      continue;
-    if (auto view = dyn_cast<memref::SubViewOp>(user)) {
-      if (!collectCopy(view))
-        return failure();
-      maskedViews.push_back(view);
-    } else if (auto fill = dyn_cast<linalg::FillOp>(user)) {
-      if (fill.getOutputs().size() != 1 || fill.getOutputs()[0] != scratch)
-        return failure();
-      fills.push_back(fill);
-    } else if (auto candidate = dyn_cast<memref::CopyOp>(user)) {
-      if (copy || candidate.getTarget() != scratch)
-        return failure();
-      copy = candidate;
-    } else {
-      return failure();
-    }
-  }
-  if (!copy)
-    return failure();
-  // Only generated copies/fills may write memory in this row loop.
-  bool supported = true;
-  loop.getBody()->walk([&](Operation *op) {
-    if (op == write || op == scratch || op == copy ||
-        llvm::is_contained(fills, dyn_cast<linalg::FillOp>(op)) ||
-        isa<scf::IfOp, scf::YieldOp, bufferization::ToTensorOp>(op) ||
-        isMemoryEffectFree(op))
-      return;
-    if (!isa<memref::LoadOp>(op))
-      supported = false;
-  });
-  if (!supported)
-    return failure();
-
-  auto loc = write.getLoc();
-  SmallVector<int64_t> wideShape(fullType.getShape());
-  wideShape.back() *= 2;
-  auto wideType =
-      MemRefType::get(wideShape, fullType.getElementType(),
-                      MemRefLayoutAttrInterface{}, fullType.getMemorySpace());
-  rewriter.setInsertionPoint(loop);
-  auto wide = rewriter.create<memref::AllocOp>(loc, wideType);
-  rewriter.setInsertionPoint(scratch);
-  auto rowSizes = row.getMixedSizes();
-  rowSizes.back() = rewriter.getIndexAttr(scratchType.getShape().back());
-  auto wideRowType = cast<MemRefType>(memref::SubViewOp::inferResultType(
-      wideType, offsets, rowSizes, row.getMixedStrides()));
-  auto wideRow = rewriter.create<memref::SubViewOp>(
-      loc, wideRowType, wide, offsets, rowSizes, row.getMixedStrides());
-  for (auto view : maskedViews) {
-    rewriter.setInsertionPoint(view);
-    auto type = cast<MemRefType>(memref::SubViewOp::inferResultType(
-        wideRowType, view.getMixedOffsets(), view.getMixedSizes(),
-        view.getMixedStrides()));
-    rewriter.replaceOpWithNewOp<memref::SubViewOp>(
-        view, type, wideRow, view.getMixedOffsets(), view.getMixedSizes(),
-        view.getMixedStrides());
-  }
-  if (copy.getTarget() == scratch)
-    rewriter.modifyOpInPlace(copy, [&] { copy->setOperand(1, wideRow); });
-  for (auto fill : fills) {
-    rewriter.setInsertionPoint(fill);
-    rewriter.replaceOpWithNewOp<linalg::FillOp>(fill, fill.getInputs(),
-                                                ValueRange{wideRow});
-  }
-  rewriter.setInsertionPoint(fullTensor);
-  auto wideTensor = rewriter.create<bufferization::ToTensorOp>(
-      loc, RankedTensorType::get(wideShape, fullType.getElementType()), wide,
-      true /* restrict */, true /* writable */);
-  SmallVector<OpFoldResult> fullSizes;
-  for (int64_t size : fullType.getShape())
-    fullSizes.push_back(rewriter.getIndexAttr(size));
-  auto result = rewriter.create<tensor::ExtractSliceOp>(
-      loc, wideTensor, slice.getMixedOffsets(), fullSizes,
-      slice.getMixedStrides());
-  rewriter.replaceOp(fullTensor, result.getResult());
-  rewriter.eraseOp(write);
-  rewriter.eraseOp(slice);
-  rewriter.eraseOp(tensor);
-  rewriter.eraseOp(scratch);
-  rewriter.eraseOp(row);
-  rewriter.eraseOp(full);
-  loop->setAttr("hivm.parallel_loop", rewriter.getUnitAttr());
-  return DiscreteDeinterleaveGather{loop, wide, wideTensor, parity};
-}
-
-// DevicePrintConverter emits this private declaration. Printing tensor values
-// cannot change the source memory of a gather. Do not treat arbitrary calls
-// with a similar name (or calls accepting pointers/memrefs) as read-only.
-static bool isTensorDevicePrint(Operation *op) {
-  auto call = dyn_cast<func::CallOp>(op);
-  if (!call || call.getNumResults() != 0 ||
-      !call.getCallee().starts_with("triton_print"))
-    return false;
-  auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-      call, call.getCalleeAttr());
-  if (!callee || !callee.isExternal() ||
-      SymbolTable::getSymbolVisibility(callee) !=
-          SymbolTable::Visibility::Private ||
-      !callee->getAttrOfType<StringAttr>("prefix") ||
-      !callee->getAttrOfType<BoolAttr>("hex"))
-    return false;
-  return llvm::all_of(call.getOperandTypes(), [](Type type) {
-    if (auto tensor = dyn_cast<RankedTensorType>(type))
-      type = tensor.getElementType();
-    return isa<IntegerType, IndexType, FloatType>(type);
-  });
-}
-
-static bool canShareDiscreteGather(DiscreteDeinterleaveGather lhs,
-                                   DiscreteDeinterleaveGather rhs) {
-  if (lhs.parity == rhs.parity ||
-      lhs.buffer.getType() != rhs.buffer.getType() ||
-      lhs.loop->getBlock() != rhs.loop->getBlock() ||
-      !lhs.tensor->isBeforeInBlock(rhs.loop))
-    return false;
-
-  // The later gather may reuse the earlier snapshot only when intervening
-  // operations cannot modify its input. Unknown effects, stores and barriers
-  // deliberately prevent sharing, even when they might not alias the source.
-  for (Operation *op = lhs.loop->getNextNode(); op != rhs.loop;
-       op = op->getNextNode()) {
-    if (!op)
-      return false;
-    if (isMemoryEffectFree(op) ||
-        isa<memref::AllocOp, memref::LoadOp, bufferization::ToTensorOp>(op) ||
-        isTensorDevicePrint(op))
-      continue;
-    return false;
-  }
-
-  // Compare the complete loop, including masks, fill values, bounds and source
-  // addresses. Only the fresh destination buffer and local SSA names differ.
-  IRMapping mapping;
-  mapping.map(lhs.buffer.getResult(), rhs.buffer.getResult());
-  return OperationEquivalence::isEquivalentTo(
-      lhs.loop, rhs.loop,
-      [&](Value a, Value b) {
-        return success(a == b || mapping.lookupOrNull(a) == b);
-      },
-      [&](Value a, Value b) { mapping.map(a, b); },
-      OperationEquivalence::IgnoreLocations);
-}
 } // namespace
-
-void optimizeDiscreteDeinterleavedLoads(ModuleOp moduleOp) {
-  SmallVector<bufferization::MaterializeInDestinationOp> writes;
-  moduleOp.walk([&](bufferization::MaterializeInDestinationOp write) {
-    if (write->hasAttr("triton.discrete_deinterleave"))
-      writes.push_back(write);
-  });
-  IRRewriter rewriter(moduleOp.getContext());
-  SmallVector<DiscreteDeinterleaveGather> gathers;
-  for (auto write : writes) {
-    write->removeAttr("triton.discrete_deinterleave");
-    auto gather = hoistDiscreteDeinterleave(write, rewriter);
-    if (failed(gather))
-      continue;
-    bool shared = false;
-    for (auto previous : llvm::reverse(gathers)) {
-      if (!canShareDiscreteGather(previous, *gather))
-        continue;
-      rewriter.replaceOp(gather->tensor, previous.tensor.getResult());
-      rewriter.eraseOp(gather->loop);
-      rewriter.eraseOp(gather->buffer);
-      shared = true;
-      break;
-    }
-    if (!shared)
-      gathers.push_back(*gather);
-  }
-}
 
 LogicalResult
 InterleaveStatusOptimization(SmallVector<Operation *> materializeVec) {
@@ -547,17 +242,17 @@ InterleaveStatusOptimization(SmallVector<Operation *> materializeVec) {
       firstReinterpretCastOp.getConstifiedMixedOffset();
   auto secondOriginCastOffset =
       secondReinterpretCastOp.getConstifiedMixedOffset();
-  auto firstOffsetInfo = normalizeDeinterleaveOffset(firstOriginCastOffset);
-  auto secondOffsetInfo = normalizeDeinterleaveOffset(secondOriginCastOffset);
+  auto firstOffsetInfo = normalizeInterleaveOffset(firstOriginCastOffset);
+  auto secondOffsetInfo = normalizeInterleaveOffset(secondOriginCastOffset);
   if (failed(firstOffsetInfo) || failed(secondOffsetInfo) ||
-      !hasEquivalentDeinterleaveBase(*firstOffsetInfo, *secondOffsetInfo) ||
+      !hasEquivalentInterleaveBase(*firstOffsetInfo, *secondOffsetInfo) ||
       firstOffsetInfo->indexMode == secondOffsetInfo->indexMode)
     return failure();
 
   std::pair<IndexMode, IndexMode> indexModeRecord = {
       firstOffsetInfo->indexMode, secondOffsetInfo->indexMode};
   OpFoldResult newCastOffset =
-      materializeDeinterleaveBaseOffset(*firstOffsetInfo, builder, loc);
+      materializeInterleaveBaseOffset(*firstOffsetInfo, builder, loc);
 
   // Create new op
   // 1. Get new destination memref type
@@ -579,7 +274,7 @@ InterleaveStatusOptimization(SmallVector<Operation *> materializeVec) {
       }));
   insertStrides.back() = builder.getIndexAttr(2);
   insertSizes.back() = builder.getIndexAttr(dstType.getShape().back() / 2);
-  if (indexModeRecord.first == IndexMode::ODD_MODE) {
+  if (indexModeRecord.first == IndexMode::Odd) {
     insertOffsets.back() = builder.getIndexAttr(1);
   } else {
     insertOffsets.back() = builder.getIndexAttr(0);
@@ -591,7 +286,7 @@ InterleaveStatusOptimization(SmallVector<Operation *> materializeVec) {
           .getSource(),
       emptyTensor.getResult(), insertOffsets, insertSizes, insertStrides);
 
-  if (indexModeRecord.second == IndexMode::ODD_MODE) {
+  if (indexModeRecord.second == IndexMode::Odd) {
     insertOffsets.back() = builder.getIndexAttr(1);
   } else {
     insertOffsets.back() = builder.getIndexAttr(0);
@@ -680,6 +375,19 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
           firstSubviewOpOfReCast, secondSubviewOpOfReCast, cmpFunc))
     return failure();
 
+  // Lane i occupies [2*i, 2*i+2) in the interleaved tensor and view.
+  // Only consecutive pairs form one interval. Reject dynamic intervals
+  // before creating any IR and leave the outer mask dimensions unchanged.
+  auto extractOffsets = firstSrcExtractSlice.getMixedOffsets();
+  auto extractSizes = firstSrcExtractSlice.getMixedSizes();
+  auto extractStrides = firstSrcExtractSlice.getMixedStrides();
+  auto start = getConstantIntValue(extractOffsets.back());
+  auto length = getConstantIntValue(extractSizes.back());
+  if (!start || !length || !isConstantIntValue(extractStrides.back(), 1))
+    return failure();
+  extractOffsets.back() = builder.getIndexAttr(2 * *start);
+  extractSizes.back() = builder.getIndexAttr(2 * *length);
+
   // 3. Still judge whether two `ReinterpretCastOp` shape satisfy request
   // a. both size are equal
   if (!isEqualConstantIntOrValueArray(
@@ -696,18 +404,18 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
       firstReinterpretCastOp.getConstifiedMixedOffset();
   auto secondOriginCastOffset =
       secondReinterpretCastOp.getConstifiedMixedOffset();
-  auto firstOffsetInfo = normalizeDeinterleaveOffset(firstOriginCastOffset);
-  auto secondOffsetInfo = normalizeDeinterleaveOffset(secondOriginCastOffset);
+  auto firstOffsetInfo = normalizeInterleaveOffset(firstOriginCastOffset);
+  auto secondOffsetInfo = normalizeInterleaveOffset(secondOriginCastOffset);
   if (failed(firstOffsetInfo) || failed(secondOffsetInfo) ||
-      !hasEquivalentDeinterleaveBase(*firstOffsetInfo, *secondOffsetInfo) ||
+      !hasEquivalentInterleaveBase(*firstOffsetInfo, *secondOffsetInfo) ||
       firstOffsetInfo->indexMode == secondOffsetInfo->indexMode)
     return failure();
 
   std::pair<IndexMode, IndexMode> indexModeRecord = {
       firstOffsetInfo->indexMode, secondOffsetInfo->indexMode};
-  OpFoldResult newCastOffset = materializeDeinterleaveBaseOffset(
-      *firstOffsetInfo, builder, materializeVec[1]->getLoc());
   auto loc = materializeVec[1]->getLoc();
+  OpFoldResult newCastOffset =
+      materializeInterleaveBaseOffset(*firstOffsetInfo, builder, loc);
 
   // Create new op
   // 1. Get new destination memref type
@@ -729,7 +437,7 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
       }));
   insertStrides.back() = builder.getIndexAttr(2);
   insertSizes.back() = builder.getIndexAttr(dstType.getShape().back() / 2);
-  if (indexModeRecord.first == IndexMode::ODD_MODE) {
+  if (indexModeRecord.first == IndexMode::Odd) {
     insertOffsets.back() = builder.getIndexAttr(1);
   } else {
     insertOffsets.back() = builder.getIndexAttr(0);
@@ -738,7 +446,7 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
       loc, firstSrcExtractSlice.getSource(), emptyTensor.getResult(),
       insertOffsets, insertSizes, insertStrides);
 
-  if (indexModeRecord.second == IndexMode::ODD_MODE) {
+  if (indexModeRecord.second == IndexMode::Odd) {
     insertOffsets.back() = builder.getIndexAttr(1);
   } else {
     insertOffsets.back() = builder.getIndexAttr(0);
@@ -748,16 +456,6 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
       insertOffsets, insertSizes, insertStrides);
 
   // 4. To enable store with mask, create new extract_slice
-  SmallVector<OpFoldResult> extractOffsets =
-      firstSrcExtractSlice.getMixedOffsets();
-  SmallVector<OpFoldResult> extractStrides =
-      firstSrcExtractSlice.getMixedStrides();
-  SmallVector<OpFoldResult> extractSizes = firstSrcExtractSlice.getMixedSizes();
-  if (!llvm::isa<Attribute>(extractSizes.back())) {
-    return failure();
-  }
-  extractSizes.back() = builder.getIndexAttr(
-      getConstantIntValue(extractSizes.back()).value() * 2);
   auto newSrcExtractSlice = builder.create<tensor::ExtractSliceOp>(
       loc, insertSecond.getResult(), extractOffsets, extractSizes,
       extractStrides);
@@ -791,7 +489,9 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
   if (firstSubviewOpOfReCast->use_empty()) {
     firstSubviewOpOfReCast->erase();
   }
-  if (firstSrcExtractSlice->use_empty()) {
+  // CSE can share the source slice when both lanes store the same value.
+  if (firstSrcExtractSlice != secondSrcExtractSlice &&
+      firstSrcExtractSlice->use_empty()) {
     firstSrcExtractSlice->erase();
   }
   if (secondSubviewOpOfReCast->use_empty()) {

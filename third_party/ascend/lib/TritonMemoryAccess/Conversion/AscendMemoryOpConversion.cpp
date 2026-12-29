@@ -21,39 +21,108 @@
  * THE SOFTWARE.
  */
 
-#include "AccessLowering.h"
-#include "IndirectAccess.h"
+#include "AscendMemoryOpConversion.h"
 #include "MemoryView.h"
+#include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "Utils/Utils.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
-#include "mlir/Transforms/DialectConversion.h"
-#include "llvm/ADT/StringRef.h"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "mlir/IR/SymbolTable.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringRef.h"
 
-#include <algorithm>
 #include <iterator>
-#include <string>
+#include <optional>
+#include <type_traits>
 
 namespace mlir::triton::memory_access {
 
 namespace {
 
+constexpr llvm::StringLiteral indirectLoadName = "triton_indirect_load";
+constexpr llvm::StringLiteral indirectStoreName = "triton_indirect_store";
+
+SmallVector<Value> getIndirectLoadArgs(Value base, Value offsets, Value mask,
+                                       Value other) {
+  SmallVector<Value> args{base, offsets};
+  if (mask)
+    args.push_back(mask);
+  if (other)
+    args.push_back(other);
+  return args;
+}
+
+SmallVector<Value> getIndirectStoreArgs(Value base, Value offsets, Value value,
+                                        Value mask) {
+  SmallVector<Value> args{base, offsets, value};
+  if (mask)
+    args.push_back(mask);
+  return args;
+}
+
+// Explicit Ascend and static stride declarations precede the last module
+// operation. General indirect accesses append their declarations at the end.
+llvm::SmallString<128> prepareAscendCall(Operation *op, StringRef name,
+                                         ConversionPatternRewriter &rewriter) {
+  auto module = op->getParentOfType<ModuleOp>();
+  rewriter.setInsertionPoint(module.getBody(),
+                             std::prev(module.getBody()->end()));
+  return ConverterUtils::generateUniqueFuncName(module, name);
+}
+
+// Build the view at its use and restore the declaration insertion point.
+FailureOr<Value> materializeCallPointer(Operation *op, Value pointer,
+                                        Value converted,
+                                        ptr::PtrAnalysis &analysis,
+                                        ConversionPatternRewriter &rewriter) {
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(op);
+  return materializeMemoryPointer(pointer, converted, analysis, rewriter);
+}
+
+// Only indirect loads carry isVolatile on both the declaration and the call.
+func::CallOp createExternalCall(Operation *op, StringRef symbol,
+                                ValueRange arguments,
+                                ConversionPatternRewriter &rewriter,
+                                std::optional<bool> isVolatile = std::nullopt) {
+  auto loc = op->getLoc();
+  auto type =
+      rewriter.getFunctionType(arguments.getTypes(), op->getResultTypes());
+  auto fn = rewriter.create<func::FuncOp>(loc, symbol, type);
+  fn.setPrivate();
+  rewriter.setInsertionPoint(op);
+  auto call = rewriter.create<func::CallOp>(loc, fn, arguments);
+  if (isVolatile) {
+    auto attr = rewriter.getBoolAttr(*isVolatile);
+    fn->setAttr("isVolatile", attr);
+    call->setAttr("isVolatile", attr);
+  }
+  return call;
+}
+
+void emitExternalCall(Operation *op, StringRef symbol, ValueRange arguments,
+                      ConversionPatternRewriter &rewriter,
+                      std::optional<bool> isVolatile = std::nullopt) {
+  auto call = createExternalCall(op, symbol, arguments, rewriter, isVolatile);
+  rewriter.replaceOp(op, call.getResults());
+}
+
 class IndexPutConverter
     : public OpConversionPattern<triton::ascend::IndexPutOp> {
 public:
-  IndexPutConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  IndexPutConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                     PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::ascend::IndexPutOp>(context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::ascend::IndexPutOp op, OpAdaptor adaptor,
@@ -61,16 +130,16 @@ public:
 
 private:
   static constexpr llvm::StringRef funcNameBase = "triton_index_put";
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class GatherOutToUbConverter
     : public OpConversionPattern<triton::ascend::GatherOutToUbOp> {
 public:
-  GatherOutToUbConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  GatherOutToUbConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                          PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::ascend::GatherOutToUbOp>(context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::ascend::GatherOutToUbOp op, OpAdaptor adaptor,
@@ -78,16 +147,16 @@ public:
 
 private:
   static constexpr llvm::StringRef funcNameBase = "triton__gather_out_to_ub";
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class ScatterUbToOutConverter
     : public OpConversionPattern<triton::ascend::ScatterUbToOutOp> {
 public:
-  ScatterUbToOutConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  ScatterUbToOutConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                           PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::ascend::ScatterUbToOutOp>(context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::ascend::ScatterUbToOutOp op, OpAdaptor adaptor,
@@ -95,460 +164,200 @@ public:
 
 private:
   static constexpr llvm::StringRef funcNameBase = "triton_scatter_ub_to_out";
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
-class IndirectLoadConverter
-    : public OpConversionPattern<triton::ascend::IndirectLoadOp> {
+template <typename Op>
+class IndirectConverter : public OpConversionPattern<Op> {
 public:
-  IndirectLoadConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                        PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::ascend::IndirectLoadOp>(context, benefit),
-        pointerInfos(infos) {}
+  IndirectConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
+                    PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<Op>(context, benefit), analysis(analysis) {}
 
   LogicalResult
-  matchAndRewrite(triton::ascend::IndirectLoadOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    constexpr bool isLoad = std::is_same_v<Op, triton::ascend::IndirectLoadOp>;
+    // Explicit Ascend operations carry offsets relative to their source view.
+    // Materialize the view at the operation and keep the original operands.
+    auto src = materializeCallPointer(op, op.getSrc(), adaptor.getSrc(),
+                                      analysis, rewriter);
+    if (failed(src))
+      return rewriter.notifyMatchFailure(op,
+                                         "cannot materialize memory address");
+    auto type = dyn_cast<MemRefType>(src->getType());
+    if (!type)
+      return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
+
+    // Indirect indexes the aligned pointer, ignoring the GM descriptor
+    // offset. Rebase a shifted source without narrowing the displacement
+    // or changing the explicit index tensor's ABI.
+    Value base = *src;
+    if (type.getStridesAndOffset().second != 0) {
+      auto address = materializePointerAddress(base, op.getLoc(), rewriter);
+      if (failed(address))
+        return op.emitError("cannot materialize indirect base address");
+      auto flat =
+          MemRefType::get({ShapedType::kDynamic}, type.getElementType());
+      base = createScalarPointerCast(rewriter, op.getLoc(), flat, *address);
+    }
+    if constexpr (isLoad)
+      emitIndirectCall(op, base, adaptor.getOffsets(), adaptor.getMask(),
+                       adaptor.getOther(), op.getIsVolatile(), rewriter);
+    else
+      emitIndirectCall(op, base, adaptor.getOffsets(), adaptor.getMask(),
+                       adaptor.getValue(),
+                       /*isVolatile=*/false, rewriter);
+    return success();
+  }
 
 private:
-  static constexpr llvm::StringRef funcNameBase = "triton_indirect_load";
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class StrideLoadConverter
     : public OpConversionPattern<triton::ascend::StrideLoadOp> {
 public:
-  StrideLoadConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  StrideLoadConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                       PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::ascend::StrideLoadOp>(context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::ascend::StrideLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
-  static constexpr llvm::StringRef funcNameBase = "triton_stride_load";
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class StrideStoreConverter
     : public OpConversionPattern<triton::ascend::StrideStoreOp> {
 public:
-  StrideStoreConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  StrideStoreConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                        PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::ascend::StrideStoreOp>(context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::ascend::StrideStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
-  static constexpr llvm::StringRef funcNameBase = "triton_stride_store";
-  const MemoryPointerInfos &pointerInfos;
-};
-
-class IndirectStoreConverter
-    : public OpConversionPattern<triton::ascend::IndirectStoreOp> {
-public:
-  IndirectStoreConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                         PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::ascend::IndirectStoreOp>(context, benefit),
-        pointerInfos(infos) {}
-
-  LogicalResult
-  matchAndRewrite(triton::ascend::IndirectStoreOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  static constexpr llvm::StringRef funcNameBase = "triton_indirect_store";
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class IndexSelectSimdConverter
     : public OpConversionPattern<triton::ascend::IndexSelectSimdOp> {
 public:
-  IndexSelectSimdConverter(MLIRContext *context,
-                           const MemoryPointerInfos &infos,
+  IndexSelectSimdConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                            PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::ascend::IndexSelectSimdOp>(context,
                                                                benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::ascend::IndexSelectSimdOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 LogicalResult
 IndexPutConverter::matchAndRewrite(triton::ascend::IndexPutOp op,
                                    OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto ptr = adaptor.getPtr();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getPtr(), ptr, pointerInfos, rewriter);
-    if (failed(pointer))
-      return failure();
-    ptr = *pointer;
-  }
-  auto index = op.getIndex();
-  auto value = op.getValue();
-  auto dim = op.getDim();
-  auto indexBoundary = op.getIndexBoundary();
-  auto endOffset = op.getEndOffset();
-  auto startOffset = op.getStartOffset();
-  auto dstStride = adaptor.getDstStride();
-
-  // convert !tt.ptr<f32> to memref<?xf32>
-  auto ptrTy = dyn_cast<MemRefType>(ptr.getType());
-  if (!ptrTy) {
+  auto symbol = prepareAscendCall(op, funcNameBase, rewriter);
+  auto ptr = materializeCallPointer(op, op.getPtr(), adaptor.getPtr(), analysis,
+                                    rewriter);
+  if (failed(ptr))
+    return failure();
+  if (!isa<MemRefType>(ptr->getType()))
     return rewriter.notifyMatchFailure(op, "expected MemRefType for ptr");
-  }
-  SmallVector<Type> inputTypes({ptrTy, index.getType(), value.getType(),
-                                dim.getType(), indexBoundary.getType()});
-  inputTypes.append(endOffset.getTypes().begin(), endOffset.getTypes().end());
-  inputTypes.append(startOffset.getTypes().begin(),
-                    startOffset.getTypes().end());
-  inputTypes.append(dstStride.getTypes().begin(), dstStride.getTypes().end());
-  auto libFnType = rewriter.getFunctionType(inputTypes, {});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
 
-  rewriter.setInsertionPoint(op);
-  SmallVector<Value> inputVals({ptr, index, value, dim, indexBoundary});
-  inputVals.append(endOffset.begin(), endOffset.end());
-  inputVals.append(startOffset.begin(), startOffset.end());
-  inputVals.append(dstStride.begin(), dstStride.end());
-  rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(), TypeRange({}),
-                                inputVals);
-  rewriter.eraseOp(op);
+  SmallVector<Value> args{*ptr, op.getIndex(), op.getValue(), op.getDim(),
+                          op.getIndexBoundary()};
+  llvm::append_range(args, op.getEndOffset());
+  llvm::append_range(args, op.getStartOffset());
+  llvm::append_range(args, adaptor.getDstStride());
+  emitExternalCall(op, symbol.str(), args, rewriter);
   return success();
 }
 
 LogicalResult GatherOutToUbConverter::matchAndRewrite(
     triton::ascend::GatherOutToUbOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto src = adaptor.getSrc();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
-    if (failed(pointer))
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot materialize memory address");
-    src = *pointer;
-  }
-  auto index = op.getIndex();
-  auto indexBoundary = op.getIndexBoundary();
-  auto dim = op.getDim();
-  auto srcStride = op.getSrcStride();
-  auto endOffset = op.getEndOffset();
-  auto startOffset = op.getStartOffset();
-  auto other = op.getOther();
-
-  auto res = op.getResult();
-  auto resTy = res.getType();
-
-  // convert !tt.ptr<f32> to memref<?xf32>
-  auto srcTy = dyn_cast<MemRefType>(src.getType());
-  if (!srcTy) {
+  auto symbol = prepareAscendCall(op, funcNameBase, rewriter);
+  auto src = materializeCallPointer(op, op.getSrc(), adaptor.getSrc(), analysis,
+                                    rewriter);
+  if (failed(src))
+    return rewriter.notifyMatchFailure(op, "cannot materialize memory address");
+  if (!isa<MemRefType>(src->getType()))
     return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
-  }
 
-  SmallVector<Type> inputTypes(
-      {srcTy, index.getType(), indexBoundary.getType(), dim.getType()});
-  inputTypes.append(srcStride.getTypes().begin(), srcStride.getTypes().end());
-  inputTypes.append(endOffset.getTypes().begin(), endOffset.getTypes().end());
-  inputTypes.append(startOffset.getTypes().begin(),
-                    startOffset.getTypes().end());
-  if (other)
-    inputTypes.push_back(other.getType());
-
-  auto libFnType = rewriter.getFunctionType(inputTypes, {resTy});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
-
-  rewriter.setInsertionPoint(op);
-  SmallVector<Value> inputVals({src, index, indexBoundary, dim});
-  inputVals.append(srcStride.begin(), srcStride.end());
-  inputVals.append(endOffset.begin(), endOffset.end());
-  inputVals.append(startOffset.begin(), startOffset.end());
-  if (other)
-    inputVals.push_back(other);
-  auto callOp = rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(),
-                                              TypeRange({resTy}), inputVals);
-  rewriter.replaceOp(op, callOp);
+  SmallVector<Value> args{*src, op.getIndex(), op.getIndexBoundary(),
+                          op.getDim()};
+  llvm::append_range(args, op.getSrcStride());
+  llvm::append_range(args, op.getEndOffset());
+  llvm::append_range(args, op.getStartOffset());
+  if (Value other = op.getOther())
+    args.push_back(other);
+  emitExternalCall(op, symbol.str(), args, rewriter);
   return success();
 }
 
 LogicalResult ScatterUbToOutConverter::matchAndRewrite(
     triton::ascend::ScatterUbToOutOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto ptr = adaptor.getPtr();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getPtr(), ptr, pointerInfos, rewriter);
-    if (failed(pointer))
-      return failure();
-    ptr = *pointer;
-  }
-  auto value = op.getValue();
-  auto index = op.getIndex();
-  auto indexBoundary = op.getIndexBoundary();
-  auto dim = op.getDim();
-  auto dstStride = op.getDstStride();
-  auto endOffset = op.getEndOffset();
-  auto startOffset = op.getStartOffset();
-
-  // convert !tt.ptr<f32> to memref<?xf32>
-  auto ptrTy = dyn_cast<MemRefType>(ptr.getType());
-  if (!ptrTy) {
+  auto symbol = prepareAscendCall(op, funcNameBase, rewriter);
+  auto ptr = materializeCallPointer(op, op.getPtr(), adaptor.getPtr(), analysis,
+                                    rewriter);
+  if (failed(ptr))
+    return failure();
+  if (!isa<MemRefType>(ptr->getType()))
     return rewriter.notifyMatchFailure(op, "expected MemRefType for ptr");
-  }
 
-  SmallVector<Type> inputTypes({ptrTy, value.getType(), index.getType(),
-                                indexBoundary.getType(), dim.getType()});
-  inputTypes.append(dstStride.getTypes().begin(), dstStride.getTypes().end());
-  inputTypes.append(endOffset.getTypes().begin(), endOffset.getTypes().end());
-  inputTypes.append(startOffset.getTypes().begin(),
-                    startOffset.getTypes().end());
-
-  auto libFnType = rewriter.getFunctionType(inputTypes, {});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
-
-  rewriter.setInsertionPoint(op);
-  SmallVector<Value> inputVals({ptr, value, index, indexBoundary, dim});
-  inputVals.append(dstStride.begin(), dstStride.end());
-  inputVals.append(endOffset.begin(), endOffset.end());
-  inputVals.append(startOffset.begin(), startOffset.end());
-  rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(), TypeRange({}),
-                                inputVals);
-  rewriter.eraseOp(op);
-  return success();
-}
-
-LogicalResult IndirectLoadConverter::matchAndRewrite(
-    triton::ascend::IndirectLoadOp op, OpAdaptor adaptor,
-    ConversionPatternRewriter &rewriter) const {
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto src = adaptor.getSrc();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
-    if (failed(pointer))
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot materialize memory address");
-    src = *pointer;
-  }
-  auto offsets = op.getOffsets();
-  auto mask = op.getMask();
-  auto other = op.getOther();
-
-  // convert !tt.ptr<f32> to memref<?xf32>
-  auto srcTy = dyn_cast<MemRefType>(src.getType());
-  if (!srcTy) {
-    return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
-  }
-  SmallVector<Value> inputVals({src, offsets});
-  if (mask)
-    inputVals.push_back(mask);
-  if (other)
-    inputVals.push_back(other);
-  emitIndirectCall(op, funcName.str(), inputVals, op.getIsVolatile(), rewriter);
+  SmallVector<Value> args{*ptr, op.getValue(), op.getIndex(),
+                          op.getIndexBoundary(), op.getDim()};
+  llvm::append_range(args, op.getDstStride());
+  llvm::append_range(args, op.getEndOffset());
+  llvm::append_range(args, op.getStartOffset());
+  emitExternalCall(op, symbol.str(), args, rewriter);
   return success();
 }
 
 LogicalResult StrideLoadConverter::matchAndRewrite(
     triton::ascend::StrideLoadOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto src = adaptor.getSrc();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
-    if (failed(pointer))
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot materialize memory address");
-    src = *pointer;
-  }
-  auto offset = adaptor.getOffset();
-  auto other = adaptor.getOther();
-  auto strides = adaptor.getStride();
-  auto numels = adaptor.getNumel();
-  auto resTy = op.getResult().getType();
-
-  auto srcTy = dyn_cast<MemRefType>(src.getType());
-  if (!srcTy) {
+  auto src = materializeCallPointer(op, op.getSrc(), adaptor.getSrc(), analysis,
+                                    rewriter);
+  if (failed(src))
+    return rewriter.notifyMatchFailure(op, "cannot materialize memory address");
+  if (!isa<MemRefType>(src->getType()))
     return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
-  }
 
-  SmallVector<Type> inputTypes({srcTy});
-  inputTypes.push_back(offset.getType());
-  inputTypes.push_back(other.getType());
-  for (Value stride : strides)
-    inputTypes.push_back(stride.getType());
-  for (Value numel : numels)
-    inputTypes.push_back(numel.getType());
-  auto libFnType = rewriter.getFunctionType(inputTypes, {resTy});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
-
-  SmallVector<Value> inputVals({src});
-  inputVals.push_back(offset);
-  inputVals.push_back(other);
-  inputVals.append(strides.begin(), strides.end());
-  inputVals.append(numels.begin(), numels.end());
-
-  rewriter.setInsertionPoint(op);
-  auto callOp = rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(),
-                                              TypeRange({resTy}), inputVals);
-  rewriter.replaceOp(op, callOp);
+  auto *call =
+      createStrideCall(op, *src, adaptor.getOffset(), adaptor.getOther(),
+                       adaptor.getStride(), adaptor.getNumel(), rewriter);
+  rewriter.replaceOp(op, call->getResults());
   return success();
 }
 
 LogicalResult StrideStoreConverter::matchAndRewrite(
     triton::ascend::StrideStoreOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto dst = adaptor.getDst();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getDst(), dst, pointerInfos, rewriter);
-    if (failed(pointer))
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot materialize memory address");
-    dst = *pointer;
-  }
-  auto src = adaptor.getSrc();
-  auto offset = adaptor.getOffset();
-  auto strides = adaptor.getStride();
-  auto numels = adaptor.getNumel();
-
-  auto dstTy = dyn_cast<MemRefType>(dst.getType());
-  if (!dstTy) {
+  auto dst = materializeCallPointer(op, op.getDst(), adaptor.getDst(), analysis,
+                                    rewriter);
+  if (failed(dst))
+    return rewriter.notifyMatchFailure(op, "cannot materialize memory address");
+  if (!isa<MemRefType>(dst->getType()))
     return rewriter.notifyMatchFailure(op, "expected MemRefType for dst");
-  }
 
-  SmallVector<Type> inputTypes({dstTy, src.getType(), offset.getType()});
-  for (Value stride : strides)
-    inputTypes.push_back(stride.getType());
-  for (Value numel : numels)
-    inputTypes.push_back(numel.getType());
-  auto libFnType = rewriter.getFunctionType(inputTypes, {});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
-
-  SmallVector<Value> inputVals({dst, src, offset});
-  inputVals.append(strides.begin(), strides.end());
-  inputVals.append(numels.begin(), numels.end());
-
-  rewriter.setInsertionPoint(op);
-  rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(), TypeRange({}),
-                                inputVals);
-  rewriter.eraseOp(op);
-  return success();
-}
-
-LogicalResult IndirectStoreConverter::matchAndRewrite(
-    triton::ascend::IndirectStoreOp op, OpAdaptor adaptor,
-    ConversionPatternRewriter &rewriter) const {
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
-
-  auto src = adaptor.getSrc();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
-    if (failed(pointer))
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot materialize memory address");
-    src = *pointer;
-  }
-  auto offsets = op.getOffsets();
-  auto value = op.getValue();
-  auto mask = op.getMask();
-
-  // convert !tt.ptr<f32> to memref<?xf32>
-  auto srcTy = dyn_cast<MemRefType>(src.getType());
-  if (!srcTy) {
-    return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
-  }
-  SmallVector<Value> inputVals({src, offsets, value});
-  if (mask)
-    inputVals.push_back(mask);
-  emitIndirectCall(op, funcName.str(), inputVals, std::nullopt, rewriter);
+  auto *call =
+      createStrideCall(op, *dst, adaptor.getOffset(), adaptor.getSrc(),
+                       adaptor.getStride(), adaptor.getNumel(), rewriter);
+  rewriter.replaceOp(op, call->getResults());
   return success();
 }
 
@@ -563,7 +372,7 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
     OpBuilder::InsertionGuard guard(rewriter);
     rewriter.setInsertionPoint(op);
     auto pointer =
-        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
+        materializeMemoryPointer(op.getSrc(), src, analysis, rewriter);
     if (failed(pointer))
       return rewriter.notifyMatchFailure(op,
                                          "cannot materialize memory address");
@@ -629,12 +438,14 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
     }
     staticSizes.push_back(staticSize);
   }
-  auto fullSrcMemRefType = MemRefType::get(fullSrcShape, elemType);
-
-  // Build static offsets, sizes, and strides for ReinterpretCastOp
+  // reinterpret_cast replaces the offset instead of composing it with src.
+  // Indexing starts at the pointer that materializeMemoryPointer returned.
+  OpFoldResult offset = getMemoryViewOffset(src, loc, rewriter);
   SmallVector<Value> offsets, strides;
   SmallVector<int64_t> staticOffsets, staticStrides;
-  staticOffsets.push_back(0); // offsets are 0
+  if (auto cst = getConstantIntValue(offset); cst && *cst < 0)
+    offset = rewriter.create<arith::ConstantIndexOp>(loc, *cst).getResult();
+  dispatchIndexOpFoldResult(offset, offsets, staticOffsets);
 
   // Calculate static strides: stride[i] = product of all dimensions after i
   for (size_t i = 0; i < srcShapeVals.size(); ++i) {
@@ -670,6 +481,12 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
     staticStrides.push_back(staticStride);
   }
 
+  MemRefLayoutAttrInterface layout;
+  if (staticOffsets.front() != 0)
+    layout = StridedLayoutAttr::get(rewriter.getContext(),
+                                    staticOffsets.front(), staticStrides);
+  auto fullSrcMemRefType = MemRefType::get(fullSrcShape, elemType, layout,
+                                           srcMemRefType.getMemorySpace());
   auto srcMemRef = rewriter.create<memref::ReinterpretCastOp>(
       loc, fullSrcMemRefType, src, offsets, sizes, strides, staticOffsets,
       staticSizes, staticStrides);
@@ -795,13 +612,113 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
 
 } // namespace
 
+Operation *createStrideCall(Operation *op, Value base, Value offset, Value data,
+                            ValueRange strides, ValueRange numels,
+                            ConversionPatternRewriter &rw) {
+  bool load = isa<LoadOp, ascend::StrideLoadOp>(op);
+  auto symbol = prepareAscendCall(
+      op, load ? "triton_stride_load" : "triton_stride_store", rw);
+  SmallVector<Value> args = load ? SmallVector<Value>{base, offset, data}
+                                 : SmallVector<Value>{base, data, offset};
+  llvm::append_range(args, strides);
+  llvm::append_range(args, numels);
+  return createExternalCall(op, symbol.str(), args, rw).getOperation();
+}
+
+void emitIndirectCall(Operation *op, Value base, Value offsets, Value mask,
+                      Value data, bool isVolatile,
+                      ConversionPatternRewriter &rw) {
+  bool load = isa<LoadOp, ascend::IndirectLoadOp>(op);
+  auto symbol =
+      prepareAscendCall(op, load ? indirectLoadName : indirectStoreName, rw);
+  if (load)
+    emitExternalCall(op, symbol.str(),
+                     getIndirectLoadArgs(base, offsets, mask, data), rw,
+                     isVolatile);
+  else
+    emitExternalCall(op, symbol.str(),
+                     getIndirectStoreArgs(base, offsets, data, mask), rw);
+}
+
+Value addIndirectBaseOffset(Value base, Value offset, Location loc,
+                            ConversionPatternRewriter &rw) {
+  if (cast<MemRefType>(base.getType()).getStridesAndOffset().second == 0)
+    return offset;
+  Value off =
+      rw.create<memref::ExtractStridedMetadataOp>(loc, base).getOffset();
+  Value shift = rw.create<arith::IndexCastOp>(loc, rw.getI64Type(), off);
+  auto tensor = cast<RankedTensorType>(offset.getType());
+  if (!tensor.getElementType().isInteger(64)) {
+    tensor = tensor.clone(rw.getI64Type());
+    offset = rw.create<arith::ExtSIOp>(loc, tensor, offset);
+  }
+  shift = rw.create<triton::SplatOp>(loc, tensor, shift);
+  return rw.create<arith::AddIOp>(loc, offset, shift);
+}
+
+template <typename Op>
+LogicalResult emitIndirectTemplate(Op op, typename Op::Adaptor adaptor,
+                                   const ptr::PtrInfo &info, bool isVolatile,
+                                   ConversionPatternRewriter &rewriter) {
+  Location loc = op.getLoc();
+  auto allocation = resolveTemplateBase(info, loc, rewriter);
+  if (failed(allocation))
+    return failure();
+  Value base = *allocation;
+  Value offsets = remapField(info.offsets.fullOffsets, loc, rewriter);
+  if (!offsets)
+    return failure();
+  offsets = addIndirectBaseOffset(base, offsets, loc, rewriter);
+  SmallVector<Value> args;
+  StringRef name;
+  std::optional<bool> volatileAttr;
+  if constexpr (std::is_same_v<Op, LoadOp>) {
+    name = indirectLoadName;
+    args = getIndirectLoadArgs(base, offsets, adaptor.getMask(),
+                               adaptor.getOther());
+    volatileAttr = isVolatile;
+  } else {
+    name = indirectStoreName;
+    args = getIndirectStoreArgs(base, offsets, adaptor.getValue(),
+                                adaptor.getMask());
+
+    // A vector expanded with singleton dimensions is still one sequence
+    // of lanes. Drop those dimensions together on offsets, values and mask
+    // before handing the store to the indirect template.
+    auto shape = cast<RankedTensorType>(offsets.getType()).getShape();
+    if (shape.size() > 1 &&
+        llvm::count_if(shape, [](int64_t n) { return n != 1; }) == 1) {
+      ReassociationIndices axes;
+      for (unsigned i = 0; i < shape.size(); ++i)
+        axes.push_back(i);
+      for (Value &arg : llvm::drop_begin(args))
+        arg = rewriter.create<tensor::CollapseShapeOp>(
+            loc, arg, ArrayRef<ReassociationIndices>{axes});
+    }
+  }
+  ModuleOp module = op->template getParentOfType<ModuleOp>();
+  rewriter.setInsertionPointToEnd(module.getBody());
+  auto symbol = ConverterUtils::generateUniqueFuncName(module, name);
+  emitExternalCall(op, symbol.str(), args, rewriter, volatileAttr);
+  return success();
+}
+
+template LogicalResult
+emitIndirectTemplate(LoadOp, LoadOp::Adaptor, const ptr::PtrInfo &info, bool,
+                     ConversionPatternRewriter &rewriter);
+
+template LogicalResult
+emitIndirectTemplate(StoreOp, StoreOp::Adaptor, const ptr::PtrInfo &info, bool,
+                     ConversionPatternRewriter &rewriter);
+
 void populateAscendMemoryOpPatterns(RewritePatternSet &patterns,
-                                    const MemoryPointerInfos &infos) {
-  patterns.add<IndirectLoadConverter, IndirectStoreConverter,
+                                    ptr::PtrAnalysis &analysis) {
+  patterns.add<IndirectConverter<triton::ascend::IndirectLoadOp>,
+               IndirectConverter<triton::ascend::IndirectStoreOp>,
                StrideLoadConverter, StrideStoreConverter,
                GatherOutToUbConverter, ScatterUbToOutConverter,
                IndexSelectSimdConverter, IndexPutConverter>(
-      patterns.getContext(), infos);
+      patterns.getContext(), analysis);
 }
 
 } // namespace mlir::triton::memory_access

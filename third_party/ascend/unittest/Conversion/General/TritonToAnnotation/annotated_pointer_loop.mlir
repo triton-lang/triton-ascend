@@ -1,5 +1,6 @@
 // RUN: triton-opt %s --triton-control-flow-opt --triton-to-annotation --triton-decompose-pointers --verify-each | FileCheck %s --check-prefix=DECOMP --implicit-check-not=ascend.annotation
-// RUN: triton-opt %s --triton-control-flow-opt --triton-to-annotation --triton-decompose-pointers --triton-optimize-memory-access --triton-convert-memory-access --verify-each | FileCheck %s --check-prefix=MEM --implicit-check-not=ascend.annotation --implicit-check-not=tt.load
+// RUN: triton-opt %s --triton-control-flow-opt --triton-to-annotation --triton-memory-access --verify-each | FileCheck %s --check-prefix=MEM --implicit-check-not=ascend.annotation --implicit-check-not=tt.load
+// RUN: triton-opt %s --triton-control-flow-opt --triton-to-annotation --triton-decompose-pointers --triton-optimize-memory-access --triton-canonicalize-memory-access --triton-convert-memory-access --verify-each | FileCheck %s --check-prefix=MEM --implicit-check-not=ascend.annotation --implicit-check-not=tt.load
 
 // DECOMP-LABEL: tt.func public @annotated_pointer_loop
 // DECOMP: scf.for {{.*}} iter_args({{.*}}) -> (index, tensor<16xf32>)

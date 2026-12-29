@@ -24,30 +24,32 @@
 #ifndef TRITON_MEMORY_ACCESS_POINTER_CONVERSION_H
 #define TRITON_MEMORY_ACCESS_POINTER_CONVERSION_H
 
-#include "AccessFacts.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "triton/Dialect/Triton/IR/Types.h"
 
 namespace mlir::triton::memory_access {
 
-// These predicates select only scalar !tt.ptr<T> transports. A
-// tensor<...x!tt.ptr<T>> follows the separate tensor-pointer lowering.
-bool hasScalarPointerResult(scf::IfOp op);
+MemRefType convertPointerType(triton::PointerType pointerType);
+
+// Numerical tensors stay shared between address calculations and stored
+// data until conversion has consumed their address uses.
+class MemoryTypeConverter final : public TypeConverter {
+public:
+  MemoryTypeConverter();
+};
+
+LogicalResult preparePointerReturns(ModuleOp module);
+LogicalResult bindCustomPointerSources(Operation *root,
+                                       ptr::PtrAnalysis &analysis);
+
 bool isScalarPointerSelect(arith::SelectOp op);
 
-// Marks an scf.if temporarily rebuilt by IfConverter. Its scalar-pointer
-// results are represented as complete i64 addresses, so only its own yields
-// require the matching pointer-to-address conversion.
-inline constexpr llvm::StringLiteral kScalarPointerCarrierBoundaryAttr =
-    "ScalarPointerCarrierBoundary";
-
-void populatePointerBoundaryPatterns(RewritePatternSet &patterns,
-                                     const TypeConverter &converter,
-                                     const AccessFacts &facts);
 void populatePointerConversionPatterns(RewritePatternSet &patterns,
                                        const TypeConverter &converter,
-                                       const MemoryPointerInfos &pointerInfos);
+                                       ptr::PtrAnalysis &analysis);
 
 } // namespace mlir::triton::memory_access
 #endif

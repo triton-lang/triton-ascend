@@ -24,7 +24,6 @@
 #include "AccessLowering.h"
 #include "MemoryView.h"
 #include "Utils/DebugUtils.h"
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -38,6 +37,29 @@
 
 namespace mlir::triton::memory_access {
 
+void storeToView(Value value, Value destination, Location loc,
+                 ConversionPatternRewriter &rw) {
+  auto store = rw.create<bufferization::MaterializeInDestinationOp>(
+      loc, value, destination);
+  store.setWritable(true);
+}
+
+// A lane can share its GM cache line with other programs. Write only its
+// bytes via DMA from the aligned, reusable single-element UB buffer.
+LogicalResult emitStoreLane(StoreOp op, Value value, LaneAddress addr,
+                            Value buffer, ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  Type physical = cast<MemRefType>(addr.base.getType()).getElementType();
+  value = castMemoryElement(value, physical, loc, rw);
+  if (!value)
+    return failure();
+  Value view = accessView(addr, {rw.getIndexAttr(1)}, {1}, loc, rw);
+  Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+  rw.create<memref::StoreOp>(loc, value, buffer, ValueRange{zero});
+  rw.create<memref::CopyOp>(loc, buffer, view);
+  return success();
+}
+
 // getMemoryBoundary clips each checked axis to the tile. A unit axis thus
 // contains either no element or its complete element at offset zero. Guard the
 // store itself so the backend sees static storage, rather than deriving a
@@ -47,8 +69,6 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
                            ArrayRef<OpFoldResult> offsets,
                            ArrayRef<OpFoldResult> sizes,
                            ConversionPatternRewriter &rewriter) {
-  if (!hacc::utils::isAscend910_95(op->getParentOfType<ModuleOp>()))
-    return failure();
   auto type = dyn_cast<RankedTensorType>(value.getType());
   if (!type || !type.hasStaticShape())
     return failure();
@@ -80,9 +100,7 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
   {
     OpBuilder::InsertionGuard insertionGuard(rewriter);
     rewriter.setInsertionPointToStart(guard.thenBlock());
-    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, value, pointer);
-    store.setWritable(true);
+    storeToView(value, pointer, loc, rewriter);
   }
   rewriter.eraseOp(op);
   return success();
@@ -90,8 +108,8 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
 
 LogicalResult emitBlockStore(triton::StoreOp op,
                              triton::StoreOp::Adaptor adaptor,
-                             const MemoryPointerInfos &pointerInfos,
-                             const MaskState *rectangle,
+                             ptr::PtrAnalysis &analysis,
+                             const AccessInfo &access, AccessTarget target,
                              ConversionPatternRewriter &rewriter) {
 
   auto mask = op.getMask();
@@ -102,54 +120,34 @@ LogicalResult emitBlockStore(triton::StoreOp op,
 
   auto boundaryCheck = op.getBoundaryCheck();
   auto resolved = materializeBoundaryCheckedMemoryPointer(
-      op.getPtr(), ptr, boundaryCheck, pointerInfos, rewriter);
+      op.getPtr(), ptr, boundaryCheck, target.isAscend950, analysis, rewriter);
   if (failed(resolved))
     return rewriter.notifyMatchFailure(
         op, "unable to materialize the store pointer as a memref");
   ptr = resolved->view;
-  // 1. boundary size check
   if (!boundaryCheck.empty()) {
     auto boundary =
         getMemoryBoundary(op.getPtr(), boundaryCheck, resolved->clampedAxes,
-                          pointerInfos, rewriter);
+                          access.info, rewriter);
     if (failed(boundary))
       return rewriter.notifyMatchFailure(op, "missing block boundary facts");
-    if (succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
+    if (target.isAscend950 &&
+        succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
                                              boundary->sizes, rewriter)))
       return success();
-    auto srcSlice = mlir::ConverterUtils::makeExtractSliceOp(
-        val, boundary->tileStarts, boundary->sizes, loc, rewriter);
-    auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
-        ptr, boundary->gmStarts, boundary->sizes, loc, rewriter);
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, srcSlice, dstSubview);
-    storeOp.setWritable(true);
-    rewriter.eraseOp(op);
-    return success();
+    val = ConverterUtils::makeExtractSliceOp(val, boundary->tileStarts,
+                                             boundary->sizes, loc, rewriter);
+    ptr = ConverterUtils::makeSubViewOp(ptr, boundary->gmStarts,
+                                        boundary->sizes, loc, rewriter);
+  } else if (mask) {
+    MaskState bounds;
+    if (failed(getAccessRectangle(access.bounds(), rewriter, bounds)))
+      return failure();
+    LLVM_DEBUG({ llvm::dbgs() << *getModuleOpFromOperation(op) << "\n"; });
+    val = bounds.getExtractSlice(val, loc, rewriter);
+    ptr = bounds.getSubview(ptr, loc, rewriter);
   }
-
-  // 2. Unmasked store
-  if (!mask) {
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, val, ptr);
-    storeOp.setWritable(true);
-    rewriter.eraseOp(op);
-    return success();
-  }
-
-  // 3. Use the already analyzed rectangular mask to bound the store.
-  MaskState mstate;
-  auto isContMask = getAccessRectangle(rectangle, rewriter, mstate);
-
-  if (isContMask.failed()) {
-    return failure();
-  }
-  LLVM_DEBUG({ llvm::dbgs() << *getModuleOpFromOperation(op) << "\n"; });
-  auto srcSlice = mstate.getExtractSlice(val, loc, rewriter);
-  auto dstSubview = mstate.getSubview(ptr, loc, rewriter);
-  auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-      loc, srcSlice, dstSubview);
-  storeOp.setWritable(true);
+  storeToView(val, ptr, loc, rewriter);
   rewriter.eraseOp(op);
   return success();
 }
@@ -158,7 +156,8 @@ LogicalResult emitBlockStore(triton::StoreOp op,
 // units. Keep the two-dimensional store when its rows are disjoint so
 // the backend sees the full layout instead of separate unaligned rows.
 LogicalResult emitPitchedStore(StoreOp op, StoreOp::Adaptor adaptor,
-                               const AccessFacts &facts, const Access &access,
+                               ptr::PtrAnalysis &analysis,
+                               const AccessInfo &access, AccessTarget target,
                                ConversionPatternRewriter &rw) {
   Location loc = op.getLoc();
   int64_t width = access.tile.getDimSize(1);
@@ -170,11 +169,11 @@ LogicalResult emitPitchedStore(StoreOp op, StoreOp::Adaptor adaptor,
   auto choice = rw.create<scf::IfOp>(loc, disjoint, true);
   OpBuilder::InsertionGuard guard(rw);
   rw.setInsertionPointToStart(choice.elseBlock());
-  if (failed(emitSlices(op, adaptor, facts, access, 1, width, 1,
-                        SliceKind::Vector, rw)))
+  if (failed(emitSlices(op, adaptor, access, {1}, width, 1, SliceKind::Vector,
+                        /*parallelRows=*/false, rw)))
     return failure();
   rw.setInsertionPointToStart(choice.thenBlock());
-  return emitBlockStore(op, adaptor, facts.pointers, access.bounds, rw);
+  return emitBlockStore(op, adaptor, analysis, access, target, rw);
 }
 
 } // namespace mlir::triton::memory_access

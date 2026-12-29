@@ -42,7 +42,6 @@ add_triton_library(TritonToGraph
   LegacyMemoryAccess/ChunkCoalescing.cpp
   LegacyMemoryAccess/RowCoalescing.cpp
   LegacyMemoryAccess/StridedAxisCoalescing.cpp
-  LegacyMemoryAccess/StridedLoadStoreRewrite.cpp
   Rules/ConvertModuloToMaskRule.cpp
   Rules/CoalescAtomicLockRemovalRule.cpp
   Rules/ReservedGraphOptimizationRule.cpp

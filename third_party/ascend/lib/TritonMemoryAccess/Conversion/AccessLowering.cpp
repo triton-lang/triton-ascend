@@ -22,24 +22,45 @@
 
 #include "AccessLowering.h"
 #include "AccessLoops.h"
-#include "IndirectAccess.h"
+#include "AscendMemoryOpConversion.h"
+#include "MemoryView.h"
+#include "StrideTemplate.h"
 #include "TritonMemoryAccess/Analysis/AccessLayout.h"
-#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
+#include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir::triton::memory_access {
 
-bool Access::canUseBlock() const {
+bool AccessInfo::canCopyWhole() const {
+  // A rank-zero tensor has one lane, but its GM view is rank one. The
+  // lane emitter preserves the empty index list on the tensor side.
+  if (tile && tile.getRank() == 0)
+    return false;
   return isStructured() &&
-         (!tile || (!residual && hasDisjointLanes(info.offsets)));
+         (!tile || (!mask.residual && hasDisjointLanes(info.offsets)));
 }
 
 namespace {
-bool canUseIndirectTemplate(const ptr::PtrInfo &info, RankedTensorType tile) {
+template <typename Op>
+bool supportsIndirectTemplate(Op op, const AccessInfo &access,
+                              bool isVolatile) {
+  const auto &info = access.info;
+  auto tile = access.tile;
+  if ((info.offsets.hasStructuredForm() && !access.mask.residual) ||
+      !op.getBoundaryCheck().empty())
+    return false;
+  if constexpr (std::is_same_v<Op, StoreOp>) {
+    // The value transpose can cancel against its producer. A transposed
+    // predicate still needs a transfer in the destination's lane order.
+    if (Value mask = op.getMask();
+        mask && mask.template getDefiningOp<TransOp>())
+      return false;
+  }
   if (!tile || tile.getRank() < 1 || tile.getRank() > 5 ||
       !tile.hasStaticShape() || !info.hasScalarBase() ||
       !info.offsets.fullOffsets)
@@ -52,9 +73,38 @@ bool canUseIndirectTemplate(const ptr::PtrInfo &info, RankedTensorType tile) {
         type.getElementType().isInteger(64)))
     return false;
   Type el = tile.getElementType();
-  return el.isF16() || el.isBF16() || el.isF32() || el.isInteger(8) ||
-         el.isInteger(16) || el.isInteger(32) || el.isInteger(64) ||
-         isa<Float8E4M3FNType, Float8E5M2Type>(el);
+  if constexpr (std::is_same_v<Op, LoadOp>)
+    if (tile.getNumElements() == 1 && !el.isInteger(1) && !isVolatile)
+      return false;
+  return supportsIndirectElement(el);
+}
+
+bool canBranchOnStride(LoadOp op, const AccessInfo &access, bool isVolatile) {
+  auto tile = access.tile;
+  const auto &offsets = access.info.offsets;
+  return access.isStructured() && tile && tile.getRank() == 1 &&
+         tile.getDimSize(0) > 1 && !tile.getElementType().isInteger(1) &&
+         !op.getMask() && op.getBoundaryCheck().empty() && !isVolatile &&
+         offsets.fullOffsets &&
+         !getConstantIntValue(offsets.axes.front().stride);
+}
+
+template <typename Op>
+bool canUseAtomicTemplate(Op op, const AccessInfo &access) {
+  auto tile = access.tile;
+  if (op.getScope() == MemSyncScope::SYSTEM || !tile || tile.getRank() == 0 ||
+      !tile.hasStaticShape() || !access.info.hasScalarBase() ||
+      !access.info.offsets.fullOffsets)
+    return false;
+  Type t = tile.getElementType();
+  if (!t.isInteger(32) && !t.isInteger(64) && !t.isF32())
+    return false;
+  if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
+    auto kind = op.getAtomicRmwOp();
+    return kind == RMWOp::ADD || kind == RMWOp::FADD || kind == RMWOp::XCHG ||
+           kind == RMWOp::MIN || kind == RMWOp::MAX;
+  }
+  return true;
 }
 
 // Only the innermost proven unit-stride run may become a copy. A mixed-radix
@@ -73,61 +123,58 @@ int64_t contiguousRun(const ptr::PtrInfo &info, RankedTensorType tile) {
   return 1;
 }
 
-// The template threshold uses the entire contiguous suffix, even when the
-// row copier emits separate transfers for each innermost row.
-bool reachesTemplateThreshold(const ptr::OffsetInfo &offsets, Type element,
-                              int64_t innerRun) {
-  int64_t elements = innerRun;
-  int64_t bytes = (element.getIntOrFloatBitWidth() + 7) / 8;
-  int64_t minimum = 128 / bytes + 1;
-  if (innerRun == offsets.getShape().back()) {
-    for (int i = static_cast<int>(offsets.axes.size()) - 2;
-         i >= 0 && elements < minimum; --i) {
-      int64_t size = offsets.getShape()[i];
-      if (size == 1)
-        continue;
-      if (size < 1 || !offsets.axes[i].stride ||
-          !isConstantIntValue(offsets.axes[i].stride, elements))
-        break;
-      if (size >= llvm::divideCeil(minimum, elements))
-        return true;
-      elements *= size;
-    }
-  }
-  return elements >= minimum;
-}
-
 // Unit-stride rows can be transferred independently. A single memref for
 // the whole rectangle additionally requires a pitch at least as wide as
 // a row, even when reading repeated addresses is legal.
-bool hasDynamicRowPitch(const Access &access) {
+bool hasDynamicRowPitch(const AccessInfo &access) {
   auto tile = access.tile;
   if (!tile || tile.getRank() != 2 || !tile.hasStaticShape() ||
-      tile.getDimSize(0) <= 1 || tile.getDimSize(1) <= 1 || access.residual ||
-      access.info.block || !access.isStructured())
+      tile.getDimSize(0) <= 1 || tile.getDimSize(1) <= 1 ||
+      access.mask.residual || access.info.block || !access.isStructured())
     return false;
   const auto &axes = access.info.offsets.axes;
   return isConstantIntValue(axes[1].stride, 1) &&
          !getConstantIntValue(axes[0].stride);
 }
 
-bool hasAlignedRows(RankedTensorType tile, uint64_t interleave = 1) {
+bool hasAlignedRows(RankedTensorType tile) {
   constexpr uint64_t ubBlockBits = 32 * 8;
-  uint64_t width = interleave * tile.getDimSize(1);
+  uint64_t width = tile.getDimSize(1);
   return width * tile.getElementTypeBitWidth() % ubBlockBits == 0;
 }
 
-// collectPairedLoads has proved that the two stride-2 loads cover the
-// widened row exactly. Source indices can repeat: each iteration writes
-// a distinct row of whole UB blocks in the new allocation.
-bool canPairIndexedRows(const Access &access) {
+// A read can repeat GM rows. Distinct iterations must write disjoint
+// whole UB blocks and share neither a mask nor a partial boundary.
+bool canParallelizeRows(LoadOp op, const AccessInfo &access,
+                        AccessTarget target, int64_t run) {
   auto tile = access.tile;
-  return tile.getRank() == 2 && tile.getDimSize(0) > 1 &&
-         access.info.offsets.axes.front().kind == ptr::AxisKind::Unknown &&
-         hasAlignedRows(tile, /*interleave=*/2);
+  return target.regBase && target.singleAiv() && tile && tile.getRank() == 2 &&
+         tile.getDimSize(0) > 1 && run == tile.getDimSize(1) && run > 1 &&
+         !op.getMask() && op.getBoundaryCheck().empty() &&
+         hasAlignedRows(tile) &&
+         access.info.offsets.axes.front().kind == ptr::AxisKind::Unknown;
 }
 
-bool needsPitchedStore(const Access &access) {
+// A single copy can feed multiple strided slices of the same rows.
+// Short rows with a single consumer still benefit from the indirect
+// template. Inspect only the live layout, including on replayed TTIR.
+bool preferParallelRows(LoadOp op) {
+  if (op->use_empty() || op->hasOneUse())
+    return false;
+  auto shape = cast<RankedTensorType>(op.getType()).getShape();
+  return llvm::all_of(op->getUsers(), [&](Operation *user) {
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(user);
+    if (!slice || slice.getType().getRank() != 2)
+      return false;
+    auto strides = slice.getStaticStrides();
+    auto sizes = slice.getStaticSizes();
+    return strides.front() == 1 && sizes.front() == shape.front() &&
+           strides.back() > 1 && shape.back() % strides.back() == 0 &&
+           sizes.back() == shape.back() / strides.back();
+  });
+}
+
+bool needsPitchedStore(const AccessInfo &access) {
   auto tile = access.tile;
   if (!hasDynamicRowPitch(access) || !tile.getElementType().isIntOrFloat() ||
       tile.getElementType().isInteger(1))
@@ -135,7 +182,7 @@ bool needsPitchedStore(const Access &access) {
   return !hasAlignedRows(tile);
 }
 
-std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const Access &access,
+std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const AccessInfo &access,
                                          bool regBase, int64_t rowRun) {
   auto tile = access.tile;
   if (!tile || tile.getRank() != 2 || !tile.hasStaticShape() ||
@@ -150,7 +197,7 @@ std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const Access &access,
   if (regBase)
     return std::nullopt;
   // A single column is already one complete matrix row per iteration.
-  if (rowRun > 1 || tile.getDimSize(1) == 1 || access.residual ||
+  if (rowRun > 1 || tile.getDimSize(1) == 1 || access.mask.residual ||
       !op.getBoundaryCheck().empty())
     return MatrixLoad::Rows;
 
@@ -163,55 +210,175 @@ std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const Access &access,
   return MatrixLoad::Gather;
 }
 
+// A copy axis must describe one legal view and share its lane predicate.
+// On MemBase, only contiguous rows (possibly with a pitch) are safe. On
+// RegBase an invariant outer axis can also carry a positive-stride column.
+template <typename Op> bool canCopyWhole(Op op, const AccessInfo &access) {
+  if constexpr (std::is_same_v<Op, LoadOp>)
+    return !op.getIsVolatile() &&
+           !getElementTypeOrSelf(op.getType()).isInteger(1) &&
+           access.canCopyWhole();
+  else
+    return access.tile && !access.tile.getElementType().isInteger(1) &&
+           access.canCopyWhole();
+}
+
+template <typename Op>
+SmallVector<unsigned, 2> getSIMDCopyAxes(Op op, const AccessInfo &access,
+                                         AccessTarget target, bool isVolatile,
+                                         int64_t run) {
+  auto tile = access.tile;
+  if (!tile || !tile.hasStaticShape() || tile.getRank() == 0 ||
+      !access.info.hasScalarBase() || tile.getElementType().isInteger(1) ||
+      (!op.getBoundaryCheck().empty() && !access.info.block))
+    return {};
+  if constexpr (std::is_same_v<Op, LoadOp>)
+    if (op.getIsVolatile())
+      return {};
+  const auto &mask = access.mask;
+  const auto &invariant = mask.residualInvariantAxes;
+  unsigned last = tile.getRank() - 1;
+  if (!mask.residual || (!invariant.empty() && invariant.back())) {
+    if (run <= 1)
+      return {};
+    if (op.getBoundaryCheck().empty() && getRowPitch(access, last, run))
+      return {last - 1, last};
+    return {last};
+  }
+  if (!target.regBase || isVolatile || !op.getBoundaryCheck().empty())
+    return {};
+  for (unsigned axis = 0; axis < invariant.size(); ++axis) {
+    const auto &layout = access.info.offsets.axes[axis];
+    if (invariant[axis] && tile.getDimSize(axis) > 1 &&
+        layout.kind != ptr::AxisKind::Unknown &&
+        getConstantIntValue(layout.stride).value_or(0) > 0)
+      return {axis};
+  }
+  return {};
+}
+
+template <typename Op>
+bool preferIndirectTemplate(Op op, const AccessInfo &access,
+                            ArrayRef<unsigned> copyAxes, int64_t run,
+                            bool parallelRows) {
+  if (copyAxes.empty())
+    return true;
+  // A column copy is already guarded by a single shared residual predicate.
+  if (parallelRows || copyAxes.back() + 1 != access.tile.getRank())
+    return false;
+  // A transpose moving the contiguous axis consumes the copied rows in
+  // their memory order. Keep the aligned transfer into the transpose input.
+  if constexpr (std::is_same_v<Op, LoadOp>) {
+    if (run == access.tile.getShape().back() && op->hasOneUse()) {
+      if (auto trans = dyn_cast<TransOp>(*op->user_begin());
+          trans && trans.getOrder().back() != access.tile.getRank() - 1)
+        return false;
+    }
+  }
+  return getContiguousBytes(access.info.offsets, access.tile.getElementType(),
+                            run) <= indirectThresholdBytes;
+}
+
+template <typename Op>
+FailureOr<AccessInfo> analyzeAccess(Op op, ptr::PtrAnalysis &analysis) {
+  auto info = analyzePointer(op.getPtr(), analysis);
+  if (failed(info))
+    return failure();
+  Type type;
+  if constexpr (std::is_same_v<Op, StoreOp>)
+    type = op.getValue().getType();
+  else
+    type = op.getType();
+  MaskDecomposition mask;
+  if constexpr (!std::is_same_v<Op, AtomicCASOp>) {
+    if (Value predicate = op.getMask()) {
+      // Sibling regions may share the same mask. Place all derived bounds
+      // at its definition so they dominate either use and can be CSE'd.
+      auto &builder = analysis.getBuilder();
+      OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPointAfterValue(predicate);
+      mask = decomposeMask(predicate, op.getLoc(), analysis);
+    }
+  }
+  return AccessInfo{std::move(*info), std::move(mask),
+                    dyn_cast<RankedTensorType>(type)};
+}
+
 template <typename Op>
 class LowerAccess final : public OpConversionPattern<Op> {
 public:
-  LowerAccess(const TypeConverter &converter, MLIRContext *ctx,
-              const AccessFacts &facts, bool compileOn91095,
-              triton::ascend::CompileMode mode, bool singleAiv)
-      : OpConversionPattern<Op>(converter, ctx), facts(facts),
-        compileOn91095(compileOn91095),
-        templates(compileOn91095 && triton::ascend::isSimtTemplateMode(mode)),
-        singleAiv(singleAiv) {}
+  LowerAccess(MLIRContext *ctx, ptr::PtrAnalysis &analysis,
+              const DenseSet<Operation *> &volatileLoads,
+              const AtomicGroups &groups, AccessTarget target)
+      : OpConversionPattern<Op>(ctx), analysis(analysis),
+        volatileLoads(volatileLoads), groups(groups), target(target) {}
 
   LogicalResult
   matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Type type;
-    if constexpr (std::is_same_v<Op, StoreOp>)
-      type = op.getValue().getType();
-    else
-      type = op.getType();
-    auto pointer = facts.pointers.find(op.getPtr());
-    if (pointer == facts.pointers.end())
+    auto access = analyzeAccess(op, analysis);
+    if (failed(access))
       return op.emitError("missing pointer analysis for memory access");
-    auto mask = facts.masks.find(getMask(op));
-    const MaskDecomposition unmasked;
-    const auto &parts = mask == facts.masks.end() ? unmasked : mask->second;
-    Access access{pointer->second, dyn_cast<RankedTensorType>(type),
-                  parts.bounds ? &*parts.bounds : nullptr, parts.residual,
-                  parts.residualInvariantAxes};
     if constexpr (std::is_same_v<Op, AtomicRMWOp> ||
                   std::is_same_v<Op, AtomicCASOp>)
-      return lowerAtomic(op, adaptor, access, rewriter);
+      return lowerAtomic(op, adaptor, *access, rewriter);
     else
-      return lowerLoadStore(op, adaptor, access, rewriter);
+      return lowerLoadStore(op, adaptor, *access, rewriter);
   }
 
 private:
   LogicalResult lowerAtomic(Op op, typename Op::Adaptor adaptor,
-                            const Access &access,
+                            AccessInfo &access,
                             ConversionPatternRewriter &rewriter) const {
     const auto &info = access.info;
     auto tile = access.tile;
+    const bool templates = target.useTemplates();
+    auto func = op->template getParentOfType<triton::FuncOp>();
+    Type elem = getElementTypeOrSelf(op.getType());
+    unsigned width = elem.getIntOrFloatBitWidth();
+    const AtomicFacts group = groups.lookup({func.getOperation(), width});
+    // RegBase updates adjacent bytes and halfwords with a single i32 CAS.
+    // Even disjoint CTA and GPU addresses can occupy the same physical
+    // word. A competing DMA must participate in the retry protocol.
+    const bool subwordRetry =
+        templates && (width == 8 || width == 16) &&
+        (group.needsSingleAiv ||
+         groups.lookup({func.getOperation(), width == 8 ? 16u : 8u})
+             .needsSingleAiv);
+    const bool singleAiv =
+        target.singleAiv() || group.needsSingleAiv || subwordRetry;
+    bool vectorAtomic = target.requiresCube && singleAiv;
+    bool forceCas = false;
     bool whole =
-        facts.blockAtomicCandidates.contains(op) && access.canUseBlock();
+        access.canCopyWhole() &&
+        ptr::detail::hasNonWrappingAccessOffsets(info.offsets.fullOffsets);
     Location loc = op.getLoc();
     bool blockDma = false;
     bool laneDma = false;
     bool blockXchg = false;
+    bool shareLock = false;
     if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
+      // A software CAS and an unlocked DMA to the same storage can lose an
+      // update even when the DMA result is unused.
+      auto kind = op.getAtomicRmwOp();
+      bool isUnsigned = kind == RMWOp::UMIN || kind == RMWOp::UMAX;
+      bool isExtremum = isUnsigned || kind == RMWOp::MIN || kind == RMWOp::MAX;
       bool supportsDma = hasDmaAtomic(op);
+      bool gpuWord =
+          singleAiv && op.getScope() == MemSyncScope::GPU && width >= 8;
+      bool shared = supportsDma &&
+                    (subwordRetry ||
+                     (gpuWord && !templates && group.needsSharedProtocol()));
+      // MemBase unifies unordered locks inside one vector kernel. Keep a
+      // whole addition in DMA under that lock. An irregular access still
+      // needs the original per-lane addresses, masks and retry loop.
+      shareLock = shared && !target.regBase && target.singleAiv() &&
+                  !group.hasGpuUnsignedExtremum && whole && tile &&
+                  (kind == RMWOp::ADD || kind == RMWOp::FADD);
+      forceCas = (gpuWord && group.hasGpuUnsignedExtremum && isExtremum &&
+                  isa<IntegerType>(elem)) ||
+                 (shared && !shareLock);
+      supportsDma &= !forceCas;
       bool permitsDmaResult =
           op->use_empty() ||
           (!templates && singleAiv && op.getScope() == MemSyncScope::GPU);
@@ -237,167 +404,145 @@ private:
     auto lower = [&]() -> LogicalResult {
       if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
         if (blockDma || blockXchg)
-          return emitBlockAtomicRMW(op, adaptor, facts.pointers, access.bounds,
-                                    rewriter);
+          return emitBlockAtomicRMW(op, adaptor, analysis, access.bounds(),
+                                    target.regBase, shareLock, rewriter);
         if (laneDma)
-          return emitUnstructured(op, adaptor, facts, access, templates,
-                                  rewriter);
+          return emitLanes(op, adaptor, access, templates, rewriter,
+                           vectorAtomic, forceCas);
       } else if (!templates && singleAiv && whole && tile &&
                  op.getScope() == MemSyncScope::GPU) {
-        return emitBlockAtomicCAS(op, adaptor, facts.pointers, rewriter);
+        return emitBlockAtomicCAS(op, adaptor, analysis, rewriter);
       }
       // In a mixed program other vector subblocks can see the VF output
       // initializer instead of the old value. CAS retries also need it.
       if (!singleAiv)
         return op.emitError("this atomic requires one AIV executor per "
                             "program to observe the old value");
-      if (templates && op.getScope() != MemSyncScope::SYSTEM && tile &&
-          tile.hasStaticShape() && info.hasScalarBase() &&
-          info.offsets.fullOffsets) {
-        Type t = tile.getElementType();
-        bool direct = t.isInteger(32) || t.isInteger(64) || t.isF32();
-        if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
-          auto kind = op.getAtomicRmwOp();
-          direct &= kind == RMWOp::ADD || kind == RMWOp::FADD ||
-                    kind == RMWOp::XCHG || kind == RMWOp::MIN ||
-                    kind == RMWOp::MAX;
-        }
-        if (direct)
-          return emitAtomicTile(op, adaptor, info, rewriter);
-      }
-      return emitUnstructured(op, adaptor, facts, access, templates, rewriter);
+      if (templates && !forceCas && canUseAtomicTemplate(op, access))
+        return emitAtomicTile(op, adaptor, info, rewriter);
+      return emitLanes(op, adaptor, access, templates, rewriter, vectorAtomic,
+                       forceCas);
     };
     if (failed(lower()))
       return failure();
     if (scalarGM || semantics == MemSemantic::ACQUIRE ||
-        semantics == MemSemantic::ACQUIRE_RELEASE)
+        semantics == MemSemantic::ACQUIRE_RELEASE) {
+      // A later address query can sample the result just after the source
+      // op. Finish synchronization before that point.
+      rewriter.setInsertionPoint(op);
       atomicFence(loc, rewriter);
+    }
     return success();
   }
 
   LogicalResult lowerLoadStore(Op op, typename Op::Adaptor adaptor,
-                               const Access &access,
-                               ConversionPatternRewriter &rewriter) const {
-    const auto &info = access.info;
-    auto tile = access.tile;
-    bool whole = access.canUseBlock();
-    bool singleLoad = false;
-    if constexpr (std::is_same_v<Op, LoadOp>)
-      singleLoad = tile && tile.hasStaticShape() &&
-                   tile.getNumElements() == 1 &&
-                   !tile.getElementType().isInteger(1) &&
-                   !facts.volatileLoads.contains(op);
-    bool canIndirect =
-        templates && !singleLoad && !op->hasAttr(ImplicitPermuteHandledTAG) &&
-        (!info.offsets.hasStructuredForm() || access.residual) &&
-        canUseIndirectTemplate(info, tile) && op.getBoundaryCheck().empty();
-
-    if constexpr (std::is_same_v<Op, LoadOp>) {
-      if (auto next = facts.adjacentLoads.lookup(op); singleAiv && next) {
-        bool parallelRows = compileOn91095 && canPairIndexedRows(access);
-        if (!templates || tile.getRank() == 1 || (canIndirect && parallelRows))
-          return emitAdjacentLoads(op, next, facts, access, parallelRows,
-                                   rewriter);
-      }
-      if (tile && tile.hasStaticShape() && tile.getNumElements() > 1 &&
-          !op.getMask() && !op.getIsVolatile() &&
-          op.getBoundaryCheck().empty() && info.hasScalarBase() &&
-          info.offsets.isUniform())
-        return emitUniformLoad(op, adaptor, facts, access, templates, rewriter);
-      if (access.isStructured() && tile && tile.getRank() == 1 &&
-          tile.getDimSize(0) > 1 && !tile.getElementType().isInteger(1) &&
-          !op.getMask() && op.getBoundaryCheck().empty() &&
-          !facts.volatileLoads.contains(op) && info.offsets.fullOffsets &&
-          !getConstantIntValue(info.offsets.axes.front().stride))
-        return emitDynamicStrideLoad(op, adaptor, facts, access, rewriter);
-      if (whole && !op.getIsVolatile() &&
-          !getElementTypeOrSelf(op.getType()).isInteger(1))
-        return emitBlockLoad(op, adaptor, facts.pointers, access.bounds,
-                             facts.pairedLoads.contains(op), rewriter);
-    } else {
-      if (whole && tile && !tile.getElementType().isInteger(1))
-        return emitBlockStore(op, adaptor, facts.pointers, access.bounds,
-                              rewriter);
-      if (!compileOn91095 && op.getBoundaryCheck().empty() &&
-          needsPitchedStore(access))
-        return emitPitchedStore(op, adaptor, facts, access, rewriter);
-    }
-    int64_t run = contiguousRun(info, tile);
-    bool rowMask = !access.residual || (!access.invariantAxes.empty() &&
-                                        access.invariantAxes.back());
-    bool rowCopy = run > 1 && rowMask &&
-                   (op.getBoundaryCheck().empty() || info.block) &&
-                   !tile.getElementType().isInteger(1);
-    auto finish = [&](FailureOr<Value> result) -> LogicalResult {
-      if (failed(result))
-        return failure();
-      if constexpr (std::is_same_v<Op, LoadOp>)
-        rewriter.replaceOp(op, *result);
-      else
-        rewriter.eraseOp(op);
-      return success();
+                               const AccessInfo &access,
+                               ConversionPatternRewriter &rw) const {
+    const bool isVolatile = volatileLoads.contains(op);
+    auto lowerGeneral = [&](Op source) {
+      return lowerGeneralAccess(source, adaptor, access, isVolatile, rw);
     };
-    if constexpr (std::is_same_v<Op, LoadOp>) {
-      rowCopy &= !op.getIsVolatile();
-      if (!singleAiv) {
-        int64_t width = rowCopy ? run : 1;
-        if (auto matrix = planMatrixLoad(op, access, compileOn91095, width))
-          return finish(emitMatrixLoad(op, adaptor, facts, access, *matrix,
-                                       width, compileOn91095, rewriter));
-      }
-    }
-    if (rowCopy &&
-        (!canIndirect ||
-         reachesTemplateThreshold(info.offsets, tile.getElementType(), run)))
-      return finish(emitSlices(op, adaptor, facts, access, tile.getRank() - 1,
-                               run, 1, SliceKind::Vector, rewriter));
-    // A predicate that is invariant along an outer axis can guard a
-    // strided slice, even when it varies along the contiguous inner axis.
-    // Leave row-invariant masks to the profitability decision above. Only
-    // known positive strides can describe a column copy.
-    // Buffer-based targets cannot safely lower these column copies; use
-    // guarded lanes there and keep this path on RegBase.
-    bool canSlice = compileOn91095 && access.residual && !rowMask && tile &&
-                    !tile.getElementType().isInteger(1) &&
-                    op.getBoundaryCheck().empty() && info.hasScalarBase();
-    if constexpr (std::is_same_v<Op, LoadOp>)
-      canSlice &= !facts.volatileLoads.contains(op);
-    if (canSlice) {
-      const auto &axes = info.offsets.axes;
-      const auto &invariant = access.invariantAxes;
-      for (unsigned axis = 0; axis < invariant.size(); ++axis) {
-        if (!invariant[axis] || tile.getDimSize(axis) <= 1 ||
-            axes[axis].kind == ptr::AxisKind::Unknown)
-          continue;
-        auto stride = getConstantIntValue(axes[axis].stride);
-        if (stride && *stride > 0)
-          return finish(emitSlices(op, adaptor, facts, access, axis,
-                                   tile.getDimSize(axis), *stride,
-                                   SliceKind::Vector, rewriter));
-      }
-    }
-    if (canIndirect)
-      return emitIndirectTemplate(op, adaptor, info,
-                                  facts.volatileLoads.contains(op), rewriter);
+    if (!target.useTemplates() ||
+        (!op.getBoundaryCheck().empty() && !access.info.block))
+      return lowerGeneral(op);
+    auto stride = getStaticTemplateStride(op, op.getPtr(), access);
+    if (!stride)
+      return lowerGeneral(op);
 
-    return emitUnstructured(op, adaptor, facts, access, templates, rewriter);
+    // A masked single tile can have zero active lanes on over-launched
+    // programs. Keep its exact predicate even for power-of-two strides.
+    bool powerOfTwo = llvm::isPowerOf2_64(*stride);
+    if ((!access.info.block && isMaskedSingleTile(op.getMask(), access.tile)) ||
+        (!powerOfTwo &&
+         (access.tile.getRank() > 3 || !fitsStrideTemplate(access))))
+      return emitStridedIndirect(op, adaptor, access, isVolatile, rw);
+    if (!powerOfTwo) {
+      auto guards =
+          getStrideGuardAxes(op, op.getPtr(), op.getBoundaryCheck(), access);
+      if (guards)
+        return emitStrideTemplate<Op>(op, adaptor, access, *guards,
+                                      lowerGeneral, rw);
+    }
+    return lowerGeneral(op);
   }
 
-  const AccessFacts &facts;
-  bool compileOn91095;
-  bool templates;
-  bool singleAiv;
-};
+  LogicalResult lowerGeneralAccess(Op op, typename Op::Adaptor adaptor,
+                                   const AccessInfo &access, bool isVolatile,
+                                   ConversionPatternRewriter &rw) const {
+    auto tile = access.tile;
+    if constexpr (std::is_same_v<Op, LoadOp>) {
+      if (canBranchOnStride(op, access, isVolatile))
+        return emitDynamicStrideLoad(op, adaptor, analysis, access, rw);
+    }
 
+    int64_t run = contiguousRun(access.info, tile);
+    bool whole = canCopyWhole(op, access);
+    SmallVector<unsigned, 2> axes;
+    bool parallelRows = false;
+    auto finish = [&](FailureOr<Value> result) -> LogicalResult {
+      if (failed(result))
+        return op.emitError("failed to emit the selected memory transfer");
+      if constexpr (std::is_same_v<Op, LoadOp>)
+        rw.replaceOp(op, *result);
+      else
+        rw.eraseOp(op);
+      return success();
+    };
+    auto emitSIMDAccess = [&]() -> LogicalResult {
+      if (whole) {
+        if constexpr (std::is_same_v<Op, LoadOp>)
+          return emitBlockLoad(op, adaptor, analysis, access, target, rw);
+        else
+          return emitBlockStore(op, adaptor, analysis, access, target, rw);
+      }
+      if (axes.empty())
+        return emitLanes(op, adaptor, access, target.useTemplates(), rw);
+      unsigned axis = axes.back();
+      bool row = axis + 1 == tile.getRank();
+      int64_t width = row ? run : tile.getDimSize(axis);
+      int64_t stride =
+          row ? 1 : *getConstantIntValue(access.info.offsets.axes[axis].stride);
+      return finish(emitSlices(op, adaptor, access, axes, width, stride,
+                               SliceKind::Vector, parallelRows, rw));
+    };
+    if (whole)
+      return emitSIMDAccess();
+    axes = getSIMDCopyAxes(op, access, target, isVolatile, run);
+    if constexpr (std::is_same_v<Op, LoadOp>) {
+      if (target.requiresCube) {
+        int64_t width = axes.empty() ? 1 : run;
+        if (auto matrix = planMatrixLoad(op, access, target.regBase, width))
+          return finish(emitMatrixLoad(op, adaptor, analysis, access, *matrix,
+                                       width, target.regBase, rw));
+      }
+      parallelRows = !isVolatile && !axes.empty() &&
+                     canParallelizeRows(op, access, target, run) &&
+                     preferParallelRows(op);
+    } else {
+      if (!target.regBase && op.getBoundaryCheck().empty() &&
+          needsPitchedStore(access))
+        return emitPitchedStore(op, adaptor, analysis, access, target, rw);
+    }
+    if (target.useTemplates() &&
+        supportsIndirectTemplate(op, access, isVolatile) &&
+        preferIndirectTemplate(op, access, axes, run, parallelRows))
+      return emitIndirectTemplate(op, adaptor, access.info, isVolatile, rw);
+    return emitSIMDAccess();
+  }
+
+  ptr::PtrAnalysis &analysis;
+  const DenseSet<Operation *> &volatileLoads;
+  const AtomicGroups &groups;
+  const AccessTarget target;
+};
 } // namespace
 
 void populateAccessPatterns(RewritePatternSet &patterns,
-                            const TypeConverter &converter,
-                            const AccessFacts &facts, bool compileOn91095,
-                            triton::ascend::CompileMode mode, bool singleAiv) {
+                            ptr::PtrAnalysis &analysis,
+                            const DenseSet<Operation *> &volatileLoads,
+                            const AtomicGroups &groups, AccessTarget target) {
   patterns.add<LowerAccess<LoadOp>, LowerAccess<StoreOp>,
                LowerAccess<AtomicRMWOp>, LowerAccess<AtomicCASOp>>(
-      converter, patterns.getContext(), facts, compileOn91095, mode, singleAiv);
+      patterns.getContext(), analysis, volatileLoads, groups, target);
 }
-
 } // namespace mlir::triton::memory_access

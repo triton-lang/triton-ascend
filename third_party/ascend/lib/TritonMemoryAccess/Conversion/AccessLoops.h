@@ -23,61 +23,37 @@
 #ifndef TRITON_MEMORY_ACCESS_ACCESS_LOOPS_H
 #define TRITON_MEMORY_ACCESS_ACCESS_LOOPS_H
 
-#include "AccessFacts.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include <utility>
 
 namespace mlir::triton::memory_access {
-struct Access;
-struct LaneAddress {
-  Value base;
-  Value index;
-};
+struct AccessInfo;
+enum class SliceKind { Vector, Matrix };
 
-enum class SliceKind { Vector, Matrix, ParallelRows };
+std::optional<int64_t> getRowPitch(const AccessInfo &access, unsigned axis,
+                                   int64_t run);
 
-Value remapField(OpFoldResult field, Location loc,
-                 ConversionPatternRewriter &rewriter);
+/// Materialize [start, end) at the current nesting depth of a lane loop.
+std::pair<Value, Value> materializeLaneRange(const AccessInfo &access,
+                                             unsigned axis, Value zero,
+                                             Location loc,
+                                             ConversionPatternRewriter &rw);
 
-Value indexValue(Value value, Location loc, OpBuilder &builder);
-
-FailureOr<LaneAddress> getLaneAddress(const ptr::PtrInfo &info,
-                                      const AccessFacts &facts,
-                                      ValueRange indices, Location loc,
-                                      ConversionPatternRewriter &rewriter);
-
-Value accessView(LaneAddress addr, ArrayRef<OpFoldResult> sizes,
-                 ArrayRef<int64_t> strides, Location loc,
-                 ConversionPatternRewriter &rewriter);
-
-// Drop only the unit dimensions outside the logical transfer shape.
-Value makeTransferSubview(Value buffer, ArrayRef<int64_t> shape,
-                          ArrayRef<OpFoldResult> offsets,
-                          ArrayRef<OpFoldResult> sizes, Location loc,
-                          ConversionPatternRewriter &rewriter);
-
-OpFoldResult remapBound(OpFoldResult bound,
-                        ConversionPatternRewriter &rewriter);
-
-Value enterAccessLoop(Operation *op, Value lower, Value upper, Value step,
-                      ConversionPatternRewriter &rw, bool onVectorCore = true,
-                      bool parallelRows = false);
-
+/// Copy a rectangle per iteration, retaining the rank required by the consumer.
 template <typename Op>
-FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,
-                          ValueRange indices, Value storeBuffer, bool templates,
-                          ConversionPatternRewriter &rewriter);
+FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
+                            const AccessInfo &access,
+                            ArrayRef<unsigned> copyAxes, int64_t run,
+                            int64_t stride, SliceKind kind, bool parallelRows,
+                            ConversionPatternRewriter &rewriter);
 
+/// Visit individual lanes with their own predicates and optional results.
 template <typename Op>
-FailureOr<Value>
-emitSlices(Op op, typename Op::Adaptor adaptor, const AccessFacts &facts,
-           const Access &access, unsigned copyAxis, int64_t run, int64_t stride,
-           SliceKind kind, ConversionPatternRewriter &rewriter);
-
-template <typename Op>
-LogicalResult emitUnstructured(Op op, typename Op::Adaptor adaptor,
-                               const AccessFacts &facts, const Access &access,
-                               bool templates,
-                               ConversionPatternRewriter &rewriter);
+LogicalResult emitLanes(Op op, typename Op::Adaptor adaptor,
+                        const AccessInfo &access, bool templates,
+                        ConversionPatternRewriter &rewriter,
+                        bool vectorAtomic = false, bool forceCas = false);
 
 } // namespace mlir::triton::memory_access
 #endif

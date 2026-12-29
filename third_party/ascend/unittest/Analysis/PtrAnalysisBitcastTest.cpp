@@ -25,6 +25,7 @@
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -307,6 +308,248 @@ TEST(PtrAnalysisBitcast, DynamicShapeKeepsSameWidthButRejectsRescaling) {
   ASSERT_TRUE(succeeded(result));
   EXPECT_EQ(result->offsets.fullOffsets, source->offsets.fullOffsets);
   EXPECT_TRUE(result->getElementType().isF32());
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisBitcast, DynamicLayoutMissDoesNotHideMisalignment) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(module {
+    tt.func @dynamic(%base: !tt.ptr<i8>, %shift: i32, %n: index) {
+      %five = arith.constant 5 : i32
+      %bad = tt.addptr %base, %five : !tt.ptr<i8>, i32
+      %p = tt.splat %bad : !tt.ptr<i8> -> tensor<4x!tt.ptr<i8>>
+      %d = tensor.cast %p : tensor<4x!tt.ptr<i8>> to tensor<?x!tt.ptr<i8>>
+      %invalid = tt.bitcast %d {tag="invalid"} : tensor<?x!tt.ptr<i8>> -> tensor<?x!tt.ptr<i32>>
+      %empty = tensor.extract_slice %p[0] [0] [1] : tensor<4x!tt.ptr<i8>> to tensor<0x!tt.ptr<i8>>
+      %zero = tensor.cast %empty : tensor<0x!tt.ptr<i8>> to tensor<?x!tt.ptr<i8>>
+      %none = tt.bitcast %zero {tag="none"} : tensor<?x!tt.ptr<i8>> -> tensor<?x!tt.ptr<i32>>
+      %slice = tensor.extract_slice %p[0] [%n] [1] : tensor<4x!tt.ptr<i8>> to tensor<?x!tt.ptr<i8>>
+      %maybe = tt.bitcast %slice {tag="maybe"} : tensor<?x!tt.ptr<i8>> -> tensor<?x!tt.ptr<i32>>
+      %unknown = tt.addptr %base, %shift : !tt.ptr<i8>, i32
+      %q = tt.splat %unknown : !tt.ptr<i8> -> tensor<4x!tt.ptr<i8>>
+      %e = tensor.cast %q : tensor<4x!tt.ptr<i8>> to tensor<?x!tt.ptr<i8>>
+      %miss = tt.bitcast %e {tag="miss"} : tensor<?x!tt.ptr<i8>> -> tensor<?x!tt.ptr<i32>>
+      %i = tt.make_range {start=0:i32, end=4:i32} : tensor<4xi32>
+      %row = tt.addptr %q, %i : tensor<4x!tt.ptr<i8>>, tensor<4xi32>
+      %erased = tensor.cast %row : tensor<4x!tt.ptr<i8>> to tensor<?x!tt.ptr<i8>>
+      %stride = tt.bitcast %erased {tag="stride"} : tensor<?x!tt.ptr<i8>> -> tensor<?x!tt.ptr<i32>>
+      tt.return
+    }})mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder builder(f.getBody().front().getTerminator());
+  PtrAnalysis analysis(builder);
+  SmallVector<std::string> errors;
+  ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
+    EXPECT_EQ(diagnostic.getSeverity(), DiagnosticSeverity::Error);
+    errors.push_back(diagnostic.str());
+    return success();
+  });
+
+  PtrAnalysis::FailureKind reason;
+  for (StringRef name : {"invalid", "none", "maybe", "miss", "stride"}) {
+    SCOPED_TRACE(name.str());
+    Value value = tagged(f, name);
+    auto op = value.getDefiningOp<triton::BitcastOp>();
+    auto source = analysis.analyze(op.getSrc());
+    ASSERT_TRUE(succeeded(source));
+    // The same origin is an actual offset only for a nonempty tile.
+    if (name == "invalid" || name == "none" || name == "maybe")
+      ASSERT_EQ(getConstantIntValue(source->offsets.scalarOffset), 5);
+    if (name == "stride")
+      ASSERT_EQ(getConstantIntValue(source->offsets.axes[0].stride), 1);
+    unsigned n = count(f);
+    EXPECT_TRUE(failed(analysis.analyze(value)));
+    ASSERT_TRUE(failed(analysis.analyzeForAccess(value, reason)));
+    bool invalid = name == "invalid" || name == "stride";
+    EXPECT_EQ(reason, invalid ? PtrAnalysis::FailureKind::Invalid
+                              : PtrAnalysis::FailureKind::Unsupported);
+    EXPECT_FALSE(analysis.findCached(value));
+    EXPECT_EQ(count(f), n);
+  }
+  ASSERT_EQ(errors.size(), 2u);
+  EXPECT_NE(
+      errors.front().find("divisible by 4 in source elements, but found 5"),
+      std::string::npos);
+  EXPECT_NE(errors.back().find("two offsets differ by 1"), std::string::npos);
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisBitcast, UnknownRowsCannotCompensateAByteColumnStride) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(module {
+    tt.func @partial(%src: !tt.ptr<i8>, %rows: tensor<2xi32>) {
+      %i = tt.make_range {start=0:i32, end=2:i32} : tensor<2xi32>
+      %r = tt.expand_dims %rows {axis=1:i32} : tensor<2xi32> -> tensor<2x1xi32>
+      %x = tt.broadcast %r : tensor<2x1xi32> -> tensor<2x2xi32>
+      %c = tt.expand_dims %i {axis=0:i32} : tensor<2xi32> -> tensor<1x2xi32>
+      %y = tt.broadcast %c : tensor<1x2xi32> -> tensor<2x2xi32>
+      %offset = arith.addi %x, %y : tensor<2x2xi32>
+      %s = tt.splat %src : !tt.ptr<i8> -> tensor<2x2x!tt.ptr<i8>>
+      %bytes = tt.addptr %s, %offset : tensor<2x2x!tt.ptr<i8>>, tensor<2x2xi32>
+      %wide = tt.bitcast %bytes {tag="wide"} : tensor<2x2x!tt.ptr<i8>> -> tensor<2x2x!tt.ptr<i32>>
+      tt.return
+    }})mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder builder(f.getBody().front().getTerminator());
+  PtrAnalysis analysis(builder);
+  Value wide = tagged(f, "wide");
+  auto source =
+      analysis.analyze(wide.getDefiningOp<triton::BitcastOp>().getSrc());
+  ASSERT_TRUE(succeeded(source));
+  auto &offsets = source->offsets;
+  ASSERT_FALSE(offsets.hasStructuredDecomposition());
+  ASSERT_EQ(offsets.axes[0].kind, AxisKind::Unknown);
+  ASSERT_EQ(getConstantIntValue(offsets.axes[1].stride), 1);
+  SmallVector<std::string> errors;
+  ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
+    EXPECT_EQ(diagnostic.getSeverity(), DiagnosticSeverity::Error);
+    errors.push_back(diagnostic.str());
+    return success();
+  });
+  PtrAnalysis::FailureKind reason;
+  EXPECT_TRUE(failed(analysis.analyzeForAccess(wide, reason)));
+  EXPECT_EQ(reason, PtrAnalysis::FailureKind::Invalid);
+  ASSERT_EQ(errors.size(), 1u);
+  EXPECT_NE(errors.front().find("two offsets differ by 1"), std::string::npos);
+
+  // A partial origin and an unknown axis's placeholder cannot witness a lane.
+  offsets.scalarOffset = builder.getIndexAttr(5);
+  offsets.axes[0].stride = builder.getIndexAttr(1);
+  offsets.axes[1].stride = builder.getIndexAttr(4);
+  EXPECT_FALSE(
+      mlir::triton::ptr::detail::findDivisibilityViolation(offsets, 4));
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisBitcast, ScalarArgumentDivisibilityGuardsWidening) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(module {
+    tt.func @hint(%src: !tt.ptr<i8>, %a: i32 {tt.divisibility = 4 : i32},
+                  %b: i32 {tt.divisibility = 2 : i32}) {
+      %p = tt.addptr %src, %a : !tt.ptr<i8>, i32
+      %q = tt.addptr %src, %b : !tt.ptr<i8>, i32
+      %ok = tt.bitcast %p {tag="ok"} : !tt.ptr<i8> -> !tt.ptr<i32>
+      %weak = tt.bitcast %q {tag="weak"} : !tt.ptr<i8> -> !tt.ptr<i32>
+      tt.return
+    }})mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder builder(f.getBody().front().getTerminator());
+  PtrAnalysis analysis(builder);
+  unsigned warnings = 0;
+  ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
+    EXPECT_EQ(diagnostic.getSeverity(), DiagnosticSeverity::Warning);
+    EXPECT_NE(diagnostic.str().find("Ensure divisibility at runtime"),
+              std::string::npos);
+    ++warnings;
+    return success();
+  });
+  PtrAnalysis::FailureKind reason;
+  for (StringRef name : {"ok", "weak"}) {
+    Value value = tagged(f, name);
+    auto info = analysis.analyzeForAccess(value, reason);
+    ASSERT_TRUE(succeeded(info));
+    EXPECT_EQ(warnings, name == "ok" ? 0u : 1u);
+    expectAddresses(value, *info, builder,
+                    {{f.getArgument(0), {llvm::APInt(64, 4096)}},
+                     {f.getArgument(1), {llvm::APInt(32, -4, true)}},
+                     {f.getArgument(2), {llvm::APInt(32, 12)}}});
+  }
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisBitcast, DynamicOriginRequiresDivisibleVaryingStrides) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(module {
+    tt.func @strides(%src: !tt.ptr<i8>, %shift: i32, %step: i32) {
+      %start = tt.addptr %src, %shift : !tt.ptr<i8>, i32
+      %p = tt.splat %start : !tt.ptr<i8> -> tensor<4x!tt.ptr<i8>>
+      %i = tt.make_range {start=0:i32, end=4:i32} : tensor<4xi32>
+      %two = arith.constant dense<2> : tensor<4xi32>
+      %groups = arith.divsi %i, %two : tensor<4xi32>
+      %pairs = tt.addptr %p, %groups : tensor<4x!tt.ptr<i8>>, tensor<4xi32>
+      %bad = tt.bitcast %pairs {tag="bad"} : tensor<4x!tt.ptr<i8>> -> tensor<4x!tt.ptr<i32>>
+      %steps = tt.splat %step : i32 -> tensor<4xi32>
+      %scaled = arith.muli %i, %steps : tensor<4xi32>
+      %strided = tt.addptr %p, %scaled : tensor<4x!tt.ptr<i8>>, tensor<4xi32>
+      %dynamic = tt.bitcast %strided {tag="dynamic"} : tensor<4x!tt.ptr<i8>> -> tensor<4x!tt.ptr<i32>>
+      %one = tt.splat %start : !tt.ptr<i8> -> tensor<1x!tt.ptr<i8>>
+      %single = tt.bitcast %one {tag="single"} : tensor<1x!tt.ptr<i8>> -> tensor<1x!tt.ptr<i32>>
+      tt.return
+    }})mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder builder(f.getBody().front().getTerminator());
+  PtrAnalysis analysis(builder);
+  SmallVector<std::string> errors;
+  unsigned warnings = 0;
+  ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
+    if (diagnostic.getSeverity() == DiagnosticSeverity::Error) {
+      errors.push_back(diagnostic.str());
+    } else {
+      EXPECT_EQ(diagnostic.getSeverity(), DiagnosticSeverity::Warning);
+      EXPECT_NE(diagnostic.str().find("Ensure divisibility at runtime"),
+                std::string::npos);
+      ++warnings;
+    }
+    return success();
+  });
+
+  // [x, x, x + 1, x + 1] has a varying outer digit and zero inner stride.
+  Value bad = tagged(f, "bad");
+  auto pairs =
+      analysis.analyze(bad.getDefiningOp<triton::BitcastOp>().getSrc());
+  ASSERT_TRUE(succeeded(pairs));
+  ASSERT_TRUE(pairs->offsets.hasStructuredDecomposition());
+  const auto &digits = pairs->offsets.axes.front().subAxes;
+  ASSERT_EQ(digits.size(), 2u);
+  ASSERT_EQ(getConstantIntValue(digits.front().stride), 1);
+  ASSERT_EQ(getConstantIntValue(digits.back().stride), 0);
+  PtrAnalysis::FailureKind reason;
+  unsigned n = count(f);
+  EXPECT_TRUE(failed(analysis.analyzeForAccess(bad, reason)));
+  EXPECT_EQ(reason, PtrAnalysis::FailureKind::Invalid);
+  EXPECT_EQ(count(f), n);
+  ASSERT_EQ(errors.size(), 1u);
+  EXPECT_NE(errors.front().find("two offsets differ by 1"), std::string::npos);
+  EXPECT_EQ(warnings, 0u);
+
+  // A singleton binding may carry any stride. It has no second displacement.
+  Value one = tagged(f, "single").getDefiningOp<triton::BitcastOp>().getSrc();
+  auto singleton = analysis.analyze(one);
+  ASSERT_TRUE(succeeded(singleton));
+  singleton->offsets.axes.front() =
+      AxisInfo(AxisKind::Structured, builder.getIndexAttr(1));
+  ASSERT_TRUE(succeeded(analysis.setInfo(one, *singleton)));
+  for (StringRef name : {"dynamic", "single"}) {
+    Value value = tagged(f, name);
+    auto op = value.getDefiningOp<triton::BitcastOp>();
+    auto source = analysis.analyze(op.getSrc());
+    ASSERT_TRUE(succeeded(source));
+    ASSERT_TRUE(source->offsets.hasStructuredForm());
+    EXPECT_FALSE(getConstantIntValue(source->offsets.scalarOffset));
+    if (name == "dynamic")
+      EXPECT_FALSE(getConstantIntValue(source->offsets.axes.front().stride));
+    auto info = analysis.analyzeForAccess(value, reason);
+    ASSERT_TRUE(succeeded(info));
+    // Two separate i32 addptr increments can sum to more than INT32_MAX.
+    expectAddresses(value, *info, builder,
+                    {{f.getArgument(0), {llvm::APInt(64, 4096)}},
+                     {f.getArgument(1), {llvm::APInt(32, INT32_MAX - 3)}},
+                     {f.getArgument(2), {llvm::APInt(32, 8)}}});
+  }
+  EXPECT_EQ(errors.size(), 1u);
+  EXPECT_EQ(warnings, 2u);
   EXPECT_TRUE(succeeded(verify(*module)));
 }
 

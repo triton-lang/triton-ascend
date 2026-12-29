@@ -1,5 +1,5 @@
 // RUN: triton-opt %s --triton-decompose-pointers '--triton-optimize-memory-access=compile-on-910-95=true' --verify-each | FileCheck %s --check-prefix=OPT
-// RUN: triton-opt %s --triton-decompose-pointers '--triton-memory-access=compile-on-910-95=true' --verify-each | FileCheck %s --check-prefix=MEM
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true' --verify-each | FileCheck %s --check-prefix=MEM
 
 // The first valid lane can be one. A length alone cannot represent that tile.
 // OPT-LABEL: tt.func public @checked_origin
@@ -42,8 +42,11 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   }
 
   // OPT-LABEL: tt.func public @checked_prefix
-  // OPT: ascend.stride_load
-  // OPT: ascend.stride_store
+  // OPT: tt.load {{.*}}boundaryCheck
+  // OPT: tt.store {{.*}}boundaryCheck
+  // MEM-LABEL: tt.func public @checked_prefix
+  // MEM: %[[READ:.*]] = {{.*}}call @triton_stride_load{{.*}}(%arg0,
+  // MEM: call @triton_stride_store{{.*}}(%arg1, {{.*}}%[[READ]]
   tt.func public @checked_prefix(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
     %n = arith.constant 7 : i64
     %s = arith.constant 3 : i64

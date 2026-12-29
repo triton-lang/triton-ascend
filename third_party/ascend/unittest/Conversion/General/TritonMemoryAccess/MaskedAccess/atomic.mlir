@@ -273,10 +273,12 @@ tt.func @atomic_add_cont_disc_i32(%arg0: !tt.ptr<i32>, %arg1: i32) {
 // -----
 
 // CHECK-LABEL: tt.func @atomic_min_f32_splat_bitcast
-// CHECK: hivm.hir.store
-// CHECK-SAME: ins({{[^)]*}}f32
-// CHECK-SAME: outs({{.*}}f32
-// CHECK-SAME: atomic = <min>
+// CHECK: scf.while
+// CHECK: arith.minsi
+// CHECK: operate=cas
+// CHECK: scf.while
+// CHECK: arith.maxui
+// CHECK: operate=cas
 tt.func @atomic_min_f32_splat_bitcast(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
   %c0_i32 = arith.constant 0 : i32
   %cst = arith.constant dense<0> : tensor<1x1x1x1xi32>
@@ -300,10 +302,12 @@ tt.func @atomic_min_f32_splat_bitcast(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) 
 // -----
 
 // CHECK-LABEL: tt.func @atomic_max_f32_scalar
-// CHECK: hivm.hir.store
-// CHECK-SAME: ins({{[^)]*}}f32
-// CHECK-SAME: outs({{.*}}f32
-// CHECK-SAME: atomic = <max>
+// CHECK: scf.while
+// CHECK: arith.maxsi
+// CHECK: operate=cas
+// CHECK: scf.while
+// CHECK: arith.minui
+// CHECK: operate=cas
 tt.func @atomic_max_f32_scalar(%arg0: f32, %arg1: !tt.ptr<f32>) {
   %c31_i32 = arith.constant 31 : i32
   %c0_i32 = arith.constant 0 : i32

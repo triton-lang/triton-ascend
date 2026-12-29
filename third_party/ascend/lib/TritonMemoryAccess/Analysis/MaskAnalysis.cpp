@@ -36,10 +36,10 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/Support/LLVM.h"
-#include "mlir/Transforms/DialectConversion.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 #include <cassert>
 #include <cstdint>
 
@@ -59,7 +59,7 @@ std::optional<MaskState> runMaskAnalysisImpl(MemAccOpTy op,
     return std::nullopt;
   }
 
-  PatternRewriter::InsertionGuard insertGuard(builder);
+  OpBuilder::InsertionGuard insertGuard(builder);
   builder.setInsertionPoint(op);
 
   MaskState mstate;
@@ -1283,42 +1283,6 @@ LogicalResult MaskState::parseInsert(tensor::InsertOp insertOp,
   return failure();
 }
 
-void MaskState::eraseInsertedOps(Operation *rawOp, PatternRewriter &rewriter) {
-  auto moduleOp = rawOp->getParentOfType<ModuleOp>();
-  SmallVector<Operation *> worklist;
-  moduleOp->walk([&](Operation *op) {
-    if (isOpTriviallyDead(op) && op->use_empty()) {
-      worklist.push_back(op);
-    }
-  });
-  while (!worklist.empty()) {
-    Operation *op = worklist.pop_back_val();
-    if (!isOpTriviallyDead(op) || !op->use_empty()) {
-      continue;
-    }
-    if (!op->getBlock()) {
-      continue;
-    }
-    SmallVector<Operation *> operandDefOps;
-    for (Value value : op->getOperands()) {
-      if (auto defOp = value.getDefiningOp()) {
-        if (defOp->getBlock()) {
-          operandDefOps.push_back(defOp);
-        }
-      }
-    }
-    LLVM_DEBUG({
-      llvm::dbgs() << "[MaskState]==> inserted op: \n"
-                   << *op << "\n[MaskState]<== is removed\n";
-    });
-
-    rewriter.eraseOp(op);
-    for (auto defOp : operandDefOps) {
-      worklist.push_back(defOp);
-    }
-  }
-}
-
 namespace {
 struct MaskFactors {
   Value rectangle;
@@ -1363,9 +1327,11 @@ MaskFactors splitMask(Value mask, Location loc, OpBuilder &builder) {
 }
 } // namespace
 
-MaskDecomposition decomposeMask(Value mask, Location loc, OpBuilder &builder) {
+MaskDecomposition decomposeMask(Value mask, Location loc,
+                                ptr::PtrAnalysis &analysis) {
   if (!mask)
     return {};
+  OpBuilder &builder = analysis.getBuilder();
   auto factors = splitMask(mask, loc, builder);
   MaskDecomposition result{std::nullopt, mask, {}};
   if (factors.rectangle) {
@@ -1379,8 +1345,6 @@ MaskDecomposition decomposeMask(Value mask, Location loc, OpBuilder &builder) {
   // may then guard an entire row with one predicate without reading inactive
   // addresses or materializing a full indirect-offset tensor.
   if (result.residual) {
-    OpBuilder::InsertionGuard insertion(builder);
-    ptr::PtrAnalysis analysis(builder);
     if (auto info = analysis.analyze(result.residual); succeeded(info))
       for (const auto &axis : info->offsets.axes)
         result.residualInvariantAxes.push_back(axis.kind ==
@@ -1390,6 +1354,11 @@ MaskDecomposition decomposeMask(Value mask, Location loc, OpBuilder &builder) {
 }
 
 bool isExactAccessMask(Value mask) {
+  // A rank-zero tensor has one predicate but no extent on which to
+  // encode it. Expanding an empty list of bounds would lose that bit.
+  auto type = dyn_cast<RankedTensorType>(mask.getType());
+  if (type && type.getRank() == 0)
+    return false;
   if (auto splat = mask.getDefiningOp<SplatOp>())
     return splat.getSrc().getType().isInteger(1);
   DenseIntElementsAttr lanes;
@@ -1423,6 +1392,53 @@ bool isExactAccessMask(Value mask) {
   if (auto both = mask.getDefiningOp<arith::AndIOp>())
     return isExactAccessMask(both.getLhs()) && isExactAccessMask(both.getRhs());
   return false;
+}
+
+// base + range(0, 16) / 4 occupies four consecutive coordinates.
+// A multiple of four cannot wrap when adding 0..3, even when the
+// computation of base itself wrapped. Keep the same argument for other
+// widths. Subtracting two i32 values and scaling by a positive i32
+// divisor, including the boundary adjustment, fits in a signed index.
+static bool isNonWrappingQuotientRange(Value value) {
+  auto add = value.getDefiningOp<arith::AddIOp>();
+  if (!add || !getElementTypeOrSelf(value.getType()).isInteger(32))
+    return false;
+  Value base = add.getLhs();
+  auto div = add.getRhs().getDefiningOp<arith::DivSIOp>();
+  if (!div) {
+    div = add.getLhs().getDefiningOp<arith::DivSIOp>();
+    base = add.getRhs();
+  }
+  if (!div || !ptr::detail::isUniformInteger(base))
+    return false;
+  auto lanes = div.getLhs().getDefiningOp<MakeRangeOp>();
+  auto divisor = ptr::detail::getIntegerConstant(div.getRhs(), 64);
+  if (!lanes || lanes.getStartAttr().getInt() != 0 ||
+      lanes.getEndAttr().getInt() != lanes.getType().getNumElements() ||
+      failed(divisor) || !divisor->isStrictlyPositive())
+    return false;
+  uint64_t span = llvm::divideCeil(uint64_t(lanes.getType().getNumElements()),
+                                   divisor->getZExtValue());
+  return span && ptr::detail::isKnownMultiple(base, llvm::PowerOf2Ceil(span));
+}
+
+bool isSliceableSelectMask(Value mask) {
+  if (isExactAccessMask(mask))
+    return true;
+  // A point may be out of bounds. SelectCanonicalizer guards the offset
+  // before slicing; ordinary memory operations cannot assume this guard.
+  while (auto *op = mask.getDefiningOp()) {
+    if (!isa<ExpandDimsOp, BroadcastOp, TransOp>(op))
+      break;
+    mask = op->getOperand(0);
+  }
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || !ptr::detail::isUniformInteger(cmp.getRhs()))
+    return false;
+  if (cmp.getPredicate() == arith::CmpIPredicate::eq)
+    return ptr::detail::isNonWrappingUnitRange(cmp.getLhs());
+  return cmp.getPredicate() == arith::CmpIPredicate::slt &&
+         isNonWrappingQuotientRange(cmp.getLhs());
 }
 
 std::optional<MaskState> runMaskAnalysis(Operation *op, OpBuilder &builder) {

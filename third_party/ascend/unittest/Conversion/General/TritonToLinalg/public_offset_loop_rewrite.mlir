@@ -32,7 +32,47 @@ module {
 
 // Both carried tensors participate in the next origin/stride. Mapping a
 // sampled origin back to a reconstructed tensor would retain tensor carriers.
+// The second stride is invariant. Folding the reconstructed constant
+// exposes a single strided destination and leaves three varying fields.
 // CHECK-LABEL: func.func @coupled_offsets
+// CHECK-DAG: %[[TWO:.*]] = arith.constant 2 : index
+// CHECK-DAG: %[[STEP:.*]] = arith.constant 8 : index
+// CHECK: scf.for {{.*}} iter_args(%[[X:[^ ]+]] = {{.*}}, %[[S:[^ ]+]] = {{.*}}, %[[Y:[^ ]+]] = {{.*}}) -> (index, index, index)
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[Y]]], sizes: [8], strides: [2]
+// CHECK: memref.load
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[DST]]
+// CHECK: %[[NX:.*]] = arith.addi %[[X]], %[[Y]] : index
+// CHECK: %[[NS:.*]] = arith.addi %[[S]], %[[TWO]] : index
+// CHECK: %[[NY:.*]] = arith.addi %[[Y]], %[[STEP]] : index
+// CHECK: scf.yield %[[NX]], %[[NS]], %[[NY]] : index, index, index
+// CHECK: return
+module {
+  tt.func public @coupled_offsets(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %range = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+    %two = arith.constant dense<2> : tensor<8xi32>
+    %step = arith.constant dense<8> : tensor<8xi32>
+    %stride2 = arith.muli %range, %two : tensor<8xi32>
+    %srcs = tt.splat %src : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+    %dsts = tt.splat %dst : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+    %result:2 = scf.for %i = %c0 to %n step %c1 iter_args(%x = %range, %y = %stride2) -> (tensor<8xi32>, tensor<8xi32>) {
+      %p = tt.addptr %srcs, %x : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+      %q = tt.addptr %dsts, %y : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+      %value = tt.load %p : tensor<8x!tt.ptr<f32>>
+      tt.store %q, %value : tensor<8x!tt.ptr<f32>>
+      %nextx = arith.addi %x, %y : tensor<8xi32>
+      %nexty = arith.addi %y, %step : tensor<8xi32>
+      scf.yield %nextx, %nexty : tensor<8xi32>, tensor<8xi32>
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// A runtime second stride can be zero or negative. Keep exact lane stores.
+// CHECK-LABEL: func.func @coupled_dynamic_stride
 // CHECK: scf.for
 // CHECK-SAME: iter_args
 // CHECK-NOT: iter_args({{.*}}tensor<8xi32>
@@ -43,11 +83,11 @@ module {
 // CHECK-SAME: index
 // CHECK: return
 module {
-  tt.func public @coupled_offsets(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index) {
+  tt.func public @coupled_dynamic_stride(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index, %stride: i32) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %range = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
-    %two = arith.constant dense<2> : tensor<8xi32>
+    %two = tt.splat %stride : i32 -> tensor<8xi32>
     %step = arith.constant dense<8> : tensor<8xi32>
     %stride2 = arith.muli %range, %two : tensor<8xi32>
     %srcs = tt.splat %src : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>

@@ -178,7 +178,9 @@ tt.func @triton_indirect_atomic_add_with_discret_mask(
 // REGBASE-LABEL: tt.func @triton_indirect_atomic_cas(
 // REGBASE: scf.for
 // REGBASE: tensor.extract_slice {{.*}} [1024] [1] : tensor<4096xi64> to tensor<1024xi64>
-// REGBASE: hivm.hir.custom {extra_attr = "operate=cas"{{.*}} ins(%arg0, {{.*}} : memref<?xf32>, tensor<1024xi64>, tensor<1024xf32>, tensor<1024xf32>)
+// Compare the bits of the original floating operands, not their IEEE values.
+// REGBASE: hivm.hir.custom {extra_attr = "operate=cas"{{.*}} ins(%{{[^,]+}}, {{.*}} : memref<?xi32>, tensor<1024xi64>, tensor<1024xi32>, tensor<1024xi32>)
+// REGBASE-SAME: -> tensor<1024xi32>
 tt.func @triton_indirect_atomic_cas(
     %arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
     %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},

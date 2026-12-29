@@ -207,40 +207,6 @@ static void getLegacyBoundary(triton::LoadOp op, Value ptr,
   }
 }
 
-static bool skipNonComplementaryStaticDeinterleave(triton::LoadOp lhs) {
-  if (lhs->hasAttr("skip_deinterleave"))
-    return true;
-  auto lhsAddPtr = lhs.getPtr().getDefiningOp<triton::AddPtrOp>();
-  if (!lhsAddPtr)
-    return false;
-  auto lhsOffset = getConstantIntValue(lhsAddPtr.getOffset());
-  if (!lhsOffset)
-    return false;
-  auto pairBase = [](int64_t offset) {
-    int64_t lane = offset % 2;
-    return offset - (lane < 0 ? lane + 2 : lane);
-  };
-  for (triton::LoadOp rhs : lhs->getBlock()->getOps<triton::LoadOp>()) {
-    if (lhs == rhs || rhs.getMask() || rhs.getOther() ||
-        lhs.getResult().getType() != rhs.getResult().getType())
-      continue;
-    auto rhsAddPtr = rhs.getPtr().getDefiningOp<triton::AddPtrOp>();
-    if (!rhsAddPtr || lhsAddPtr.getPtr() != rhsAddPtr.getPtr())
-      continue;
-    auto rhsOffset = getConstantIntValue(rhsAddPtr.getOffset());
-    if (!rhsOffset)
-      continue;
-    if (lhsOffset.value() != rhsOffset.value() &&
-        pairBase(lhsOffset.value()) == pairBase(rhsOffset.value()))
-      continue;
-    auto skipAttr = UnitAttr::get(lhs->getContext());
-    lhs->setAttr("skip_deinterleave", skipAttr);
-    rhs->setAttr("skip_deinterleave", skipAttr);
-    return true;
-  }
-  return false;
-}
-
 class LoadConverter final : public OpConversionPattern<triton::LoadOp> {
 public:
   using OpConversionPattern<triton::LoadOp>::OpConversionPattern;
@@ -291,27 +257,8 @@ public:
       mask = &maskState;
     }
 
-    bool tryDeinterleave = false;
-    auto pointerType = dyn_cast<MemRefType>(pointer.getType());
-    SmallVector<int64_t> pointerStrides;
-    int64_t pointerOffset;
-    if (!isScalarLoad && !boundary && pointerType &&
-        succeeded(
-            pointerType.getStridesAndOffset(pointerStrides, pointerOffset)) &&
-        !pointerStrides.empty() && pointerType.getShape().back() % 2 == 0 &&
-        pointerStrides.back() == 2) {
-      if (mask) {
-        tryDeinterleave = maskState.getRank() == pointerType.getRank() &&
-                          isConstantIntValue(maskState.offsets.back(), 0) &&
-                          isConstantIntValue(maskState.dims.back(),
-                                             pointerType.getShape().back());
-      } else {
-        tryDeinterleave = !skipNonComplementaryStaticDeinterleave(op);
-      }
-    }
-    return memory_access::emitLoadFromView(op, adaptor, pointer, mask,
-                                           boundary ? &*boundary : nullptr,
-                                           tryDeinterleave, rewriter);
+    return memory_access::emitLoadFromView(
+        op, adaptor, pointer, mask, boundary ? &*boundary : nullptr, rewriter);
   }
 
 private:

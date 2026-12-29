@@ -1,18 +1,22 @@
-// RUN: triton-opt %s --split-input-file --triton-decompose-pointers '--triton-optimize-memory-access=compile-on-910-95=true' --verify-each | FileCheck %s
+// RUN: triton-opt %s --split-input-file --triton-decompose-pointers '--triton-optimize-memory-access=compile-on-910-95=true' --verify-each | FileCheck %s --implicit-check-not=ascend.stride
+// RUN: triton-opt %s --split-input-file '--triton-memory-access=compile-on-910-95=true' --verify-each | FileCheck %s --check-prefix=MEM
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // Only the checked axis needs a sign guard. Both branches must use the
   // original coordinates, with NaN padding preserved on the block path.
   // CHECK-LABEL: tt.func public @dynamic_origin
-  // CHECK: %[[ORIGIN:.*]] = arith.extsi %arg2 : i32 to i64
-  // CHECK: %[[OK:.*]] = arith.cmpi sge, %[[ORIGIN]], %{{.*}} : i64
-  // CHECK: scf.if %[[OK]] {
-  // CHECK: %[[FAST:.*]] = ascend.stride_load %arg0
-  // CHECK: ascend.stride_store %arg1 {{.*}}%[[FAST]]
-  // CHECK: } else {
   // CHECK: %[[DATA:.*]] = tt.load {{.*}}boundaryCheck = array<i32: 1>{{.*}}padding = 2 : i32
   // CHECK: tt.store {{.*}}%[[DATA]]{{.*}}boundaryCheck = array<i32: 1>
-  // CHECK: tt.return
+  // MEM-LABEL: tt.func public @dynamic_origin
+  // MEM: %[[ORIGIN:.*]] = arith.extsi %arg2 : i32 to i64
+  // MEM: %[[OK:.*]] = arith.cmpi sge, %[[ORIGIN]], %{{.*}} : i64
+  // MEM: scf.if %[[OK]] {
+  // MEM: %[[FAST:.*]] = {{.*}}call @triton_stride_load{{.*}}(%arg0,
+  // MEM: call @triton_stride_store{{.*}}(%arg1, {{.*}}%[[FAST]]
+  // MEM: } else {
+  // MEM: memref.copy
+  // MEM: bufferization.materialize_in_destination
+  // MEM: tt.return
   tt.func public @dynamic_origin(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %col: i32) {
     %n = arith.constant 8 : i64
     %pitch = arith.constant 24 : i64
@@ -33,8 +37,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // CHECK-NOT: ascend.stride_load
   // CHECK: tt.load {{.*}}boundaryCheck
   // CHECK-NOT: scf.if
-  // CHECK: ascend.stride_store
-  // CHECK: tt.return
+  // CHECK: tt.store {{.*}}boundaryCheck
+  // MEM-LABEL: tt.func public @advance_origin
+  // MEM-NOT: call @triton_stride_load
+  // MEM: memref.copy
+  // MEM-NOT: scf.if
+  // MEM: call @triton_stride_store
+  // MEM: tt.return
   tt.func public @advance_origin(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
     %n = arith.constant 8 : i64
     %stride = arith.constant 3 : i64
@@ -58,6 +67,21 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // CHECK-NOT: ascend.stride_store
   // CHECK: tt.store {{.*}}boundaryCheck
   // CHECK: tt.return
+  // MEM-LABEL: tt.func public @clamped_origin
+  // Only guard the padding fill. The clamped view needs no template dispatch.
+  // MEM-NOT: scf.if
+  // MEM-NOT: call @triton_stride_load
+  // MEM: %[[PAD:.*]] = arith.cmpi slt, {{.*}}, %c8 : index
+  // MEM-NEXT: scf.if %[[PAD]] {
+  // MEM-NEXT: linalg.fill
+  // MEM-NEXT: } {hivm.unlikely_condition}
+  // MEM-NOT: scf.if
+  // MEM-NOT: call @triton_stride_load
+  // MEM: memref.copy
+  // MEM-NOT: scf.if
+  // MEM-NOT: call @triton_stride_store
+  // MEM: bufferization.materialize_in_destination
+  // MEM: tt.return
   tt.func public @clamped_origin(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %start: i32) {
     %n = arith.constant 8 : i64
     %stride = arith.constant 3 : i64

@@ -6,7 +6,9 @@ get_property(offset_cache_test_libs GLOBAL PROPERTY TRITON_LIBS)
 
 add_triton_ut(
   NAME TestTritonOffsetCacheLifetime
-  SRCS OffsetCacheLifetimeTest.cpp
+  SRCS
+    OffsetCacheLifetimeTest.cpp
+    SelectCanonicalizerTest.cpp
   LIBS
     ${offset_cache_test_libs}
     TritonNVIDIAGPUToLLVM

@@ -21,15 +21,18 @@
  */
 
 #include "MemoryView.h"
+#include "PointerConversion.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "Utils/Utils.h"
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
@@ -38,6 +41,179 @@
 #include <tuple>
 
 namespace mlir::triton::memory_access {
+
+FailureOr<ptr::PtrInfo> analyzePointer(Value pointer,
+                                       ptr::PtrAnalysis &analysis) {
+  ptr::PtrAnalysis::FailureKind reason;
+  auto info = analysis.analyzeForAccess(pointer, reason);
+  if (succeeded(info) || reason == ptr::PtrAnalysis::FailureKind::Invalid)
+    return info;
+  // Do not install an opaque fallback in the public analysis cache.
+  return ptr::detail::buildPointerInfo(pointer, analysis.getBuilder());
+}
+
+Value castMemoryElement(Value value, Type target, Location loc,
+                        OpBuilder &builder) {
+  if (value.getType() == target)
+    return value;
+  if (target.isInteger(1) && value.getType().isInteger(8))
+    return builder.create<arith::TruncIOp>(loc, target, value);
+  if (target.isInteger(8) && value.getType().isInteger(1))
+    return builder.create<arith::ExtUIOp>(loc, target, value);
+  return {};
+}
+
+Value extractLane(Value value, ValueRange indices, Location loc,
+                  ConversionPatternRewriter &rewriter) {
+  if (!value || !isa<RankedTensorType>(value.getType()))
+    return value;
+  return rewriter.create<tensor::ExtractOp>(loc, value, indices);
+}
+
+Value remapField(OpFoldResult field, Location loc,
+                 ConversionPatternRewriter &rewriter) {
+  if (auto value = dyn_cast<Value>(field))
+    return rewriter.getRemappedValue(value);
+  auto attr = cast<TypedAttr>(cast<Attribute>(field));
+  return rewriter.create<arith::ConstantOp>(loc, attr);
+}
+
+Value indexValue(Value value, Location loc, OpBuilder &builder) {
+  if (value.getType().isIndex())
+    return value;
+  return builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), value);
+}
+
+FailureOr<LaneAddress> getLaneAddress(const ptr::PtrInfo &info,
+                                      ValueRange indices, Location loc,
+                                      ConversionPatternRewriter &rewriter) {
+  Value base;
+  if (info.hasScalarBase()) {
+    auto allocation = resolveMemoryPointerBase(info, rewriter);
+    if (failed(allocation))
+      return failure();
+    base = *allocation;
+  } else {
+    // A computed lane base need not be a block argument. Materialize only
+    // this address, in the defining scope so it dominates the loop body.
+    base = rewriter.getRemappedValue(info.base);
+    if (!base || !getElementTypeOrSelf(base.getType()).isInteger(64)) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointAfterValue(info.base);
+      PointerAddressBuilder addresses(rewriter);
+      auto bytes = addresses.get(info.base);
+      if (failed(bytes))
+        return failure();
+      base = rewriter.getRemappedValue(*bytes);
+    }
+    // Pointer tensor block arguments and int_to_ptr results are carried as
+    // numerical byte addresses. Loading the pointee here would read GM twice.
+    if (!base || !isa<RankedTensorType>(base.getType()) ||
+        !getElementTypeOrSelf(base.getType()).isInteger(64))
+      return failure();
+    Value bytes = extractLane(base, indices, loc, rewriter);
+    Type element = info.getElementType();
+    if (element.isInteger(1))
+      element = rewriter.getI8Type();
+    base = createScalarPointerCast(
+        rewriter, loc, MemRefType::get({ShapedType::kDynamic}, element), bytes);
+  }
+  if (!isa<MemRefType>(base.getType()))
+    return failure();
+  if (info.offsets.fullOffsets) {
+    Value offsets = remapField(info.offsets.fullOffsets, loc, rewriter);
+    if (!offsets)
+      return failure();
+    return LaneAddress{base,
+                       indexValue(extractLane(offsets, indices, loc, rewriter),
+                                  loc, rewriter)};
+  }
+  if (!info.block || !info.offsets.hasStructuredForm() ||
+      indices.size() != info.offsets.axes.size())
+    return failure();
+  Value index = indexValue(remapField(info.offsets.scalarOffset, loc, rewriter),
+                           loc, rewriter);
+  for (auto [iv, axis] : llvm::zip_equal(indices, info.offsets.axes)) {
+    Value stride =
+        indexValue(remapField(axis.stride, loc, rewriter), loc, rewriter);
+    Value delta = rewriter.create<arith::MulIOp>(loc, iv, stride);
+    index = rewriter.create<arith::AddIOp>(loc, index, delta);
+  }
+  return LaneAddress{base, index};
+}
+
+// The pointer ABI may present only a single element at its current address.
+// Establish the bounds of this access directly on the underlying allocation.
+// In particular, do not take a subview past the bounds of an int_to_ptr
+// carrier.
+Value accessView(LaneAddress addr, ArrayRef<OpFoldResult> sizes,
+                 ArrayRef<int64_t> strides, Location loc,
+                 ConversionPatternRewriter &rewriter) {
+  auto src = cast<MemRefType>(addr.base.getType());
+  OpFoldResult origin = getAsOpFoldResult(addr.index);
+  int64_t displacement = src.getStridesAndOffset().second;
+  if (displacement != 0) {
+    OpFoldResult baseOffset = rewriter.getIndexAttr(displacement);
+    if (ShapedType::isDynamic(displacement))
+      baseOffset =
+          rewriter.create<memref::ExtractStridedMetadataOp>(loc, addr.base)
+              .getOffset();
+    origin = addOpFoldResult(baseOffset, origin, loc, rewriter,
+                             rewriter.getIndexType());
+  }
+  int64_t offset = getConstantIntValue(origin).value_or(ShapedType::kDynamic);
+  if (offset < 0 && !ShapedType::isDynamic(offset)) {
+    origin = getValueOrCreateConstantIndexOp(rewriter, loc, origin);
+    offset = ShapedType::kDynamic;
+  }
+  SmallVector<int64_t> shape;
+  for (auto size : sizes)
+    shape.push_back(getConstantIntValue(size).value_or(ShapedType::kDynamic));
+  auto layout = StridedLayoutAttr::get(rewriter.getContext(), offset, strides);
+  auto type = MemRefType::get(shape, src.getElementType(), layout,
+                              src.getMemorySpace());
+  return rewriter.create<memref::ReinterpretCastOp>(
+      loc, type, addr.base, origin, sizes,
+      getAsIndexOpFoldResult(rewriter.getContext(), strides));
+}
+
+FailureOr<Value> nativeAddress(LaneAddress addr, Location loc,
+                               ConversionPatternRewriter &rewriter) {
+  auto base = materializePointerAddress(addr.base, loc, rewriter);
+  if (failed(base))
+    return failure();
+  auto ty = cast<MemRefType>(addr.base.getType()).getElementType();
+  Value stride = rewriter.create<arith::ConstantIntOp>(
+      loc, (ty.getIntOrFloatBitWidth() + 7) / 8, 64);
+  Value off = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(),
+                                                  addr.index);
+  off = rewriter.create<arith::MulIOp>(loc, off, stride);
+  Value address = rewriter.create<arith::AddIOp>(loc, *base, off);
+  return rewriter
+      .create<LLVM::IntToPtrOp>(
+          loc, LLVM::LLVMPointerType::get(rewriter.getContext(), 1), address)
+      .getResult();
+}
+
+Value makeTransferSubview(Value buffer, ArrayRef<int64_t> shape,
+                          ArrayRef<OpFoldResult> offsets,
+                          ArrayRef<OpFoldResult> sizes, Location loc,
+                          ConversionPatternRewriter &rewriter) {
+  auto bufferType = cast<MemRefType>(buffer.getType());
+  SmallVector<OpFoldResult> strides(bufferType.getRank(),
+                                    rewriter.getIndexAttr(1));
+  auto type = cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
+      shape, bufferType, offsets, sizes, strides));
+  return rewriter.create<memref::SubViewOp>(loc, type, buffer, offsets, sizes,
+                                            strides);
+}
+
+OpFoldResult remapBound(OpFoldResult bound,
+                        ConversionPatternRewriter &rewriter) {
+  if (auto v = dyn_cast<Value>(bound))
+    return rewriter.getRemappedValue(v);
+  return bound;
+}
 
 // Consume the proven source rectangle and remap its numerical bounds.
 // A missing rectangle is a dispatch error; conversion never reanalyzes masks.
@@ -103,27 +279,75 @@ static void trySetAddPtrViewInsertionPoint(
     rewriter.restoreInsertionPoint(original);
 }
 
-static FailureOr<Value>
-resolveMemoryPointerBase(const ptr::PtrInfo &info,
-                         ConversionPatternRewriter &rewriter) {
+Value getEntryMemRef(Value pointer) {
+  auto type = dyn_cast<triton::PointerType>(pointer.getType());
+  auto bridge = pointer.getDefiningOp<UnrealizedConversionCastOp>();
+  if (!type || !bridge || bridge.getInputs().size() != 1 ||
+      bridge.getOutputs().size() != 1)
+    return {};
+  auto arg = dyn_cast<BlockArgument>(bridge.getInputs().front());
+  if (!arg || !arg.getOwner()->isEntryBlock() ||
+      !isa<triton::FuncOp>(arg.getOwner()->getParentOp()) ||
+      arg.getType() != convertPointerType(type))
+    return {};
+  return arg;
+}
+
+FailureOr<Value> resolveMemoryPointerBase(const ptr::PtrInfo &info,
+                                          ConversionPatternRewriter &rewriter) {
   Value sourceBase = info.base;
-  if (auto bridge = sourceBase.getDefiningOp<UnrealizedConversionCastOp>();
-      bridge && bridge.getInputs().size() == 1 &&
-      bridge.getInputs()[0].getDefiningOp() &&
-      isDistributedTypeCustomOp(bridge.getInputs()[0].getDefiningOp()))
-    sourceBase = bridge.getInputs()[0];
-  Value base = rewriter.getRemappedValue(sourceBase);
-  if (!base)
-    return failure();
-  while (auto cast = base.getDefiningOp<UnrealizedConversionCastOp>()) {
-    if (cast.getInputs().size() != 1 ||
-        !isa<MemRefType>(cast.getInputs()[0].getType()))
-      break;
-    base = cast.getInputs()[0];
+  if (auto cast = sourceBase.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast.getInputs().size() != 1 || cast.getOutputs().size() != 1)
+      return failure();
+    Value input = cast.getInputs().front();
+    auto type = dyn_cast<triton::PointerType>(sourceBase.getType());
+    if (!type)
+      return failure();
+    if (Value argument = getEntryMemRef(sourceBase))
+      return argument;
+    // A distributed pointer source contributes layout, not the allocation.
+    auto tensor = dyn_cast<RankedTensorType>(input.getType());
+    if (!tensor || tensor.getElementType() != type || !input.getDefiningOp() ||
+        !isDistributedTypeCustomOp(input.getDefiningOp()))
+      return failure();
+    sourceBase = input;
   }
-  if (!isa<MemRefType>(base.getType()))
+  Value base = rewriter.getRemappedValue(sourceBase);
+  if (!base || !isa<MemRefType>(base.getType()))
     return failure();
   return base;
+}
+
+FailureOr<Value> resolveTemplateBase(const ptr::PtrInfo &info, Location loc,
+                                     ConversionPatternRewriter &rewriter) {
+  auto base = resolveMemoryPointerBase(info, rewriter);
+  if (failed(base))
+    return failure();
+  auto type = cast<MemRefType>(base->getType());
+  if (type.getRank() == 1)
+    return *base;
+  // Custom results carry the shape of the pointer tensor. Only collapse
+  // a contiguous allocation. The consumer accounts for the offsets once.
+  if (type.getRank() == 0 || !type.getLayout().isIdentity())
+    return failure();
+  ReassociationIndices axes;
+  for (int64_t axis = 0; axis < type.getRank(); ++axis)
+    axes.push_back(axis);
+  return rewriter
+      .create<memref::CollapseShapeOp>(loc, *base,
+                                       ArrayRef<ReassociationIndices>(axes))
+      .getResult();
+}
+
+OpFoldResult getMemoryViewOffset(Value view, Location loc, OpBuilder &builder) {
+  if (auto cast = view.getDefiningOp<memref::ReinterpretCastOp>())
+    return cast.getConstifiedMixedOffset();
+  int64_t offset =
+      cast<MemRefType>(view.getType()).getStridesAndOffset().second;
+  if (!ShapedType::isDynamic(offset))
+    return builder.getIndexAttr(offset);
+  return builder.create<memref::ExtractStridedMetadataOp>(loc, view)
+      .getOffset();
 }
 
 static FailureOr<Value>
@@ -139,15 +363,7 @@ materializeMemoryPointer(const ptr::PtrInfo &info, Value base,
       isConstantIntValue(
           remappedOrigin ? remappedOrigin : info.offsets.scalarOffset, 0))
     return base;
-  OpFoldResult baseOffset;
-  if (auto cast = base.getDefiningOp<memref::ReinterpretCastOp>())
-    baseOffset = cast.getConstifiedMixedOffset();
-  else if (!ShapedType::isDynamic(baseType.getStridesAndOffset().second))
-    baseOffset = rewriter.getIndexAttr(baseType.getStridesAndOffset().second);
-  else
-    baseOffset = rewriter.create<memref::ExtractStridedMetadataOp>(loc, base)
-                     .getOffset();
-
+  OpFoldResult baseOffset = getMemoryViewOffset(base, loc, rewriter);
   OpFoldResult offset = addOpFoldResult(
       baseOffset,
       remappedOrigin ? remappedOrigin
@@ -215,17 +431,17 @@ materializeMemoryPointer(const ptr::PtrInfo &info, Value base,
 }
 
 FailureOr<Value> materializeMemoryPointer(Value pointer, Value converted,
-                                          const MemoryPointerInfos &infos,
+                                          ptr::PtrAnalysis &analysis,
                                           ConversionPatternRewriter &rewriter) {
-  if (!isMemoryPointerType(pointer.getType())) {
+  if (!isa<triton::PointerType>(getElementTypeOrSelf(pointer.getType()))) {
     if (isa<MemRefType>(converted.getType()))
       return converted;
     return failure();
   }
-  auto found = infos.find(pointer);
-  if (found == infos.end())
+  auto result = analyzePointer(pointer, analysis);
+  if (failed(result))
     return failure();
-  const ptr::PtrInfo &info = found->second;
+  const ptr::PtrInfo &info = *result;
   if (!info.hasScalarBase() || !info.offsets.hasStructuredForm())
     return failure();
   // Scalar pointers and block descriptors retain their existing placement.
@@ -249,10 +465,11 @@ FailureOr<Value> materializeMemoryPointer(Value pointer, Value converted,
 }
 
 FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
-    Value pointer, Value converted, ArrayRef<int32_t> checks,
-    const MemoryPointerInfos &infos, ConversionPatternRewriter &rewriter) {
+    Value pointer, Value converted, ArrayRef<int32_t> checks, bool isAscend950,
+    ptr::PtrAnalysis &analysis, ConversionPatternRewriter &rewriter) {
   auto unchanged = [&]() -> FailureOr<BoundaryCheckedPointer> {
-    auto view = materializeMemoryPointer(pointer, converted, infos, rewriter);
+    auto view =
+        materializeMemoryPointer(pointer, converted, analysis, rewriter);
     if (failed(view))
       return failure();
     return BoundaryCheckedPointer{*view, {}};
@@ -261,14 +478,13 @@ FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
   // expressions. Retain the legacy nonnegative coordinates for checked axes
   // while getMemoryBoundary keeps the original tile padding and lengths.
   auto make = pointer.getDefiningOp<triton::MakeTensorPtrOp>();
-  if (checks.empty() || !make ||
-      !hacc::utils::isAscend910_95(make->getParentOfType<ModuleOp>()))
+  if (checks.empty() || !make || !isAscend950)
     return unchanged();
 
-  auto found = infos.find(pointer);
-  if (found == infos.end())
+  auto result = analyzePointer(pointer, analysis);
+  if (failed(result))
     return unchanged();
-  const ptr::PtrInfo &info = found->second;
+  const ptr::PtrInfo &info = *result;
   if (!info.hasScalarBase() || !info.block ||
       !info.offsets.hasStructuredForm() ||
       info.block->descriptorBase != make.getBase())
@@ -282,10 +498,10 @@ FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
 
   // The descriptor base may already include scalar addptr displacements.
   // Rebuild from that origin, not from the complete old block offset.
-  auto base = infos.find(info.block->descriptorBase);
-  if (base == infos.end())
+  const auto *base = analysis.findCached(info.block->descriptorBase);
+  if (!base)
     return unchanged();
-  const ptr::PtrInfo &baseInfo = base->second;
+  const ptr::PtrInfo &baseInfo = *base;
   if (baseInfo.base != info.base || !baseInfo.hasScalarBase() ||
       baseInfo.block || !baseInfo.offsets.valueType.isIndex() ||
       !baseInfo.offsets.scalarOffset ||
@@ -467,12 +683,10 @@ getCheckedTileSlice(OpFoldResult coordinate, OpFoldResult parent,
 FailureOr<MemoryBoundary>
 getMemoryBoundary(Value pointer, ArrayRef<int32_t> checks,
                   ArrayRef<ClampedPointerAxis> clampedAxes,
-                  const MemoryPointerInfos &infos,
+                  const ptr::PtrInfo &info,
                   ConversionPatternRewriter &rewriter) {
-  auto found = infos.find(pointer);
-  if (found == infos.end() || !found->second.block)
+  if (!info.block)
     return failure();
-  const auto &info = found->second;
   Location loc = pointer.getLoc();
   OpFoldResult zero = rewriter.getIndexAttr(0);
   MemoryBoundary boundary;

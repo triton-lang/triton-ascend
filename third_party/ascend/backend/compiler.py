@@ -590,7 +590,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        ascend.passes.ttir.add_triton_decompose_pointers(pm)
         ascend.passes.ttir.add_triton_memory_access(pm, compile_on_910_95, compile_mode, force_explicit_load_transpose)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
@@ -706,11 +705,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         return linalg_text
 
 
-def __get_metadata_attr_by_callback(lib, postfix: str, metadata, meta_key: str):
+def __get_metadata_attr_by_callback(lib, postfix: str, metadata, meta_key: str, restype=ctypes.c_int64):
     func_symbol = metadata["kernel_name"] + postfix
     if hasattr(lib, func_symbol):
         callback_func = getattr(lib, func_symbol)
-        callback_func.restype = ctypes.c_int64
+        callback_func.restype = restype
         callback_func.argtypes = []
         metadata[meta_key] = callback_func()
 
@@ -722,7 +721,8 @@ def __load_metadata_by_callback(callback_path: str, metadata):
     # vm.max_map_count in long running processes that JIT many kernels.
     lib = ctypes.CDLL(callback_path)
     try:
-        __get_metadata_attr_by_callback(lib, "_infer_task_type_function", metadata, "bs_task_type")
+        # Task type is returned as i8. Upper bits of the return register are unspecified.
+        __get_metadata_attr_by_callback(lib, "_infer_task_type_function", metadata, "bs_task_type", ctypes.c_uint8)
         __get_metadata_attr_by_callback(lib, "_infer_workspace_shape_function", metadata, "workspace_size")
         __get_metadata_attr_by_callback(lib, "_infer_sync_block_lock_num_function", metadata, "sync_block_lock_layout")
         __get_metadata_attr_by_callback(lib, "_infer_sync_block_lock_init_function", metadata, "lock_init_val")

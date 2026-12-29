@@ -1,4 +1,15 @@
-// RUN: triton-opt --triton-decompose-pointers --triton-optimize-memory-access --verify-each %s | FileCheck %s
+// RUN: triton-opt --triton-decompose-pointers --verify-each %s | FileCheck %s
+// RUN: triton-opt %s --triton-decompose-pointers --triton-optimize-memory-access --verify-each | FileCheck %s --check-prefix=OPT
+
+// OPT-LABEL: tt.func public @loop_constant_lhs(
+// OPT-DAG: %[[TEN:.*]] = arith.constant 10 : index
+// OPT-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// OPT: scf.for %[[I:[^ ]+]] =
+// OPT: scf.for {{.*}} to %[[I]] step {{.*}} iter_args(%[[Y:[^ ]+]] = {{.*}}, %[[S:[^ ]+]] = {{.*}}) -> (index, index)
+// OPT: tt.load {{.*}}isVolatile = true
+// OPT: %[[NEXT:.*]] = arith.subi %[[TEN]], %[[Y]] : index
+// OPT: %[[NEG:.*]] = arith.subi %[[ZERO]], %[[S]] : index
+// OPT: scf.yield %[[NEXT]], %[[NEG]] : index, index
 
 // Peeling the broadcast must preserve both the captured upper bound and 10 - y.
 tt.func public @loop_constant_lhs(%base: !tt.ptr<f32>, %n: index) {
@@ -24,7 +35,7 @@ tt.func public @loop_constant_lhs(%base: !tt.ptr<f32>, %n: index) {
 }
 
 // CHECK-LABEL: tt.func public @loop_constant_lhs(
-// CHECK-DAG: %[[TEN:[^ ]+]] = arith.constant dense<10> : tensor<4xi32>
+// CHECK-NOT: arith.constant dense<10>
 // CHECK-DAG: %[[RANGE:[^ ]+]] = tt.make_range {{.*}} : tensor<4xi32>
 // CHECK: scf.for %[[I:[^ ]+]] = {{.*}} iter_args({{.*}}%[[X:[^ ]+]] = %[[RANGE]]
 // CHECK: %[[FIRST:.*]] = tensor.extract %[[X]][
@@ -32,7 +43,7 @@ tt.func public @loop_constant_lhs(%base: !tt.ptr<f32>, %n: index) {
 // CHECK: %[[PITCH:.*]] = arith.subi %{{.*}}, %[[ORIGIN]] : index
 // CHECK: %[[INNER:.*]]:2 = scf.for {{.*}} to %[[I]] step {{.*}} iter_args(%[[Y:[^ ]+]] = %[[ORIGIN]], %[[S:[^ ]+]] = %[[PITCH]]) -> (index, index)
 // CHECK: tt.load {{.*}}isVolatile = true
-// CHECK: arith.subi %[[TEN]], %{{.*}} : tensor<4xi32>
+// CHECK-NOT: arith.subi {{.*}} : tensor<4xi32>
 // CHECK: %[[C10:.*]] = arith.constant 10 : index
 // CHECK: %[[NEXT:.*]] = arith.subi %[[C10]], %[[Y]] : index
 // CHECK: %[[ZERO:.*]] = arith.constant 0 : index

@@ -32,6 +32,7 @@
 
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -64,6 +65,73 @@ bool hasDmaAtomic(triton::AtomicRMWOp op) {
           kind == RMWOp::MIN);
 }
 
+LogicalResult prepareAtomicGroups(ModuleOp module, AccessTarget target,
+                                  AtomicGroups &groups) {
+  auto walk = module.walk([&](Operation *op) {
+    if (!isa<AtomicRMWOp, AtomicCASOp>(op))
+      return WalkResult::advance();
+    auto func = op->getParentOfType<triton::FuncOp>();
+    if (!func) {
+      op->emitError("atomic access requires a Triton function");
+      return WalkResult::interrupt();
+    }
+    auto collectAtomic = [&](auto atomic) {
+      Type element = getElementTypeOrSelf(atomic.getType());
+      unsigned width = element.getIntOrFloatBitWidth();
+      // A raw volatile GM update would execute on both cores in MIX.
+      // Strengthen CTA scope before grouping so only VECTOR updates GM.
+      if (target.requiresCube && !target.useTemplates() && width >= 8 &&
+          atomic.getScope() == MemSyncScope::CTA)
+        atomic.setScope(MemSyncScope::GPU);
+      if (width < 8 || atomic.getScope() == MemSyncScope::SYSTEM)
+        return;
+      auto &group = groups[{func.getOperation(), width}];
+      bool readback = true;
+      bool isUnsigned = false;
+      if constexpr (std::is_same_v<decltype(atomic), AtomicRMWOp>) {
+        auto kind = atomic.getAtomicRmwOp();
+        readback = !atomic->use_empty() || !hasDmaAtomic(atomic);
+        isUnsigned = kind == RMWOp::UMIN || kind == RMWOp::UMAX;
+      }
+      group.needsSingleAiv |= readback;
+      if (atomic.getScope() == MemSyncScope::GPU) {
+        ++group.gpuUpdates;
+        group.needsReadback |= readback;
+        group.hasGpuUnsignedExtremum |= isUnsigned;
+      }
+    };
+    if (auto rmw = dyn_cast<AtomicRMWOp>(op))
+      collectAtomic(rmw);
+    else if (auto cas = dyn_cast<AtomicCASOp>(op))
+      collectAtomic(cas);
+    return WalkResult::advance();
+  });
+  if (walk.wasInterrupted())
+    return failure();
+
+  // MIX normally launches two vector subblocks per program. An atomic CAS
+  // retry needs its own old value, and cannot use a second subblock's init.
+  if (target.requiresCube) {
+    auto ratio = DenseI32ArrayAttr::get(module.getContext(), {1, 1});
+    for (const auto &entry : groups) {
+      if (!entry.second.needsSingleAiv)
+        continue;
+      Operation *func = entry.first.first;
+      auto name = hivm::TCoreRatioAttr::name;
+      if (auto prior = func->getAttr(name)) {
+        auto typed = dyn_cast<hivm::TCoreRatioAttr>(prior);
+        if (prior == ratio ||
+            (typed && typed.getCube() == 1 && typed.getVector() == 1))
+          continue;
+        return func->emitError("mixed atomic readback requires "
+                               "a 1:1 core ratio");
+      }
+      func->setAttr(name, ratio);
+    }
+  }
+  return success();
+}
+
 static hfusion::AtomicKind getHFusionAtomicKind(RMWOp kind) {
   static const std::map<RMWOp, hfusion::AtomicKind> kinds = {
       {RMWOp::ADD, hfusion::AtomicKind::ADD},
@@ -82,10 +150,24 @@ static hfusion::AtomicKind getHFusionAtomicKind(RMWOp kind) {
 
 static constexpr llvm::StringLiteral kAlreadySyncAttr = "already_sync";
 
+static void markUnordered(Operation *op) {
+  op->setAttr(hivm::SyncBlockLockUnorderedAttr::name,
+              UnitAttr::get(op->getContext()));
+}
+
+static Value acquireUnorderedLock(Location loc, OpBuilder &builder) {
+  auto type = MemRefType::get({1}, builder.getI64Type());
+  auto lock = builder.create<hivm::CreateSyncBlockLockOp>(loc, type, Value());
+  markUnordered(lock);
+  markUnordered(builder.create<hivm::SyncBlockLockOp>(loc, lock.getResult()));
+  return lock.getResult();
+}
+
 LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
                                  triton::AtomicRMWOp::Adaptor adaptor,
-                                 const MemoryPointerInfos &pointerInfos,
-                                 const MaskState *rectangle,
+                                 ptr::PtrAnalysis &analysis,
+                                 const MaskState *rectangle, bool regBase,
+                                 bool shareLock,
                                  ConversionPatternRewriter &rewriter) {
   auto ptr = adaptor.getPtr();
   auto val = adaptor.getVal();
@@ -103,7 +185,7 @@ LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
   insertDebugNopForMask(mask, rewriter);
 
   FailureOr<Value> resolvedPtr =
-      materializeMemoryPointer(op.getPtr(), ptr, pointerInfos, rewriter);
+      materializeMemoryPointer(op.getPtr(), ptr, analysis, rewriter);
   if (failed(resolvedPtr))
     return rewriter.notifyMatchFailure(
         op, "unable to materialize the atomic RMW pointer as a memref");
@@ -133,7 +215,7 @@ LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
     auto tensorType = cast<RankedTensorType>(inputVal.getType());
     auto inputType =
         MemRefType::get(tensorType.getShape(), tensorType.getElementType());
-    if (rmwOp == RMWOp::XCHG && !compileOn91095Flag) {
+    if (rmwOp == RMWOp::XCHG && !regBase) {
       // A2/A3 dead-store elimination can erase XCHG on a direct allocation
       // because the backend op lacks read effects. Preserve the legacy view
       // boundary, with strides from the value rather than the GM pointer.
@@ -182,64 +264,58 @@ LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
     }
   }
 
-  bool needsReturnValueLock = hasUsedReturn && isHardwareSupported;
-  auto markUnordered = [&](Operation *lockOp) {
-    lockOp->setAttr(hivm::SyncBlockLockUnorderedAttr::name,
-                    rewriter.getUnitAttr());
-  };
-  Value returnValueLock;
+  const bool needsLock = isHardwareSupported && (hasUsedReturn || shareLock);
+  Value alloc, copySrc, copyDst;
   if (hasUsedReturn) {
-    auto tensorType =
-        RankedTensorType::get(ptrType.getShape(), ptrType.getElementType());
-    auto alloc = rewriter.create<memref::AllocOp>(
+    alloc = rewriter.create<memref::AllocOp>(
         loc, MemRefType::get(ptrType.getShape(), ptrType.getElementType()));
-    Value copySrc = ptr;
-    Value copyDst = alloc;
+    copySrc = ptr;
+    copyDst = alloc;
     if (hasContinuousMaskSubview) {
       // Masked-off atomic results are undefined. Copy only the active region
       // so the old-value read and the atomic store use the same address view.
       copySrc = dstMemref;
       copyDst = mstate.getSubview(alloc, loc, rewriter);
     }
-    if (needsReturnValueLock) {
-      auto lockType = MemRefType::get({1}, rewriter.getI64Type());
-      auto lockVar =
-          rewriter.create<hivm::CreateSyncBlockLockOp>(loc, lockType, Value());
-      markUnordered(lockVar);
-      returnValueLock = lockVar.getResult();
-      markUnordered(
-          rewriter.create<hivm::SyncBlockLockOp>(loc, returnValueLock));
-    }
+  }
+  Value lock, oldValue;
+  if (needsLock)
+    lock = acquireUnorderedLock(loc, rewriter);
+  if (hasUsedReturn) {
+    auto tensorType =
+        RankedTensorType::get(ptrType.getShape(), ptrType.getElementType());
     rewriter.create<memref::CopyOp>(loc, copySrc, copyDst);
-    Value tensorToReplace = rewriter.create<bufferization::ToTensorOp>(
+    oldValue = rewriter.create<bufferization::ToTensorOp>(
         loc, tensorType, alloc, true /* restrict */, true /* writable */);
-    rewriter.replaceOp(op, tensorToReplace);
   }
 
   if (isHardwareSupported) {
-    auto storeOp = rewriter.create<hivm::StoreOp>(
-        op.getLoc(), TypeRange{}, inputVal, dstMemref, atomicKind);
-    if (needsReturnValueLock) {
-      // The return-value copy and the atomic update must be one critical
-      // section. Mark the store so HIVM does not add another lock.
+    auto storeOp = rewriter.create<hivm::StoreOp>(loc, TypeRange{}, inputVal,
+                                                  dstMemref, atomicKind);
+    if (needsLock) {
+      // The old-value copy (if needed) and the update share the unordered
+      // lock with software CAS. Do not let HIVM add a second critical section.
       storeOp->setAttr(kAlreadySyncAttr, rewriter.getUnitAttr());
-      markUnordered(
-          rewriter.create<hivm::SyncBlockUnlockOp>(loc, returnValueLock));
+      markUnordered(rewriter.create<hivm::SyncBlockUnlockOp>(loc, lock));
     }
   } else {
     rewriter.create<hfusion::AtomicXchgOp>(op.getLoc(), TypeRange(),
                                            inputMemref, dstMemref);
   }
 
-  if (op.getResult().use_empty()) {
+  // Replacing the atomic moves the conversion insertion point past it.
+  // Keep the entire critical section before that source boundary so later
+  // queries cannot insert consumers of the old value inside the lock.
+  if (hasUsedReturn)
+    rewriter.replaceOp(op, oldValue);
+  else
     rewriter.eraseOp(op);
-  }
   return success();
 }
 
 LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
                                  triton::AtomicCASOp::Adaptor adaptor,
-                                 const MemoryPointerInfos &pointerInfos,
+                                 ptr::PtrAnalysis &analysis,
                                  ConversionPatternRewriter &rewriter) {
   // Lower tt.atomic_cas to a single hfusion.atomic_cas.
   // When the result is used, keep it as the op result (old value) — do not
@@ -251,7 +327,7 @@ LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
   auto loc = op.getLoc();
 
   FailureOr<Value> resolvedPtr =
-      materializeMemoryPointer(op.getPtr(), ptr, pointerInfos, rewriter);
+      materializeMemoryPointer(op.getPtr(), ptr, analysis, rewriter);
   if (failed(resolvedPtr))
     return rewriter.notifyMatchFailure(
         op, "unable to materialize the atomic CAS pointer as a memref");
@@ -506,14 +582,15 @@ Value hfusionAtomicCas(Value base, Value compare, Value value, bool used,
 
 template <typename Op>
 FailureOr<Value> atomicLane(Op op, Value val, Value cmp, Value one,
-                            bool templates, ConversionPatternRewriter &rw) {
+                            bool templates, bool forceCas,
+                            ConversionPatternRewriter &rw) {
   Location loc = op.getLoc();
   Type element = val.getType();
   if (op.getScope() == MemSyncScope::SYSTEM)
     return op.emitError(
         "system-scope GM atomics require a system-coherent target primitive");
   if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
-    if (op->use_empty() && hasDmaAtomic(op)) {
+    if (!forceCas && op->use_empty() && hasDmaAtomic(op)) {
       auto scalar = singleton(val, loc, rw);
       auto src = rw.create<bufferization::ToMemrefOp>(
           loc, MemRefType::get({1}, element), scalar);
@@ -565,7 +642,8 @@ FailureOr<Value> atomicLane(Op op, Value val, Value cmp, Value one,
   bool nativeRmw = false;
   if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
     nativeRmw = !templates && !element.isInteger(1);
-    if (nativeRmw && (op->use_empty() || op.getAtomicRmwOp() == RMWOp::XCHG)) {
+    if (nativeRmw && !forceCas &&
+        (op->use_empty() || op.getAtomicRmwOp() == RMWOp::XCHG)) {
       auto type = MemRefType::get({1}, element);
       if (op.getAtomicRmwOp() == RMWOp::XCHG) {
         // Preserve the input view boundary needed by A2/A3 backend DSE.
@@ -605,12 +683,17 @@ FailureOr<Value> atomicLane(Op op, Value val, Value cmp, Value one,
   unsigned width = element.getIntOrFloatBitWidth();
   if (width != 8 && width != 16 && width != 32 && width != 64)
     return op.emitError("unsupported element width for GM atomics");
-  auto address = materializePointerAddress(one, loc, rw);
-  if (failed(address))
-    return failure();
-  Value bytes = *address, shift;
   unsigned wordWidth = templates ? std::max(width, 32u) : width;
   Type bits = rw.getIntegerType(width), word = rw.getIntegerType(wordWidth);
+  // Keep the original subview for a same-type software CAS. Reconstructing
+  // its address would hide the GM root from bufferization in a MIX loop.
+  Value bytes, shift;
+  if (templates || element != word) {
+    auto address = materializePointerAddress(one, loc, rw);
+    if (failed(address))
+      return failure();
+    bytes = *address;
+  }
   if (width < wordWidth) {
     // RegBase implements sub-word atomics with an aligned 32-bit CAS. The
     // other bits of that GM word are carried unchanged on every retry.
@@ -648,7 +731,7 @@ FailureOr<Value> atomicLane(Op op, Value val, Value cmp, Value one,
                        element);
     }
   }
-  Value base = baseFor(word);
+  Value base = bytes ? baseFor(word) : one;
   auto laneBits = [&](Value full) -> Value {
     if (!shift)
       return full;
@@ -840,15 +923,55 @@ static FailureOr<Value> emitAtomicTile(triton::AtomicCASOp op, Value base,
                           rw);
 }
 
+// A scalar or a one-element tile has no surviving access loop to pin a
+// CAS retry to VECTOR. Run the exact update under the same unordered lock
+// as other software atomics, using a local staging buffer for GM transfers.
+void enterAtomicVectorScope(Location loc, ConversionPatternRewriter &rw) {
+  auto body = rw.create<scope::ScopeOp>(loc, TypeRange{});
+  body->setAttr(
+      hivm::TCoreTypeAttr::name,
+      hivm::TCoreTypeAttr::get(rw.getContext(), hivm::TCoreType::VECTOR));
+  rw.setInsertionPointToStart(&body.getBodyRegion().emplaceBlock());
+  auto ret = rw.create<scope::ReturnOp>(loc);
+  rw.setInsertionPoint(ret);
+}
+
+Value emitLockedScalarRMW(AtomicRMWOp op, Value value, Value view,
+                          ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  auto type = MemRefType::get({1}, value.getType());
+  auto slot = rw.create<memref::AllocOp>(loc, type);
+  slot.setAlignment(32);
+  Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+  Value lock = acquireUnorderedLock(loc, rw);
+  rw.create<memref::CopyOp>(loc, view, slot);
+  Value old = rw.create<memref::LoadOp>(loc, slot, ValueRange{zero});
+  // This in-place store keeps its scalar load alive. Without a VECTOR
+  // region, splitting a MIX kernel can clone both onto CUBE and access
+  // a private buffer that never received the vector DMA. Keep the old
+  // value available for the normal result handoff after unlocking.
+  {
+    OpBuilder::InsertionGuard guard(rw);
+    enterAtomicVectorScope(loc, rw);
+    Value updated = updatedAtomicValue(op, old, value, rw);
+    rw.create<memref::StoreOp>(loc, updated, slot, ValueRange{zero});
+  }
+  rw.create<memref::CopyOp>(loc, slot, view);
+  markUnordered(rw.create<hivm::SyncBlockUnlockOp>(loc, lock));
+  return old;
+}
+
 FailureOr<Value> emitAtomicLane(AtomicRMWOp op, Value value, Value view,
-                                bool templates, ConversionPatternRewriter &rw) {
-  return atomicLane(op, value, {}, view, templates, rw);
+                                bool templates, bool forceCas,
+                                ConversionPatternRewriter &rw) {
+  return atomicLane(op, value, {}, view, templates, forceCas, rw);
 }
 
 FailureOr<Value> emitAtomicLane(AtomicCASOp op, Value value, Value compare,
                                 Value view, bool templates,
                                 ConversionPatternRewriter &rw) {
-  return atomicLane(op, value, compare, view, templates, rw);
+  return atomicLane(op, value, compare, view, templates, /*forceCas=*/false,
+                    rw);
 }
 
 // The VF accepts one GM base plus an exact offset per lane, including
@@ -858,15 +981,16 @@ LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
                              const ptr::PtrInfo &info,
                              ConversionPatternRewriter &rw) {
   Location loc = op.getLoc();
-  Value base = rw.getRemappedValue(info.base);
+  auto allocation = resolveTemplateBase(info, loc, rw);
+  if (failed(allocation))
+    return failure();
+  Value base = *allocation;
   Value offsets = remapField(info.offsets.fullOffsets, loc, rw);
-  if (!base || !offsets)
+  if (!offsets)
     return failure();
   if (offsets.getType().isIndex())
     offsets = rw.create<arith::IndexCastOp>(loc, rw.getI64Type(), offsets);
-  auto baseType = dyn_cast<MemRefType>(base.getType());
-  if (!baseType || baseType.getRank() != 1)
-    return failure();
+  auto baseType = cast<MemRefType>(base.getType());
   if (baseType.getStridesAndOffset().second != 0) {
     auto bytes = materializePointerAddress(base, loc, rw);
     if (failed(bytes))

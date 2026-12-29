@@ -28,7 +28,7 @@
 
 namespace mlir::triton::memory_access {
 
-/// Share compatible deinterleaved loads and specialize full-row copies.
+/// Specialize full-row copies after the destination views are available.
 void optimizeLoadCopies(ModuleOp module);
 
 /// Resolve pointer cast sizes, base addresses, subview layouts and GM

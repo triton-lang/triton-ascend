@@ -1,7 +1,7 @@
 // RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not=tt.load --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorBoundary
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | triton-opt --triton-optimize-memory-access -verify-each | triton-opt --triton-convert-memory-access -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not=tt.load --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorBoundary
-// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --bubble-up-operation --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not=tt.load --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorBoundary
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | triton-opt --triton-optimize-memory-access --triton-canonicalize-memory-access -verify-each | triton-opt --triton-convert-memory-access -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not=tt.load --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorBoundary
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --bubble-up-operation --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @tensor_pointer_descriptor_loop(
@@ -118,7 +118,10 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 
 // CFO-LABEL: tt.func public @marked_affine_index_carrier
 // CFO:       scf.for
-// CFO-SAME:  -> (tensor<4x4xi32>, index)
+// CFO-SAME:  -> (index, index, index, index)
+// CFO:       arith.index_cast {{.*}} : index to i32
+// CFO:       tt.splat {{.*}} : i32 -> tensor<4x4xi32>
+// CFO:       scf.yield {{.*}} : index, index, index, index
 
 // MEMORY-LABEL: tt.func public @marked_affine_index_carrier(
 // MEMORY-DAG: %[[START:.*]] = arith.constant 2 : index

@@ -41,6 +41,10 @@ class OpBuilder;
 class RewritePatternSet;
 
 namespace triton {
+namespace ptr {
+class PtrAnalysis;
+} // namespace ptr
+
 // use to decode the pattern in a mask used for load and store
 
 enum class MaskPosition { Head, Tail, Middle, Unknown };
@@ -84,11 +88,17 @@ public:
       return MaskPosition::Unknown;
     }
 
-    // An empty interval can have an offset equal to the tensor extent, which
-    // is not a valid tensor.extract_slice offset even when its size is zero.
-    // Leave such selects to the elementwise lowering.
-    for (auto dim : dims) {
-      if (mlir::isConstantIntValue(dim, 0))
+    // A point comparison can be false in every lane. Do not construct a
+    // slice (or an A2 prefix) past either end. Dynamic starts are guarded
+    // by the select rewrite, which also needs a known extent.
+    for (int i = 0; i < getRank(); ++i) {
+      auto size = mlir::getConstantIntValue(dims[i]);
+      auto offset = mlir::getConstantIntValue(offsets[i]);
+      int64_t extent = tensorShape[i];
+      if (extent <= 0 || (size && (*size <= 0 || *size > extent)))
+        return MaskPosition::Unknown;
+      if (offset && (*offset < 0 || *offset >= extent ||
+                     (size && *size > extent - *offset)))
         return MaskPosition::Unknown;
     }
 
@@ -171,9 +181,6 @@ public:
 
   memref::SubViewOp getSubview(Value source, const Location &loc,
                                OpBuilder &builder) const;
-
-  // Cleanup used by the numerical select canonicalizer after a failed query.
-  void eraseInsertedOps(Operation *rawOp, PatternRewriter &rewriter);
 
 private:
   LogicalResult addStateScalar(const MaskState &state,
@@ -281,10 +288,14 @@ struct MaskDecomposition {
 
 /// Split conjunctions, including through shape operations, and parse their
 /// proven rectangular part once. Unsupported predicates remain in residual.
-MaskDecomposition decomposeMask(Value mask, Location loc, OpBuilder &builder);
+MaskDecomposition decomposeMask(Value mask, Location loc,
+                                ptr::PtrAnalysis &analysis);
 
 /// Whether parsing this predicate proves the exact active rectangle.
 bool isExactAccessMask(Value mask);
+
+/// Selects may also use guarded points and non-wrapping quotient ranges.
+bool isSliceableSelectMask(Value mask);
 
 std::optional<MaskState> runMaskAnalysis(Operation *op, OpBuilder &builder);
 

@@ -21,6 +21,7 @@
  * THE SOFTWARE.
  */
 
+#include "TritonMemoryAccess/Analysis/AccessLayout.h"
 #include "TritonMemoryAccess/Postprocessing/MemoryPostprocess.h"
 #include "Utils/InterleaveOptimization.h"
 #include "Utils/Utils.h"
@@ -32,6 +33,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
@@ -41,7 +43,7 @@ namespace mlir::triton::memory_access {
 // loads. The column extent is shared by every row: checking it once outside
 // the loop lets full tiles recover a static copy while tails keep their mask.
 // Run after memory conversion so both branches use the same outer allocation.
-static void specializeFullRowCopies(ModuleOp moduleOp) {
+void optimizeLoadCopies(ModuleOp moduleOp) {
   SmallVector<scf::ForOp> loops;
   moduleOp.walk([&](scf::ForOp loop) {
     if (loop->hasAttr("ExtractedLoadOrStore") &&
@@ -167,68 +169,61 @@ static void specializeFullRowCopies(ModuleOp moduleOp) {
   }
 }
 
-void optimizeLoadCopies(ModuleOp module) {
-  optimizeDiscreteDeinterleavedLoads(module);
-  specializeFullRowCopies(module);
+// The two narrow stores may alias each other even when each one has a
+// disjoint layout. Check the full view that the rewrite will construct,
+// including when a mask selects only a subview of it.
+static bool canMergeInterleavedStores(ArrayRef<Operation *> stores) {
+  if (stores.size() != 2 || stores[0]->getBlock() != stores[1]->getBlock())
+    return false;
+
+  // Both rewrites insert at the second store, where both sets of offsets
+  // dominate. Only sink the first store past pure operations.
+  for (Operation *op = stores[0]->getNextNode(); op != stores[1];
+       op = op->getNextNode())
+    if (!op || !isPure(op))
+      return false;
+
+  // Both rewrites also require equal sizes and strides on the second view.
+  Value dest =
+      cast<bufferization::MaterializeInDestinationOp>(stores[0]).getDest();
+  if (auto subview = dest.getDefiningOp<memref::SubViewOp>())
+    dest = subview.getSource();
+  auto view = dest.getDefiningOp<memref::ReinterpretCastOp>();
+  return hasDisjointLanes(view.getType().getShape(),
+                          view.getConstifiedMixedStrides(), /*laneWidth=*/2);
 }
 
 // Inspect the finalized destination views for the existing interleave paths.
 void optimizeInterleavedStores(ModuleOp moduleOp) {
-  // Try interleave optimization
   llvm::DenseMap<BlockArgument, SmallVector<Operation *>> interleaveCandidate;
   llvm::DenseMap<BlockArgument, SmallVector<Operation *>>
       interleaveCandidateWithMask;
-  moduleOp.walk([&](bufferization::MaterializeInDestinationOp materializeOp) {
-    if (auto reinterpretCastOp =
-            materializeOp.getDest()
-                .getDefiningOp<memref::ReinterpretCastOp>()) {
-      if (llvm::isa<BlockArgument>(reinterpretCastOp.getSource()) &&
-          reinterpretCastOp.getStaticStrides().back() == 2) {
-        interleaveCandidate[llvm::cast<BlockArgument>(
-                                reinterpretCastOp.getSource())]
-            .push_back(materializeOp);
-      }
+  moduleOp.walk([&](bufferization::MaterializeInDestinationOp store) {
+    Value dest = store.getDest();
+    auto subview = dest.getDefiningOp<memref::SubViewOp>();
+    if (subview) {
+      if (!store.getSource().getDefiningOp<tensor::ExtractSliceOp>())
+        return;
+      dest = subview.getSource();
     }
-
-    // Difference is that converted op chain of store with mask has
-    // `memref::SubViewOp`
-    if (auto subviewOp =
-            materializeOp.getDest().getDefiningOp<memref::SubViewOp>()) {
-      if (!llvm::isa<tensor::ExtractSliceOp>(
-              materializeOp.getSource().getDefiningOp()))
-        return WalkResult::advance();
-
-      if (auto reinterpretCastOp =
-              subviewOp.getSource()
-                  .getDefiningOp<memref::ReinterpretCastOp>()) {
-        if (llvm::isa<BlockArgument>(reinterpretCastOp.getSource()) &&
-            reinterpretCastOp.getStaticStrides().back() == 2) {
-          interleaveCandidateWithMask[llvm::cast<BlockArgument>(
-                                          reinterpretCastOp.getSource())]
-              .push_back(materializeOp);
-        }
-      }
+    auto view = dest.getDefiningOp<memref::ReinterpretCastOp>();
+    if (!view || view.getStaticStrides().empty() ||
+        view.getStaticStrides().back() != 2)
+      return;
+    if (auto base = dyn_cast<BlockArgument>(view.getSource())) {
+      auto &candidates =
+          subview ? interleaveCandidateWithMask : interleaveCandidate;
+      candidates[base].push_back(store);
     }
-
-    return WalkResult::advance();
   });
 
-  for (auto [blockArg, materializeVec] : interleaveCandidate) {
-    // Just enable optimization where exists double materializeOp with same
-    // block argument destination.
-    // Merging stores must preserve the condition under which each executes.
-    if (materializeVec.size() != 2 ||
-        materializeVec[0]->getBlock() != materializeVec[1]->getBlock())
-      continue;
-    auto result = InterleaveStatusOptimization(materializeVec);
-  }
+  for (auto &entry : interleaveCandidate)
+    if (canMergeInterleavedStores(entry.second))
+      (void)InterleaveStatusOptimization(entry.second);
 
-  for (auto [blockArg, materializeVec] : interleaveCandidateWithMask) {
-    if (materializeVec.size() != 2 ||
-        materializeVec[0]->getBlock() != materializeVec[1]->getBlock())
-      continue;
-    auto result = InterleaveStatusWithMaskOptimization(materializeVec);
-  }
+  for (auto &entry : interleaveCandidateWithMask)
+    if (canMergeInterleavedStores(entry.second))
+      (void)InterleaveStatusWithMaskOptimization(entry.second);
 }
 
 } // namespace mlir::triton::memory_access

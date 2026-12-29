@@ -20,7 +20,7 @@
  * THE SOFTWARE.
  */
 
-#include "TritonMemoryAccess/Preparation/SCFAddressRewrite.h"
+#include "TritonMemoryAccess/Decomposition/SCFAddressRewrite.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Verifier.h"

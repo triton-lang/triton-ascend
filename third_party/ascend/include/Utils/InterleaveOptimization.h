@@ -22,67 +22,18 @@
 
 #pragma once
 
-#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
-#include "ascend/include/Utils/Utils.h"
-
-#include "triton/Dialect/Triton/IR/Dialect.h"
-
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Arith/Utils/Utils.h"
-#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
-#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/Linalg/IR/Linalg.h"
-#include "mlir/Dialect/Linalg/Passes.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
-#include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/IR/Attributes.h"
-#include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Matchers.h"
-#include "mlir/IR/OpDefinition.h"
-#include "mlir/IR/Value.h"
 #include "mlir/Support/LogicalResult.h"
-
-#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/SmallVectorExtras.h"
-#include "llvm/ADT/TypeSwitch.h"
-#include "llvm/Support/Casting.h"
-#include "llvm/Support/Debug.h"
-#include "llvm/Support/FormatVariadic.h"
-#include "llvm/Support/MathExtras.h"
-
-#include <cassert>
-#include <cstdint>
-#include <memory>
-#include <numeric>
-#include <type_traits>
 
 namespace mlir {
+class Operation;
+
 namespace triton {
-
-enum class IndexMode : int { EVEN_MODE = 0, ODD_MODE = 1 };
-
-// Gather complete interleaved tiles before extracting their even/odd lanes.
-void optimizeDiscreteDeinterleavedLoads(ModuleOp moduleOp);
-
-struct InterleavedLoadView {
-  memref::ReinterpretCastOp view;
-  IndexMode indexMode;
-};
-
-// The caller decides when a widened read is legal.
-FailureOr<InterleavedLoadView>
-expandInterleavedLoadView(Value ptr, Location loc, OpBuilder &builder);
-
 LogicalResult
-InterleaveStatusOptimization(SmallVector<Operation *> materializeVec);
+InterleaveStatusOptimization(llvm::SmallVector<Operation *> materializeVec);
 
-LogicalResult
-InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec);
+LogicalResult InterleaveStatusWithMaskOptimization(
+    llvm::SmallVector<Operation *> materializeVec);
 
 } // namespace triton
 } // namespace mlir

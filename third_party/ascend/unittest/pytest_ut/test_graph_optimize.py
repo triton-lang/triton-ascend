@@ -58,10 +58,8 @@ def graph_optimize_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr):
 
 @triton.jit
 def graph_optimize_legacy_memory_isolation_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr):
-    # This is deliberately a strided AddPtr load/store shape.  It is eligible
-    # for the legacy T2L StridedLoadStoreRewrite, but must remain untouched by
-    # the early generic graph-optimize pass even when its default mask carries
-    # all seven rule identities.
+    # This stride-three pair is eligible for template conversion. The early
+    # graph pass must leave it untouched even with rule bit 64 enabled.
     offsets = tl.arange(0, BLOCK) * 3
     value = tl.load(x_ptr + offsets)
     tl.store(y_ptr + offsets, value)
@@ -321,13 +319,10 @@ def test_default_graph_mask_enables_iat_ptsm_and_atomic_lock_removal():
 
 
 def test_default_generic_graph_mask_excludes_legacy_memory_compatibility(tmp_path, ):
-    """The 8/16/32/64 identities are enabled by default, not generic rules.
+    """The default mask preserves the 8/16/32/64 identities.
 
-    The generic GraphOptimizePass runs at early TTIR.  Row, Axis, Chunk, and
-    StridedLoadStoreRewrite retain their original compatibility-pass slots, so
-    this strided memory shape must not acquire either coalescing metadata or
-    an indirect-memory op merely because the default mask carries the native
-    bundle plus the #2686 Rule A/B pair.
+    The early graph pass must leave this access intact for the later layout
+    optimizations and the stride matcher in memory conversion.
     """
     options = NPUOptions(arch="Ascend910_95", enable_graph_optimize=True)
     default_result = make_ttir(
@@ -342,6 +337,11 @@ def test_default_generic_graph_mask_excludes_legacy_memory_compatibility(tmp_pat
     assert "hacc.coalesce_grid_ceil_div" not in text
     assert "tt.indirect_load" not in text
     assert "tt.indirect_store" not in text
+    assert "ascend.indirect_load" not in text
+    assert "ascend.indirect_store" not in text
+    assert "ascend.stride_load" not in text
+    assert "ascend.stride_store" not in text
+    assert "InspectedByStridedLoadStoreRewrite" not in text
     assert_reparseable(default_result, tmp_path, "generic-legacy-memory-isolation")
 
 

@@ -4,11 +4,12 @@
 include "mlir/Pass/PassBase.td"
 
 def TritonDecomposePointers : Pass<"triton-decompose-pointers", "mlir::ModuleOp"> {
-  let summary = "Expose block and tensor pointer components across control flow";
+  let summary = "Inline device calls, expand descriptors and decompose pointer and offset recurrences";
   let constructor = "mlir::triton::createTritonDecomposePointersPass()";
 }
 
-class MemoryAccessPass<string name> : Pass<name, "mlir::ModuleOp"> {
+class MemoryAccessPass<string name>
+    : Pass<name, "mlir::ModuleOp"> {
   let options = [
         Option<"compileOn91095", "compile-on-910-95",
             "bool", /*default*/"false",
@@ -22,17 +23,22 @@ class MemoryAccessPass<string name> : Pass<name, "mlir::ModuleOp"> {
 }
 
 def TritonOptimizeMemoryAccess : MemoryAccessPass<"triton-optimize-memory-access"> {
-  let summary = "Normalize source accesses and optimize address layouts";
+  let summary = "Optimize loads, stores, masks and layouts on decomposed TTIR";
   let constructor = "mlir::triton::createTritonOptimizeMemoryAccessPass()";
 }
 
+def TritonCanonicalizeMemoryAccess : Pass<"triton-canonicalize-memory-access", "mlir::ModuleOp"> {
+  let summary = "Normalize memory operands and project repeated load addresses";
+  let constructor = "mlir::triton::createTritonCanonicalizeMemoryAccessPass()";
+}
+
 def TritonConvertMemoryAccess : MemoryAccessPass<"triton-convert-memory-access"> {
-  let summary = "Analyze prepared accesses and lower them to views and transfers";
+  let summary = "Lower canonicalized Triton memory accesses to views and transfers";
   let constructor = "mlir::triton::createTritonConvertMemoryAccessPass()";
 }
 
 def TritonMemoryAccess : MemoryAccessPass<"triton-memory-access"> {
-  let summary = "Optimize and lower Triton memory operations and pointer transports";
+  let summary = "Run pointer decomposition, memory optimization, canonicalization and lowering";
   let constructor = "mlir::triton::createTritonMemoryAccessPass()";
 }
 

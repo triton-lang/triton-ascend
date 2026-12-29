@@ -26,8 +26,14 @@
 #include "TritonMemoryAccess/Analysis/PtrAnalysisInfo.h"
 
 namespace mlir::triton::memory_access {
-/// Prove that distinct lanes of a structured access cannot alias.
-bool hasDisjointLanes(const ptr::OffsetInfo &offsets);
+/// Prove that lanes covering laneWidth consecutive elements do not alias.
+bool hasDisjointLanes(ArrayRef<int64_t> shape, ArrayRef<OpFoldResult> strides,
+                      int64_t laneWidth);
+bool hasDisjointLanes(const ptr::OffsetInfo &offsets, int64_t laneWidth = 1);
+
+/// Count the contiguous suffix starting from the proven innermost run.
+uint64_t getContiguousBytes(const ptr::OffsetInfo &offsets, Type element,
+                            int64_t innerRun);
 
 /// Choose a profitable, rank-preserving axis permutation from shared facts.
 /// The result maps new axes to original axes; empty means keep the layout.

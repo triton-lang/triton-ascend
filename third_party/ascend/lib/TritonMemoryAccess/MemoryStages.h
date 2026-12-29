@@ -26,22 +26,62 @@
 
 #include "TritonMemoryAccess/Passes.h"
 #include "Utils/Utils.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/PassManager.h"
 
 namespace mlir::triton::memory_access {
 
-struct AccessFacts;
+/// Templates are preferred for indirect transfers up to this width.
+inline constexpr uint64_t indirectThresholdBytes = 128;
+
+inline bool supportsIndirectElement(Type el) {
+  return el.isF16() || el.isBF16() || el.isF32() || el.isInteger(8) ||
+         el.isInteger(16) || el.isInteger(32) || el.isInteger(64) ||
+         isa<Float8E4M3FNType, Float8E5M2Type>(el);
+}
+
+/// Recompute at stage boundaries after rewrites can change CUBE reachability.
+struct AccessTarget {
+  static AccessTarget get(ModuleOp module,
+                          const TritonMemoryAccessOptions &options,
+                          ascend::CompileMode mode);
+
+  // The backend option selects the register-based architecture family.
+  // Checked descriptor coordinates depend on the specific module target.
+  bool regBase;
+  ascend::CompileMode mode;
+  bool requiresCube;
+  bool isAscend950;
+
+  bool singleAiv() const { return !requiresCube; }
+  bool useTemplates() const {
+    return regBase && ascend::isSimtTemplateMode(mode);
+  }
+};
+
 using RunPipeline =
     llvm::function_ref<LogicalResult(OpPassManager &, Operation *)>;
 
-LogicalResult prepareAccesses(ModuleOp module,
-                              const TritonMemoryAccessOptions &options,
-                              ascend::CompileMode mode, RunPipeline run);
+/// Shared by loop decomposition and memory layout optimization.
+void populateSharedAddressPatterns(RewritePatternSet &patterns);
 
-LogicalResult applyMemoryConversion(ModuleOp module, const AccessFacts &facts,
-                                    bool compileOn91095,
-                                    ascend::CompileMode mode);
-LogicalResult finishMemoryConversion(ModuleOp module, RunPipeline run);
+/// Validate atomic semantics before pruning inactive updates that can
+/// affect both the kernel type and memory operand normalization.
+LogicalResult validateAndPruneAtomicAccesses(ModuleOp module);
+
+/// Check the input contracts of the stages that consume prepared TTIR.
+LogicalResult verifyDecomposedPointers(ModuleOp module);
+LogicalResult verifyCanonicalMemoryOps(ModuleOp module);
+
+/// Expand calls and descriptors and replace pointer-bearing region edges.
+LogicalResult decomposePointers(ModuleOp module, RunPipeline run);
+LogicalResult optimizeMemoryAccesses(ModuleOp module,
+                                     const TritonMemoryAccessOptions &options,
+                                     ascend::CompileMode mode, RunPipeline run);
+LogicalResult canonicalizeMemoryAccesses(ModuleOp module, RunPipeline run);
+LogicalResult convertMemoryAccesses(ModuleOp module,
+                                    const TritonMemoryAccessOptions &options,
+                                    ascend::CompileMode mode, RunPipeline run);
 
 } // namespace mlir::triton::memory_access
 #endif

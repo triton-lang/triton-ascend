@@ -24,7 +24,6 @@
 #include "TritonToGraph/LayoutMemoryOptimization.h"
 #include "TritonToGraph/LegacyMemoryAccess/ChunkCoalescing.h"
 #include "TritonToGraph/LegacyMemoryAccess/StridedAxisCoalescing.h"
-#include "TritonToGraph/LegacyMemoryAccess/StridedLoadStoreRewrite.h"
 
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -32,14 +31,10 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "mlir/IR/PatternMatch.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/Debug.h"
 
-#include <cstddef>
 #include <memory>
-#include <utility>
 
 #define DEBUG_TYPE "graph-optimize"
 
@@ -52,16 +47,6 @@ static void emitAppliedGraphOptimizationRule(GraphOptimizationRuleId rule) {
   LLVM_DEBUG(llvm::dbgs() << "[" DEBUG_TYPE "] applied graph optimization rule "
                           << static_cast<unsigned>(rule) << " ("
                           << getGraphOptimizationRuleName(rule) << ")\n");
-}
-
-static std::size_t countStridedLoadStoreRewrites(ModuleOp moduleOp) {
-  std::size_t count = 0;
-  moduleOp.walk([&](Operation *op) {
-    if (op->hasAttr(
-            StridedLoadStoreRewrite::RewrittenByStridedLoadStoreRewriteTAG))
-      ++count;
-  });
-  return count;
 }
 
 class LayoutMemoryCompatibilityPass final
@@ -99,38 +84,15 @@ public:
       return;
     case LayoutMemoryCompatibilityPhase::AfterDiagonal:
       // Keep the legacy order.  Chunk sees Axis's module attr and consumes the
-      // static-grid hint before the greedy StridedLoadStore patterns run.
+      // static-grid hint before Convert matches stride templates.
       wasCoalesced = moduleOp->hasAttr("hacc.coalesce_factor");
       if (!batchOwned)
         ChunkCoalescing::rewriteChunkCoalesce(moduleOp);
       if (!wasCoalesced && moduleOp->hasAttr("hacc.coalesce_factor"))
         emitAppliedGraphOptimizationRule(
             GraphOptimizationRuleId::ChunkCoalescing);
-      break;
-    }
-
-    // Count rewrite tags only while this DEBUG_TYPE is active. The tag lets us
-    // emit one pass-level match line even when several load/store ops rewrite.
-    bool emitStridedLoadStoreMatch = false;
-    LLVM_DEBUG(emitStridedLoadStoreMatch = true;);
-    const std::size_t stridedLoadStoreRewritesBefore =
-        emitStridedLoadStoreMatch ? countStridedLoadStoreRewrites(moduleOp) : 0;
-    RewritePatternSet patterns(&getContext());
-    patterns.add<StridedLoadStoreRewrite::LoadConverter,
-                 StridedLoadStoreRewrite::StoreConverter>(
-        patterns.getContext());
-    if (failed(applyPatternsGreedily(moduleOp, std::move(patterns)))) {
-      signalPassFailure();
       return;
     }
-    if (emitStridedLoadStoreMatch && countStridedLoadStoreRewrites(moduleOp) >
-                                         stridedLoadStoreRewritesBefore)
-      emitAppliedGraphOptimizationRule(
-          GraphOptimizationRuleId::StridedLoadStoreRewrite);
-
-    // CSE/Canonicalizer deliberately remain in TritonToLinalg at the original
-    // call site.  PtrAnalysis may create helper IR even on an SLS no-op, and
-    // the original T2L pipeline owns the unconditional cleanup timing.
   }
 
 private:

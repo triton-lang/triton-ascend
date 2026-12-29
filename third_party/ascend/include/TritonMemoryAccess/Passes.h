@@ -32,10 +32,18 @@ namespace mlir::triton {
 #include "ascend/include/TritonMemoryAccess/Passes.h.inc"
 
 std::unique_ptr<OperationPass<ModuleOp>> createTritonDecomposePointersPass();
+/// Optimize accesses with expanded descriptors and decomposed pointer slots.
 std::unique_ptr<OperationPass<ModuleOp>> createTritonOptimizeMemoryAccessPass(
     const TritonMemoryAccessOptions &options = {});
+std::unique_ptr<OperationPass<ModuleOp>>
+createTritonCanonicalizeMemoryAccessPass();
+/// Consumes the source IR produced by triton-canonicalize-memory-access.
 std::unique_ptr<OperationPass<ModuleOp>> createTritonConvertMemoryAccessPass(
     const TritonMemoryAccessOptions &options = {});
+
+/// Append Decompose, Optimize, Canonicalize and Convert in replay order.
+void addTritonMemoryAccessPasses(OpPassManager &pipeline,
+                                 const TritonMemoryAccessOptions &options);
 
 /// Lower Triton memory operations and pointer transports. Numerical tensors
 /// stay in SSA for subsequent target and computation passes.

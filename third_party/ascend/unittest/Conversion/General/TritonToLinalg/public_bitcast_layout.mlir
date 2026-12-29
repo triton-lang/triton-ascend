@@ -26,18 +26,14 @@ module {
 // A zero-stride read loads the same address once and broadcasts the value.
 // CHECK-LABEL: func.func @bitcast_zero
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[CAP:.*]] = arith.constant 1 : index
 // CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %arg2
 // CHECK: %[[ADDRESS:.*]] = arith.index_cast %[[BASE]] : index to i64
+// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[ADDRESS]]) [%[[CAP]]] : memref<?xi32>
 // CHECK: %[[OUT:.*]] = memref.reinterpret_cast %arg3 to offset: [0], sizes: [4], strides: [1]
-// CHECK: %[[CAP:.*]] = arith.constant 1 : index
-// CHECK: %[[ORIGIN:.*]] = arith.constant 0 : index
-// CHECK: %[[OFF:.*]] = arith.index_cast %[[ORIGIN]] : index to i64
-// CHECK: %[[FOUR:.*]] = arith.constant 4 : i64
-// CHECK: %[[BYTES:.*]] = arith.muli %[[OFF]], %[[FOUR]] : i64
-// CHECK: %[[FIRST:.*]] = arith.addi %[[ADDRESS]], %[[BYTES]] : i64
-// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[FIRST]]) [%[[CAP]]] : memref<?xi32>
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [1], strides: [1]
-// CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]][%[[ZERO]]]
+// CHECK-NOT: scf.for
+// CHECK: %[[VALUE:.*]] = memref.load %[[PTR]][%[[ZERO]]]
+// CHECK-NOT: memref.load
 // CHECK: %[[TILE:.*]] = linalg.fill ins(%[[VALUE]] : i32) outs({{.*}} : tensor<4xi32>)
 // CHECK: bufferization.materialize_in_destination %[[TILE]] in writable %[[OUT]]
 // CHECK: return

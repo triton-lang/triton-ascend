@@ -1068,7 +1068,6 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
     ttir_passes = SimpleNamespace(
         add_triton_control_flow_opt=record("control_flow"),
         add_triton_to_annotation=record("annotation"),
-        add_triton_decompose_pointers=record("decompose"),
         add_triton_memory_access=record("memory"),
         add_triton_to_hivm=record("hivm"),
         add_triton_to_hfusion=record("hfusion"),
@@ -1113,7 +1112,6 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
     assert [name for name, _ in pipeline] == [
         "control_flow",
         "annotation",
-        "decompose",
         "memory",
         "hivm",
         "hfusion",
@@ -1122,7 +1120,7 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         "reduce_index",
         "linalg",
     ]
-    assert pipeline[3][1] == (compile_on_910_95, "simd", True)
+    assert pipeline[2][1] == (compile_on_910_95, "simd", True)
     assert pipeline[-1][1] == (False, True, False, compile_on_910_95)
     assert merge_calls == ([] if arch is None else [arch] * expected_calls)
     assert events[-1] == "run_row"
@@ -1154,7 +1152,6 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
     ttir_passes = SimpleNamespace(
         add_triton_control_flow_opt=noop,
         add_triton_to_annotation=noop,
-        add_triton_decompose_pointers=noop,
         add_triton_memory_access=noop,
         add_triton_to_hivm=noop,
         add_triton_to_hfusion=noop,

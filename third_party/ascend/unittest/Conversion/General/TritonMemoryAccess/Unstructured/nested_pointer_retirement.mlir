@@ -1,5 +1,5 @@
-// RUN: triton-opt %s --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access | FileCheck %s
-// RUN: triton-opt %s --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access | FileCheck %s --check-prefix=COUNT
+// RUN: triton-opt %s --triton-control-flow-opt --triton-memory-access | FileCheck %s
+// RUN: triton-opt %s --triton-control-flow-opt --triton-memory-access | FileCheck %s --check-prefix=COUNT
 //
 // Nested scalar and tensor pointer carriers must retain their live offsets.
 // Retired copies must not remain in the function and duplicate its stores.

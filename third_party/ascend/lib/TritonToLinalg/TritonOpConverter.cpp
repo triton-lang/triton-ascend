@@ -35,6 +35,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -204,24 +205,25 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
     return failure();
   auto tensorShape = type.getShape();
   auto mask = op.getCondition();
-  if (!isa<ShapedType>(mask.getType())) {
-    // do nothing for scalar mask
+  // A select can restore per-lane padding after a broadcast load. A
+  // parseable bound alone does not capture an erased rank-zero predicate
+  // or a range that wraps at the source integer width.
+  if (!isa<ShapedType>(mask.getType()) || !isSliceableSelectMask(mask))
     return failure();
-  }
 
-  // 1. Check for continuous masked loads.
-  // Analyze the mask operand to determine at runtime the size of the data we
-  // are moving.
+  // Parsing can materialize bounds before it knows whether the mask is
+  // sliceable. Keep them detached until both the parse and position match.
+  Block helpers;
+  OpBuilder builder(op.getContext());
+  builder.setInsertionPointToEnd(&helpers);
   MaskState mstate;
-  auto isContMask = mstate.parse(mask, loc, rewriter);
-
-  if (isContMask.failed()) {
-    mstate.eraseInsertedOps(op, rewriter);
+  if (failed(mstate.parse(mask, loc, builder)) || !mstate.isMask()) {
+    // Drop temporary uses of source values before notifying listeners.
+    helpers.clear();
     return rewriter.notifyMatchFailure(
         op, "Cannot lower continuous masked selects");
   }
 
-  // 2. Get mask position
   MaskPosition maskPos = mstate.getMaskPosition(tensorShape);
   LLVM_DEBUG({
     llvm::dbgs() << "[SelectAnalysis] MaskPosition detected: "
@@ -232,14 +234,16 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
                  << "\n";
   });
 
-  if (maskPos == MaskPosition::Unknown) {
-    mstate.eraseInsertedOps(op, rewriter);
+  if (maskPos == MaskPosition::Unknown)
     return failure();
+
+  for (Operation &helper : llvm::make_early_inc_range(helpers)) {
+    helper.remove();
+    rewriter.insert(&helper);
   }
   auto trueTensor = op.getTrueValue();
   auto falseTensor = op.getFalseValue();
 
-  // 3. Slice and insert out the masked part
   if (maskPos == MaskPosition::Head) {
     Value source = trueTensor;
     Value dest = falseTensor;
@@ -2202,9 +2206,25 @@ LogicalResult DeviceAssertConverter::matchAndRewrite(
 LogicalResult
 MatmulConverter::matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
                                  ConversionPatternRewriter &rewriter) const {
-  auto opa = adaptor.getA();
-  auto opb = adaptor.getB();
-  auto opc = adaptor.getC();
+  Value opa = adaptor.getA(), opb = adaptor.getB(), opc = adaptor.getC();
+  // A standalone function may pass the matrix inputs or accumulator via
+  // the memref ABI. Matmul must still return one tensor for the original dot.
+  if (isa<MemRefType>(opa.getType()) || isa<MemRefType>(opb.getType()) ||
+      isa<MemRefType>(opc.getType())) {
+    TritonTypeConverter converter;
+    auto asTensor = [&](Value source, Value value) -> Value {
+      if (isa<RankedTensorType>(value.getType()))
+        return value;
+      return converter.materializeSourceConversion(
+          rewriter, op.getLoc(), source.getType(), ValueRange{value});
+    };
+    opa = asTensor(op.getA(), opa);
+    opb = asTensor(op.getB(), opb);
+    opc = asTensor(op.getC(), opc);
+    if (!opa || !opb || !opc)
+      return rewriter.notifyMatchFailure(op,
+                                         "cannot restore dot tensor inputs");
+  }
   auto dstType = cast<RankedTensorType>(op.getType());
   auto elemTy = dstType.getElementType();
   auto inputPrec = op.getInputPrecision();

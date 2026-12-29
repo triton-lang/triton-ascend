@@ -22,7 +22,9 @@
  */
 
 #include "PointerConversion.h"
+#include "../PointerBoundary.h"
 #include "MemoryView.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
@@ -31,17 +33,63 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 namespace mlir::triton::memory_access {
-bool hasScalarPointerResult(scf::IfOp op) {
-  bool hasPointerResult = false;
-  for (Type resultType : op.getResultTypes()) {
-    auto pointerType = dyn_cast<triton::PointerType>(resultType);
-    if (!pointerType)
-      continue;
-    if (isa<ShapedType>(pointerType.getPointeeType()))
-      return false;
-    hasPointerResult = true;
+
+static Type normalizeMemoryElementType(Type elementType, MLIRContext *context) {
+  if (isa<triton::PointerType>(elementType))
+    return IntegerType::get(context, 64);
+  if (auto intType = dyn_cast<IntegerType>(elementType);
+      intType && intType.getWidth() == 1)
+    return IntegerType::get(context, 8);
+  return elementType;
+}
+
+MemRefType convertPointerType(triton::PointerType pointerType) {
+  if (auto tile = dyn_cast<RankedTensorType>(pointerType.getPointeeType())) {
+    // A block pointer crossing a function boundary retains its physical
+    // strides and displacement, including noncontiguous views.
+    SmallVector<int64_t> strides(tile.getRank(), ShapedType::kDynamic);
+    return MemRefType::get(
+        tile.getShape(),
+        normalizeMemoryElementType(tile.getElementType(), tile.getContext()),
+        StridedLayoutAttr::get(tile.getContext(), ShapedType::kDynamic,
+                               strides));
   }
-  return hasPointerResult;
+  Type elementType = normalizeMemoryElementType(pointerType.getPointeeType(),
+                                                pointerType.getContext());
+  return MemRefType::get({ShapedType::kDynamic}, elementType);
+}
+
+MemoryTypeConverter::MemoryTypeConverter() {
+  addConversion([](Type type) { return type; });
+  // Materialize the source type only for existing TTIR uses of an entry
+  // argument. No offset or allocated extent is implied by this bridge.
+  addSourceMaterialization(
+      [](OpBuilder &b, Type type, ValueRange inputs, Location loc) -> Value {
+        if (inputs.size() != 1)
+          return {};
+        Value input = inputs.front();
+        if (auto pointer = dyn_cast<triton::PointerType>(type);
+            pointer && convertPointerType(pointer) == input.getType())
+          return b.create<UnrealizedConversionCastOp>(loc, type, input)
+              .getResult(0);
+        if (auto tensor = dyn_cast<RankedTensorType>(type);
+            tensor && isa<triton::PointerType>(tensor.getElementType()) &&
+            tensor.clone(b.getI64Type()) == input.getType())
+          return b.create<triton::IntToPtrOp>(loc, type, input);
+        return {};
+      });
+
+  addConversion([](triton::PointerType pointerType) {
+    return convertPointerType(pointerType);
+  });
+
+  addConversion([](TensorType tensorType) -> Type {
+    auto pointerType =
+        dyn_cast<triton::PointerType>(tensorType.getElementType());
+    if (!pointerType)
+      return tensorType;
+    return tensorType.clone(IntegerType::get(tensorType.getContext(), 64));
+  });
 }
 
 bool isScalarPointerSelect(arith::SelectOp op) {
@@ -49,30 +97,91 @@ bool isScalarPointerSelect(arith::SelectOp op) {
   return pointerType && !isa<ShapedType>(pointerType.getPointeeType());
 }
 
+// A returned tensor of pointers crosses the ABI as a tensor of byte addresses.
+// Replace the operand before conversion so the normal SSA use tracks remaps.
+LogicalResult preparePointerReturns(ModuleOp module) {
+  auto walk = module.walk([&](triton::ReturnOp ret) {
+    OpBuilder builder(ret);
+    PointerAddressBuilder addresses(builder);
+    for (OpOperand &operand : ret->getOpOperands()) {
+      Value v = operand.get();
+      if (!isa<RankedTensorType>(v.getType()) ||
+          !containsTritonPointer(v.getType()))
+        continue;
+      auto address = addresses.get(v);
+      if (failed(address)) {
+        ret.emitError("cannot materialize returned pointer tensor");
+        return WalkResult::interrupt();
+      }
+      operand.set(*address);
+    }
+    return WalkResult::advance();
+  });
+  return failure(walk.wasInterrupted());
+}
+
+// Distributed custom operations expose source pointers outside the ordinary
+// TTIR address graph. All other facts follow directly from the numeric SSA.
+LogicalResult bindCustomPointerSources(Operation *root,
+                                       ptr::PtrAnalysis &analysis) {
+  OpBuilder &builder = analysis.getBuilder();
+  OpBuilder::InsertionGuard guard(builder);
+  SmallVector<Operation *> customOps;
+  root->walk([&](Operation *op) {
+    if (isDistributedTypeCustomOp(op))
+      customOps.push_back(op);
+  });
+  for (Operation *op : customOps) {
+    auto sources = op->getAttrOfType<DenseI32ArrayAttr>(
+        ConverterUtils::customSrcPtrIndexAttrName);
+    if (!sources)
+      continue;
+    for (auto result : op->getResults()) {
+      auto type = dyn_cast<RankedTensorType>(result.getType());
+      if (!type || !isa<triton::PointerType>(type.getElementType()))
+        continue;
+      unsigned index = result.getResultNumber();
+      if (index >= sources.size() || sources[index] < 0 ||
+          sources[index] >= op->getNumOperands())
+        return op->emitError("invalid custom pointer layout source");
+      ptr::PtrAnalysis::FailureKind reason;
+      auto layout =
+          analysis.analyzeForAccess(op->getOperand(sources[index]), reason);
+      if (reason == ptr::PtrAnalysis::FailureKind::Invalid)
+        return failure();
+      if (failed(layout) || !layout->hasScalarBase() || layout->block ||
+          layout->offsets.getShape() != type.getShape())
+        return op->emitError(
+            "custom pointer result requires a compatible scalar-base layout");
+      // A distributed custom result is converted to one memref allocation.
+      // This explicit type bridge names that allocation; SrcPtrIndex
+      // contributes its layout, never the input allocation's address.
+      Value base;
+      for (Operation *user : result.getUsers()) {
+        if (auto cast = dyn_cast<UnrealizedConversionCastOp>(user);
+            cast && cast.getInputs().size() == 1 &&
+            cast.getOutputs().size() == 1 &&
+            cast.getOutputs()[0].getType() == type.getElementType()) {
+          base = cast.getOutputs()[0];
+          break;
+        }
+      }
+      if (!base) {
+        builder.setInsertionPointAfter(op);
+        base = builder
+                   .create<UnrealizedConversionCastOp>(
+                       op->getLoc(), type.getElementType(), result)
+                   .getResult(0);
+      }
+      layout->base = base;
+      if (failed(analysis.setInfo(result, *layout)))
+        return failure();
+    }
+  }
+  return success();
+}
+
 namespace {
-// Rebuild an scf.if with scalar-pointer results so the boundary carries
-// complete i64 addresses and reconstructs memrefs only after the join.
-// The original branch regions are moved into the new operation, preserving
-// side effects and allowing the conversion driver to rewrite each scf.yield
-// operand in place.
-//
-// Example:
-//   %base = scf.if %cond -> !tt.ptr<f32> {
-//     scf.yield %lhs : !tt.ptr<f32>
-//   } else {
-//     scf.yield %rhs : !tt.ptr<f32>
-//   }
-//   %ptr = tt.make_tensor_ptr %base, ...
-// becomes an scf.if returning i64 plus one hivm.pointer_cast after the if.
-class IfConverter : public OpConversionPattern<scf::IfOp> {
-public:
-  using OpConversionPattern<scf::IfOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-};
-
 // Convert a scalar-pointer select into a select over complete integer addresses
 // and reconstruct one memref after the selection. This handles both BlockPtr
 // bases and ordinary scalar pointers without asking the backend to merge two
@@ -89,51 +198,32 @@ public:
 class PointerSelectConverter : public OpConversionPattern<arith::SelectOp> {
 public:
   PointerSelectConverter(const TypeConverter &converter, MLIRContext *context,
-                         const MemoryPointerInfos &infos,
+                         ptr::PtrAnalysis &analysis,
                          PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<arith::SelectOp>(converter, context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(arith::SelectOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
-  const MemoryPointerInfos &pointerInfos;
-};
-
-// Convert the yields of an IfConverter-created scf.if to its carrier result
-// types. In particular, a yielded scalar pointer becomes its complete i64
-// address. Yields belonging to ordinary ifs or loops are intentionally left to
-// their owning conversions.
-class YieldConverter : public OpConversionPattern<scf::YieldOp> {
-public:
-  YieldConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                 PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<scf::YieldOp>(context, benefit),
-        pointerInfos(infos) {}
-
-  LogicalResult
-  matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class PtrToIntConverter : public OpConversionPattern<triton::PtrToIntOp> {
 public:
-  PtrToIntConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  PtrToIntConverter(MLIRContext *context, ptr::PtrAnalysis &analysis,
                     PatternBenefit benefit = PatternBenefit(1))
       : OpConversionPattern<triton::PtrToIntOp>(context, benefit),
-        pointerInfos(infos) {}
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 class IntToPtrConverter : public OpConversionPattern<triton::IntToPtrOp> {
@@ -146,17 +236,18 @@ public:
 
 class BitcastConverter : public OpConversionPattern<triton::BitcastOp> {
 public:
-  BitcastConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+  BitcastConverter(const TypeConverter &converter, MLIRContext *context,
+                   ptr::PtrAnalysis &analysis,
                    PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::BitcastOp>(context, benefit),
-        pointerInfos(infos) {}
+      : OpConversionPattern<triton::BitcastOp>(converter, context, benefit),
+        analysis(analysis) {}
 
   LogicalResult
   matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 LogicalResult
@@ -168,13 +259,15 @@ BitcastConverter::matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
   auto loc = op.getLoc();
   Value result;
   auto source = materializeMemoryPointer(op.getSrc(), adaptor.getSrc(),
-                                         pointerInfos, rewriter);
+                                         analysis, rewriter);
   if (failed(source))
     return failure();
-  Type element = dstPtrTy.getPointeeType();
-  if (element.isInteger(1))
-    element = rewriter.getI8Type();
-  auto resultType = MemRefType::get({ShapedType::kDynamic}, element);
+  // Use the physical representation from the pointer ABI, including
+  // i64 storage for a slot containing another pointer.
+  auto resultType = dyn_cast_if_present<MemRefType>(
+      getTypeConverter()->convertType(dstPtrTy));
+  if (!resultType)
+    return failure();
   // Bool and byte pointers lower to the same memref. Preserve its base so
   // downstream bufferization can trace views back to the kernel argument.
   // An offset-bearing source still needs its displacement in the address.
@@ -192,125 +285,6 @@ BitcastConverter::matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
   return success();
 }
 
-// Convert a scalar Triton pointer type to the canonical memref descriptor used
-// by TritonTypeConverter. It is reconstructed only after a complete byte
-// address has crossed control flow, so it needs no dynamic layout.
-static FailureOr<MemRefType>
-getScalarPointerCarrierType(Type originalType,
-                            const TypeConverter &typeConverter) {
-  auto pointerType = dyn_cast<triton::PointerType>(originalType);
-  if (!pointerType || isa<ShapedType>(pointerType.getPointeeType()))
-    return failure();
-
-  Type convertedType = typeConverter.convertType(originalType);
-  if (!convertedType)
-    return failure();
-  auto memrefType = dyn_cast<MemRefType>(convertedType);
-  if (!memrefType)
-    return failure();
-
-  return memrefType;
-}
-
-static Type getIfResultCarrierType(Type originalType) {
-  if (isa<triton::PointerType>(originalType))
-    return IntegerType::get(originalType.getContext(), 64);
-
-  // This converter exists only to carry scalar pointers as integer addresses.
-  // Sibling results already have valid SSA types and must stay unchanged; using
-  // the global type converter here would turn a tensor mask into a memref even
-  // though its existing users still consume the tensor value.
-  return originalType;
-}
-
-// Materialize a no-op-compatible memref cast to the common carrier. Returning
-// failure for non-memref or incompatible values prevents the pointer transport
-// pattern from silently changing element, shape, rank, or memory-space types.
-static FailureOr<Value>
-castToMemRefCarrier(Value value, MemRefType carrierType, Location loc,
-                    ConversionPatternRewriter &rewriter) {
-  if (value.getType() == carrierType)
-    return value;
-
-  auto sourceType = dyn_cast<MemRefType>(value.getType());
-  if (!sourceType ||
-      !memref::CastOp::areCastCompatible(sourceType, carrierType))
-    return failure();
-
-  return rewriter.create<memref::CastOp>(loc, carrierType, value).getResult();
-}
-
-// Dialect conversion may adapt a lane-local pointer descriptor such as
-// `memref<1xT, strided<[1], offset: ?>>` to the canonical scalar-pointer
-// carrier `memref<?xT>`. Address materialization must inspect the original
-// descriptor: its dynamic layout offset is part of the represented address and
-// cannot be recovered from the shape-only carrier type.
-//
-// Only unwrap a one-to-one memref materialization that preserves rank, element
-// type, and memory space. Other unrealized casts may represent a real element
-// or address-space conversion and must remain visible to their converters.
-
-// Converts a memref descriptor into the complete byte address represented by
-// that descriptor. extract_aligned_pointer_as_index yields the aligned buffer
-// pointer; the descriptor's element offset must therefore be converted to
-// bytes and added explicitly before the address crosses control flow.
-LogicalResult
-IfConverter::matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
-                             ConversionPatternRewriter &rewriter) const {
-  const TypeConverter *typeConverter = getTypeConverter();
-  if (!typeConverter)
-    return rewriter.notifyMatchFailure(op, "requires a type converter");
-  if (!hasScalarPointerResult(op))
-    return failure();
-  if (!op->hasAttr(kScalarPointerCarrierBoundaryAttr))
-    return rewriter.notifyMatchFailure(
-        op, "scalar-pointer if is missing its carrier boundary marker");
-
-  SmallVector<Type> convertedResultTypes;
-  convertedResultTypes.reserve(op.getNumResults());
-  for (Type resultType : op.getResultTypes()) {
-    convertedResultTypes.push_back(getIfResultCarrierType(resultType));
-  }
-
-  auto newIfOp = rewriter.create<scf::IfOp>(op.getLoc(), convertedResultTypes,
-                                            adaptor.getCondition(),
-                                            /*withElseRegion=*/true);
-  newIfOp->setAttrs(op->getAttrs());
-  newIfOp->setAttr(kScalarPointerCarrierBoundaryAttr,
-                   UnitAttr::get(rewriter.getContext()));
-
-  // Move the original regions instead of cloning them. Besides preserving
-  // side effects, this keeps nested operations in the conversion driver's
-  // worklist so their operands are remapped normally.
-  rewriter.eraseBlock(newIfOp.thenBlock());
-  rewriter.eraseBlock(newIfOp.elseBlock());
-  rewriter.inlineRegionBefore(op.getThenRegion(), newIfOp.getThenRegion(),
-                              newIfOp.getThenRegion().end());
-  rewriter.inlineRegionBefore(op.getElseRegion(), newIfOp.getElseRegion(),
-                              newIfOp.getElseRegion().end());
-
-  SmallVector<Value> replacementResults;
-  replacementResults.reserve(op.getNumResults());
-  rewriter.setInsertionPointAfter(newIfOp);
-  for (auto [originalResultType, newResult] :
-       llvm::zip(op.getResultTypes(), newIfOp.getResults())) {
-    if (!isa<triton::PointerType>(originalResultType)) {
-      replacementResults.push_back(newResult);
-      continue;
-    }
-    FailureOr<MemRefType> resultType =
-        getScalarPointerCarrierType(originalResultType, *typeConverter);
-    if (failed(resultType))
-      return rewriter.notifyMatchFailure(
-          op, "could not reconstruct a scalar pointer result");
-    replacementResults.push_back(
-        createScalarPointerCast(rewriter, op.getLoc(), *resultType, newResult)
-            .getResult());
-  }
-  rewriter.replaceOp(op, replacementResults);
-  return success();
-}
-
 LogicalResult PointerSelectConverter::matchAndRewrite(
     arith::SelectOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
@@ -321,16 +295,16 @@ LogicalResult PointerSelectConverter::matchAndRewrite(
   if (!typeConverter)
     return rewriter.notifyMatchFailure(op, "requires a type converter");
 
-  FailureOr<MemRefType> resultType =
-      getScalarPointerCarrierType(op.getType(), *typeConverter);
-  if (failed(resultType))
+  auto resultType =
+      dyn_cast_if_present<MemRefType>(typeConverter->convertType(op.getType()));
+  if (!resultType)
     return rewriter.notifyMatchFailure(
         op, "could not build a scalar pointer memref carrier");
 
   auto truePointer = materializeMemoryPointer(
-      op.getTrueValue(), adaptor.getTrueValue(), pointerInfos, rewriter);
+      op.getTrueValue(), adaptor.getTrueValue(), analysis, rewriter);
   auto falsePointer = materializeMemoryPointer(
-      op.getFalseValue(), adaptor.getFalseValue(), pointerInfos, rewriter);
+      op.getFalseValue(), adaptor.getFalseValue(), analysis, rewriter);
   if (failed(truePointer) || failed(falsePointer))
     return failure();
   FailureOr<Value> trueAddress =
@@ -345,65 +319,12 @@ LogicalResult PointerSelectConverter::matchAndRewrite(
       op.getLoc(), rewriter.getI64Type(), adaptor.getCondition(), *trueAddress,
       *falseAddress);
   selectedAddress->setAttrs(op->getAttrs());
-  auto pointerCast = createScalarPointerCast(rewriter, op.getLoc(), *resultType,
+  auto pointerCast = createScalarPointerCast(rewriter, op.getLoc(), resultType,
                                              selectedAddress.getResult());
   rewriter.replaceOp(op, pointerCast.getResult());
   return success();
 }
 
-LogicalResult
-YieldConverter::matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const {
-  auto parentIf = dyn_cast<scf::IfOp>(op->getParentOp());
-  if (!parentIf || !parentIf->hasAttr(kScalarPointerCarrierBoundaryAttr))
-    return failure();
-
-  SmallVector<Value> convertedOperands(adaptor.getOperands());
-
-  if (parentIf.getNumResults() != convertedOperands.size())
-    return rewriter.notifyMatchFailure(op, "yield/result arity does not match");
-
-  for (auto [index, targetType] : llvm::enumerate(parentIf.getResultTypes())) {
-    Value &operand = convertedOperands[index];
-    if (operand.getType() == targetType)
-      continue;
-
-    if (targetType.isInteger(64) &&
-        (isa<MemRefType>(operand.getType()) ||
-         isa<triton::PointerType>(op.getOperand(index).getType()))) {
-      auto pointer = materializeMemoryPointer(op.getOperand(index), operand,
-                                              pointerInfos, rewriter);
-      if (failed(pointer))
-        return failure();
-      FailureOr<Value> address =
-          materializePointerAddress(*pointer, op.getLoc(), rewriter);
-      if (failed(address))
-        return rewriter.notifyMatchFailure(
-            op, "could not materialize a yielded pointer address");
-      operand = *address;
-      continue;
-    }
-    auto targetMemrefType = dyn_cast<MemRefType>(targetType);
-    if (!targetMemrefType)
-      return rewriter.notifyMatchFailure(
-          op, "converted yield operand is incompatible with if result");
-
-    FailureOr<Value> casted =
-        castToMemRefCarrier(operand, targetMemrefType, op.getLoc(), rewriter);
-    if (failed(casted))
-      return rewriter.notifyMatchFailure(
-          op, "converted yield operand is incompatible with if result");
-    operand = *casted;
-  }
-
-  rewriter.replaceOpWithNewOp<scf::YieldOp>(op, convertedOperands);
-  return success();
-}
-
-/*
- * Move tt.bitcast to a previous location if tt.bitcast is not directly
- * applied on function arguments
- */
 LogicalResult
 IntToPtrConverter::matchAndRewrite(triton::IntToPtrOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter) const {
@@ -445,7 +366,7 @@ PtrToIntConverter::matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
     return success();
   }
   auto materialized =
-      materializeMemoryPointer(op.getSrc(), pointer, pointerInfos, rewriter);
+      materializeMemoryPointer(op.getSrc(), pointer, analysis, rewriter);
   if (failed(materialized))
     return failure();
   pointer = *materialized;
@@ -466,8 +387,11 @@ public:
   LogicalResult
   matchAndRewrite(annotation::MarkOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    rewriter.modifyOpInPlace(op,
-                             [&] { op->setOperands(adaptor.getOperands()); });
+    SmallVector<Value> operands(adaptor.getOperands());
+    for (auto [i, source] : llvm::enumerate(op->getOperands()))
+      if (Value entry = getEntryMemRef(source))
+        operands[i] = entry;
+    rewriter.modifyOpInPlace(op, [&] { op->setOperands(operands); });
     return success();
   }
 };
@@ -477,9 +401,8 @@ public:
 template <typename CustomOpT>
 class StructuredCustomOpConverter : public OpConversionPattern<CustomOpT> {
 public:
-  StructuredCustomOpConverter(MLIRContext *context,
-                              const MemoryPointerInfos &infos)
-      : OpConversionPattern<CustomOpT>(context), pointerInfos(infos) {}
+  StructuredCustomOpConverter(MLIRContext *context, ptr::PtrAnalysis &analysis)
+      : OpConversionPattern<CustomOpT>(context), analysis(analysis) {}
   LogicalResult
   matchAndRewrite(CustomOpT op, typename CustomOpT::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -495,8 +418,8 @@ public:
       for (auto [original, converted] :
            llvm::zip_equal(originalValues, convertedValues)) {
         if (isPointer(original.getType())) {
-          auto value = materializeMemoryPointer(original, converted,
-                                                pointerInfos, rewriter);
+          auto value =
+              materializeMemoryPointer(original, converted, analysis, rewriter);
           if (failed(value))
             return failure();
           results.push_back(*value);
@@ -519,8 +442,8 @@ public:
           isa<triton::PointerType>(tensor.getElementType()))
         continue;
       if (isPointer(original.getType())) {
-        auto value = materializeMemoryPointer(original, converted, pointerInfos,
-                                              rewriter);
+        auto value =
+            materializeMemoryPointer(original, converted, analysis, rewriter);
         if (failed(value))
           return failure();
         outputs.push_back(*value);
@@ -556,14 +479,13 @@ public:
   }
 
 private:
-  const MemoryPointerInfos &pointerInfos;
+  ptr::PtrAnalysis &analysis;
 };
 
 struct ReturnPointerValues final : OpConversionPattern<triton::ReturnOp> {
   ReturnPointerValues(const TypeConverter &types, MLIRContext *ctx,
-                      const MemoryPointerInfos &infos,
-                      const DenseMap<OpOperand *, Value> &addresses)
-      : OpConversionPattern(types, ctx), infos(infos), addresses(addresses) {}
+                      ptr::PtrAnalysis &analysis)
+      : OpConversionPattern(types, ctx), analysis(analysis) {}
 
   LogicalResult matchAndRewrite(triton::ReturnOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
@@ -571,15 +493,13 @@ struct ReturnPointerValues final : OpConversionPattern<triton::ReturnOp> {
     for (OpOperand &operand : op->getOpOperands()) {
       Value source = operand.get();
       Value mapped = adaptor.getOperands()[operand.getOperandNumber()];
-      if (Value bytes = addresses.lookup(&operand)) {
-        mapped = rw.getRemappedValue(bytes);
-      } else if (auto ptr = dyn_cast<triton::PointerType>(source.getType())) {
+      if (auto ptr = dyn_cast<triton::PointerType>(source.getType())) {
         auto target = cast<MemRefType>(getTypeConverter()->convertType(ptr));
-        if (mapped.getType() == target && isa<BlockArgument>(source)) {
-          results.push_back(mapped);
+        if (Value entry = getEntryMemRef(source)) {
+          results.push_back(entry);
           continue;
         }
-        auto view = materializeMemoryPointer(source, mapped, infos, rw);
+        auto view = materializeMemoryPointer(source, mapped, analysis, rw);
         if (failed(view))
           return failure();
         mapped = *view;
@@ -602,32 +522,20 @@ struct ReturnPointerValues final : OpConversionPattern<triton::ReturnOp> {
     return success();
   }
 
-  const MemoryPointerInfos &infos;
-  const DenseMap<OpOperand *, Value> &addresses;
+  ptr::PtrAnalysis &analysis;
 };
 } // namespace
 
-void populatePointerBoundaryPatterns(RewritePatternSet &patterns,
-                                     const TypeConverter &converter,
-                                     const AccessFacts &facts) {
-  MLIRContext *ctx = patterns.getContext();
-  patterns.add<ConvertPointerMark>(converter, ctx);
-  patterns.add<ReturnPointerValues>(converter, ctx, facts.pointers,
-                                    facts.returnedAddresses);
-}
-
 void populatePointerConversionPatterns(RewritePatternSet &patterns,
                                        const TypeConverter &converter,
-                                       const MemoryPointerInfos &pointerInfos) {
+                                       ptr::PtrAnalysis &analysis) {
   MLIRContext *ctx = patterns.getContext();
-  patterns.add<BitcastConverter, PtrToIntConverter,
-               StructuredCustomOpConverter<hivm::CustomOp>,
-               StructuredCustomOpConverter<hivm::CustomMacroOp>>(ctx,
-                                                                 pointerInfos);
-  patterns.add<YieldConverter>(ctx, pointerInfos, PatternBenefit(2));
-  patterns.add<IfConverter>(converter, ctx, PatternBenefit(2));
-  patterns.add<PointerSelectConverter>(converter, ctx, pointerInfos);
-  patterns.add<IntToPtrConverter>(converter, ctx);
+  patterns.add<PtrToIntConverter, StructuredCustomOpConverter<hivm::CustomOp>,
+               StructuredCustomOpConverter<hivm::CustomMacroOp>>(ctx, analysis);
+  patterns.add<BitcastConverter, PointerSelectConverter>(converter, ctx,
+                                                         analysis);
+  patterns.add<IntToPtrConverter, ConvertPointerMark>(converter, ctx);
+  patterns.add<ReturnPointerValues>(converter, ctx, analysis);
 }
 
 } // namespace mlir::triton::memory_access

@@ -29,12 +29,10 @@ namespace mlir::triton::memory_access {
 inline constexpr const char *ImplicitLoadPermuteTransAttr =
     "implicit_load_permute";
 
+// Older TTIR may opt out of permute and stride templates. New
+// accesses are visited once and need no handoff attribute.
 inline constexpr const char *ImplicitPermuteHandledTAG =
     "ImplicitPermuteHandled";
-inline constexpr const char *InspectedByStridedLoadStoreRewriteTAG =
-    "InspectedByStridedLoadStoreRewrite";
-inline constexpr const char *RewrittenByStridedLoadStoreRewriteTAG =
-    "RewrittenByStridedLoadStoreRewrite";
 inline constexpr const char *IATRuntimeExtentUnsignedMaskTAG =
     "IATRuntimeExtentUnsignedMask";
 inline constexpr const char *PTSMRuntimeExtentUnsignedMaskTAG =

@@ -60,31 +60,34 @@ add_triton_library(TritonMemoryAccessViews
 
 add_triton_library(TritonMemoryAccess
   TritonMemoryAccessPass.cpp
-  Preparation/BlockPtrDecompose.cpp
-  Preparation/CanonicalizeExpressions.cpp
-  Preparation/ControlFlowAnalysis.cpp
-  Preparation/ControlFlowRewrite.cpp
-  Preparation/ExpandDescriptors.cpp
-  Preparation/ImplicitPermute.cpp
-  Preparation/MemoryPreparation.cpp
-  Preparation/MemoryShape.cpp
-  Preparation/NormalizeMemoryOps.cpp
-  Preparation/SCFAddressRewrite.cpp
-  Preparation/SimplifyTensorIterArgs.cpp
-  Preparation/TensorPtrDecompose.cpp
-  Conversion/AccessFacts.cpp
+  Decomposition/BlockPtrDecompose.cpp
+  Decomposition/ControlFlowAnalysis.cpp
+  Decomposition/ControlFlowRewrite.cpp
+  Decomposition/DecomposeLoopMasks.cpp
+  Decomposition/DecomposePointers.cpp
+  Decomposition/ExpandDescriptors.cpp
+  Decomposition/SCFAddressRewrite.cpp
+  Decomposition/SimplifyTensorIterArgs.cpp
+  Decomposition/TensorPtrDecompose.cpp
+  Optimization/CombineInterleavedAccesses.cpp
+  Optimization/ImplicitPermute.cpp
+  Optimization/MemoryShape.cpp
+  Optimization/OptimizeMaskedLoads.cpp
+  Optimization/OptimizeMemoryAccess.cpp
+  Canonicalization/NormalizeMemoryOps.cpp
   Conversion/AccessLoops.cpp
   Conversion/AccessLowering.cpp
   Conversion/AscendMemoryOpConversion.cpp
   Conversion/AtomicLowering.cpp
-  Conversion/IndirectAccess.cpp
   Conversion/LoadLowering.cpp
-  Conversion/MemoryConversion.cpp
+  Conversion/ConvertMemoryAccess.cpp
   Conversion/MemoryView.cpp
   Conversion/PointerConversion.cpp
   Conversion/StoreLowering.cpp
+  Conversion/StrideTemplate.cpp
   Postprocessing/FinalizeMemoryViews.cpp
   Postprocessing/OptimizeMemoryCopies.cpp
+  Utils/AddressExpressions.cpp
 
   DEPENDS
   TritonMemoryAccessPassIncGen

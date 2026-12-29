@@ -28,8 +28,12 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include <limits>
 
 namespace mlir::triton::ptr {
@@ -67,8 +71,20 @@ const PtrInfo *PtrAnalysis::findCached(Value value) const {
   return found == rootCache.end() ? nullptr : &found->second;
 }
 
+FailureOr<PtrInfo> PtrAnalysis::analyzeForAccess(Value value,
+                                                 FailureKind &reason) {
+  reason = FailureKind::Unsupported;
+  // A CFG use can precede its defining block in storage order. Propagate a
+  // hard error from a recursive query even if the outer layout can fall back.
+  llvm::SaveAndRestore guard(accessFailure, &reason);
+  auto info = analyze(value);
+  if (reason == FailureKind::Invalid)
+    return failure();
+  return info;
+}
+
 FailureOr<PtrInfo> PtrAnalysis::analyze(Value value) {
-  if (!value)
+  if (!value || (accessFailure && *accessFailure == FailureKind::Invalid))
     return failure();
   if (const PtrInfo *info = findCached(value))
     return *info;
@@ -78,9 +94,23 @@ FailureOr<PtrInfo> PtrAnalysis::analyze(Value value) {
   OpBuilder::InsertionGuard guard(builder);
   auto info = isControlFlowValue(value) ? parseControlFlow(value)
                                         : parseOperation(value);
-  if (failed(info))
+  // An opaque parent (e.g. load) can absorb a failed layout query.
+  // Never cache a successful fallback over an invalid child address.
+  if (failed(info) || (accessFailure && *accessFailure == FailureKind::Invalid))
     return failure();
   return getCacheMap(owner).try_emplace(value, std::move(*info)).first->second;
+}
+
+llvm::DenseMap<Value, PtrInfo>
+PtrAnalysis::takeResults(ArrayRef<Value> values) && {
+  assert(loopCaches.empty() && "cannot end an active loop query");
+  CacheMap results;
+  results.reserve(values.size());
+  for (Value value : values)
+    if (auto it = rootCache.find(value); it != rootCache.end())
+      results.try_emplace(value, std::move(it->second));
+  rootCache.clear();
+  return results;
 }
 
 LogicalResult PtrAnalysis::setInfo(Value value, const PtrInfo &info) {
@@ -992,16 +1022,119 @@ FailureOr<PtrInfo> PtrAnalysis::parseAddPtr(triton::AddPtrOp op) {
   return PtrInfo(std::move(*info));
 }
 
+// Decomposing a pointer loop replaces its offset by a loop argument.
+// A cast directly in the for body must see the initial value on the first
+// iteration if it ever runs. That value may disprove divisibility, but it
+// cannot establish it for later iterations. Only fold complete i64 offsets.
+static FailureOr<llvm::APInt> getEntryOffset(Value value, scf::ForOp loop,
+                                             unsigned depth = 8) {
+  if (!value || !depth)
+    return failure();
+  auto width = detail::getIntegerWidth(value.getType());
+  if (failed(width) || *width != 64)
+    return failure();
+  // Decomposition carries a uniform offset as index before splatting i64.
+  // Recursing through the cast is exact only when both sides use 64 bits.
+  if (auto cast = value.getDefiningOp<arith::IndexCastOp>())
+    return getEntryOffset(cast.getIn(), loop, depth - 1);
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (arg.getOwner() != loop.getBody() || arg == loop.getInductionVar())
+      return failure();
+    if (auto *init = loop.getTiedLoopInit(arg))
+      return detail::getIntegerConstant(init->get(), 64);
+    return failure();
+  }
+  if (auto splat = value.getDefiningOp<triton::SplatOp>())
+    return getEntryOffset(splat.getSrc(), loop, depth - 1);
+  auto *op = value.getDefiningOp();
+  if (!isa_and_nonnull<arith::AddIOp, arith::SubIOp>(op))
+    return detail::getIntegerConstant(value, 64);
+  // An overflowing operation with a no-wrap flag produces poison.
+  auto flags = cast<arith::ArithIntegerOverflowFlagsInterface>(op);
+  if (flags.getOverflowAttr().getValue() != arith::IntegerOverflowFlags::none)
+    return failure();
+  auto lhs = getEntryOffset(op->getOperand(0), loop, depth - 1);
+  auto rhs = getEntryOffset(op->getOperand(1), loop, depth - 1);
+  if (failed(lhs) || failed(rhs))
+    return failure();
+  return isa<arith::SubIOp>(op) ? *lhs - *rhs : *lhs + *rhs;
+}
+
+static bool isEmptyIterationRange(scf::ForOp loop) {
+  Value lb = loop.getLowerBound(), ub = loop.getUpperBound();
+  const bool isUnsigned = loop.getUnsignedCmp();
+  // Only test the order of the bounds. A trip count computed at the
+  // induction width can wrap, or treat a large unsigned delta as negative.
+  if (lb == ub)
+    return true;
+  if (auto add = ub.getDefiningOp<arith::AddIOp>()) {
+    llvm::APInt delta;
+    if (add.getLhs() == lb &&
+        matchPattern(add.getRhs(), m_ConstantInt(&delta)) &&
+        (delta.isZero() ||
+         (!isUnsigned && add.hasNoSignedWrap() && delta.isNegative())))
+      return true;
+  }
+
+  // Every operand of a lower max (upper min) is itself a lower (upper)
+  // bound. Retain intermediate SSA values as well as leaves. Visit a shared
+  // subexpression once per side and never cross a change in signedness.
+  auto bounds = [&](Value root, bool lower, llvm::APSInt &limit) {
+    llvm::SmallSetVector<Value, 8> values;
+    values.insert(root);
+    for (unsigned i = 0; i < values.size(); ++i) {
+      Value v = values[i];
+      llvm::APInt c;
+      if (matchPattern(v, m_ConstantInt(&c))) {
+        llvm::APSInt bound(std::move(c), isUnsigned);
+        if (lower ? bound > limit : bound < limit)
+          limit = bound;
+        continue;
+      }
+      auto *op = v.getDefiningOp();
+      bool clamp = isUnsigned ? (lower ? isa_and_nonnull<arith::MaxUIOp>(op)
+                                       : isa_and_nonnull<arith::MinUIOp>(op))
+                              : (lower ? isa_and_nonnull<arith::MaxSIOp>(op)
+                                       : isa_and_nonnull<arith::MinSIOp>(op));
+      if (clamp)
+        values.insert_range(op->getOperands());
+    }
+    return values;
+  };
+  unsigned width = lb.getType().isIndex()
+                       ? IndexType::kInternalStorageBitWidth
+                       : cast<IntegerType>(lb.getType()).getWidth();
+  auto lower = llvm::APSInt::getMinValue(width, isUnsigned);
+  auto upper = llvm::APSInt::getMaxValue(width, isUnsigned);
+  auto lowerBounds = bounds(lb, true, lower);
+  auto upperBounds = bounds(ub, false, upper);
+  return lower >= upper || llvm::any_of(upperBounds, [&](Value v) {
+           return lowerBounds.contains(v);
+         });
+}
+
+static std::optional<detail::DivisibilityViolation>
+findEntryViolation(triton::BitcastOp op, const OffsetInfo &info,
+                   int64_t ratio) {
+  auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+  auto tensor = dyn_cast<RankedTensorType>(op.getType());
+  if (!loop || !tensor || !tensor.hasStaticShape() || !tensor.getNumElements())
+    return std::nullopt;
+  auto entry = getEntryOffset(dyn_cast<Value>(info.fullOffsets), loop);
+  if (failed(entry) || entry->srem(ratio) == 0)
+    return std::nullopt;
+  return detail::DivisibilityViolation{entry->getSExtValue()};
+}
+
 FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
   Type sourcePtrType = op.getSrc().getType();
   Type targetPtrType = op.getType();
   auto targetTensor = dyn_cast<RankedTensorType>(targetPtrType);
+  bool sameLayout = true;
   if (targetTensor) {
     auto sourceTensor = cast<RankedTensorType>(sourcePtrType);
-    // Offset reuse requires identical shapes and encodings.
-    if (sourceTensor.getShape() != targetTensor.getShape() ||
-        sourceTensor.getEncoding() != targetTensor.getEncoding())
-      return failure();
+    sameLayout = sourceTensor.getShape() == targetTensor.getShape() &&
+                 sourceTensor.getEncoding() == targetTensor.getEncoding();
     sourcePtrType = sourceTensor.getElementType();
     targetPtrType = targetTensor.getElementType();
   }
@@ -1016,7 +1149,15 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     return failure();
   }
 
-  // Recover the base and element offsets of the source pointer.
+  // Only an access query needs to check a widening cast that cannot reuse
+  // its source layout. Other callers only need reusable layouts.
+  bool widenElement = sourceElementWidth < targetElementWidth;
+  // Rescaling uses dense factors and needs static extents.
+  bool canReuse =
+      sameLayout && (sourceElementWidth == targetElementWidth ||
+                     !targetTensor || targetTensor.hasStaticShape());
+  if (!canReuse && !(accessFailure && widenElement))
+    return failure();
   auto sourceInfo = analyze(op.getSrc());
   if (failed(sourceInfo))
     return failure();
@@ -1035,22 +1176,57 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
 
   // Equal-width casts reuse offsets; other casts must change their units.
   if (sourceElementWidth != targetElementWidth) {
-    // Rescaling uses a dense factor tensor and therefore needs static extents.
-    if (targetTensor && !targetTensor.hasStaticShape())
-      return failure();
     uint64_t ratio = std::max(sourceElementWidth, targetElementWidth) /
                      std::min(sourceElementWidth, targetElementWidth);
-    bool widenElement = sourceElementWidth < targetElementWidth;
     if (widenElement && !canDivideDecomposition(info.offsets, ratio)) {
-      if (auto offset = findNondivisibleOffset(info.offsets, ratio))
+      if (widening == Widening::RequireProof)
+        return failure();
+      if (widening == Widening::PreserveCast)
+        return buildPointerInfo(op.getResult(), builder);
+      // Neither a static displacement nor a loop-carried one witnesses an
+      // invalid access if the enclosing loop never executes.
+      for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
+           loop = loop->getParentOfType<scf::ForOp>())
+        if (isEmptyIterationRange(loop))
+          return buildPointerInfo(op.getResult(), builder);
+      auto violation = findDivisibilityViolation(info.offsets, ratio);
+      // A tensor.cast can erase a static digit partition (e.g. lane / 2)
+      // but never removes lanes. Its source is evidence for diagnostics
+      // only. Reusing the partition on the dynamic type would be unsound.
+      Value source = op.getSrc();
+      while (!violation) {
+        auto cast = source.getDefiningOp<tensor::CastOp>();
+        if (!cast)
+          break;
+        source = cast.getSource();
+        if (const auto *prior = findCached(source))
+          violation = findDivisibilityViolation(prior->offsets, ratio);
+      }
+      if (!violation && canReuse)
+        violation = findEntryViolation(op, info.offsets, ratio);
+      if (violation) {
+        // Failed queries are never cached. A loop transfer can revisit even a
+        // captured cast, so leave the diagnostic to the stable query.
+        if (!loopCaches.empty())
+          return failure();
+        if (accessFailure)
+          *accessFailure = FailureKind::Invalid;
         return op.emitOpError()
                << "widening pointer bitcast requires offsets divisible by "
-               << ratio << " in source elements, but found " << *offset;
-      op.emitWarning()
-          << "cannot prove that all offsets of this widening pointer bitcast "
-             "are divisible by "
-          << ratio << " in source elements. Ensure divisibility at runtime";
+               << ratio << " in source elements, but "
+               << (violation->isStride ? "two offsets differ by " : "found ")
+               << violation->value;
+      }
+      // Only warn for a division that survives the loop's temporary cache.
+      // A captured cast can already be cached in the stable session here.
+      if (canReuse && !getCacheOwner(op.getResult()))
+        op.emitWarning()
+            << "cannot prove that all offsets of this widening pointer bitcast "
+               "are divisible by "
+            << ratio << " in source elements. Ensure divisibility at runtime";
     }
+    if (!canReuse)
+      return failure();
     if (!targetTensor) {
       // A scalar pointer has a single displacement in destination elements.
       OpFoldResult offset = info.offsets.scalarOffset;

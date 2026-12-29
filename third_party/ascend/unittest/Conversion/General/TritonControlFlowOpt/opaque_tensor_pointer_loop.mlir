@@ -1,5 +1,5 @@
 // RUN: triton-opt %s --triton-control-flow-opt --triton-decompose-pointers --verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt %s --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
+// RUN: triton-opt %s --triton-control-flow-opt --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
 
 // Each lane can choose a different allocation. CFO's offset proof is valid
 // even though the rebuilt pointer base is a tensor select, not a scalar splat.

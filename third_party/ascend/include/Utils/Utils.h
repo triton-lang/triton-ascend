@@ -48,7 +48,6 @@
 // Target options shared by computation and memory conversion.
 extern thread_local int nd2nzFlag;
 extern thread_local bool compileOn91095Flag;
-extern thread_local bool existDotFlag;
 
 namespace mlir {
 namespace ConverterUtils {
@@ -93,6 +92,10 @@ std::optional<Operation *> getFullShapeOp(Value val,
 SmallVector<OpFoldResult>
 getBoundarySizes(llvm::ArrayRef<int32_t> boundaryCheck, Value ptr,
                  const Location &loc, ConversionPatternRewriter &rewriter);
+
+/// Can any earlier write reach the storage read by this load? Without a
+/// unique root, conservatively consider writes to all nonlocal storage.
+bool mayReadAfterWrite(Value srcPtr, Operation *loadOp);
 
 bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp);
 

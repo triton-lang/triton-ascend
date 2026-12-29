@@ -45,7 +45,6 @@ LogicalResult emitLoadFromView(triton::LoadOp op,
                                triton::LoadOp::Adaptor adaptor, Value pointer,
                                const MaskState *rectangle,
                                const MemoryBoundary *boundary,
-                               bool tryDeinterleave,
                                ConversionPatternRewriter &rewriter);
 
 } // namespace mlir::triton::memory_access

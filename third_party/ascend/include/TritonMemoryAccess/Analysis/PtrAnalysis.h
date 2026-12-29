@@ -63,16 +63,32 @@ LogicalResult checkInsertionPoint(OpBuilder &builder,
 /// rewriting source IR or running CSE/canonicalization.
 class PtrAnalysis {
 public:
-  explicit PtrAnalysis(OpBuilder &builder) : builder(builder) {}
+  /// Only conversion diagnoses unproved widening. Optional optimizations
+  /// require a proof. SCF can keep the cast itself as an exact base and
+  /// carry only the displacements added in destination elements.
+  enum class Widening { Diagnose, RequireProof, PreserveCast };
+  explicit PtrAnalysis(OpBuilder &builder,
+                       Widening widening = Widening::Diagnose)
+      : builder(builder), widening(widening) {}
   PtrAnalysis(const PtrAnalysis &) = delete;
   PtrAnalysis &operator=(const PtrAnalysis &) = delete;
   OpBuilder &getBuilder() const { return builder; }
 
   FailureOr<PtrInfo> analyze(Value value);
 
+  enum class FailureKind { Unsupported, Invalid };
+  /// Check a source operand before falling back to its exact byte address.
+  /// Even when its layout is unsupported, a provably misaligned widening
+  /// cast is invalid, including one reached through an operand of the query.
+  FailureOr<PtrInfo> analyzeForAccess(Value value, FailureKind &reason);
+
   /// Borrow until the next query, setInfo/reset, or session destruction.
   /// Copy before recursive queries: growing a DenseMap moves its entries.
   const PtrInfo *findCached(Value value) const;
+
+  /// End a stable session and move out only the requested cached results.
+  /// Misses stay absent. No query or helper IR is created during handoff.
+  llvm::DenseMap<Value, PtrInfo> takeResults(ArrayRef<Value> values) &&;
 
   /// Import equivalent facts for the same live SSA between top-level queries.
   /// Other valid cached facts remain available, without precision refresh.
@@ -139,6 +155,8 @@ private:
   FailureOr<PtrInfo> parseAdvance(triton::AdvanceOp op);
 
   OpBuilder &builder;
+  Widening widening;
+  FailureKind *accessFailure = nullptr;
   CacheMap rootCache;
   // Entering through an inner body can trigger outer-loop analysis, which
   // solves the same inner loop again under the outer hypotheses. Only the

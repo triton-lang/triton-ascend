@@ -320,6 +320,11 @@ struct LockLayout {
 inline LockLayout prepareLocks(const TritonNpuLaunchSpecV1 &spec,
                                uint32_t blocks) {
   uint64_t participants = checkedMultiply(blocks, spec.participant_factor);
+  // The device lock treats an out-of-range participant count as one,
+  // which bypasses mutual exclusion. Check after the physical grid cap.
+  if (spec.unordered_locks &&
+      participants > std::numeric_limits<uint16_t>::max())
+    throw std::overflow_error("unordered lock exceeds 65535 participants");
   uint64_t ordered = checkedMultiply(spec.ordered_locks, 8);
   uint64_t stride =
       checkedMultiply(checkedAdd(1, checkedMultiply(2, participants)), 8);

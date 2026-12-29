@@ -93,6 +93,17 @@ FailureOr<llvm::APInt> getIntegerConstant(OpFoldResult value, unsigned width) {
   return failure();
 }
 
+static bool hintProvesMultiple(Attribute hint, uint64_t divisor) {
+  if (!hint)
+    return false;
+  if (auto dense = dyn_cast<DenseIntElementsAttr>(hint);
+      dense && dense.getNumElements() != 1)
+    return false;
+  auto multiple = getIntegerConstant(hint, 64);
+  return succeeded(multiple) && multiple->isStrictlyPositive() &&
+         multiple->getZExtValue() % divisor == 0;
+}
+
 // Inspect only local divisibility facts, without rebuilding scalar arithmetic
 // or adding a second analysis cache. Bound the local walk; expressions beyond
 // it simply need an explicit fact. Power-of-two factors survive integer wrap.
@@ -106,20 +117,24 @@ bool isKnownMultiple(OpFoldResult operand, uint64_t divisor, unsigned depth) {
   if (!value || !depth)
     return false;
   if (auto arg = dyn_cast<BlockArgument>(value)) {
-    auto loop = dyn_cast_if_present<scf::ForOp>(arg.getOwner()->getParentOp());
+    Operation *owner = arg.getOwner()->getParentOp();
+    // CFG block argument numbers do not index the function signature.
+    if (auto func = dyn_cast_if_present<triton::FuncOp>(owner);
+        func && arg.getOwner()->isEntryBlock() &&
+        isa<IntegerType, IndexType>(arg.getType()))
+      return hintProvesMultiple(
+          func.getArgAttr(arg.getArgNumber(), "tt.divisibility"), divisor);
+    auto loop = dyn_cast_if_present<scf::ForOp>(owner);
     return loop && arg == loop.getInductionVar() &&
            llvm::isPowerOf2_64(divisor) &&
            isKnownMultiple(loop.getLowerBound(), divisor, depth - 1) &&
            isKnownMultiple(loop.getStep(), divisor, depth - 1);
   }
   auto *op = value.getDefiningOp();
-  if (!isa<ShapedType>(value.getType()))
-    if (auto hint = op->getAttrOfType<DenseIntElementsAttr>("tt.divisibility"))
-      if (hint.getNumElements() == 1) {
-        auto multiple = hint.getValues<llvm::APInt>()[0].getSExtValue();
-        if (multiple > 0 && uint64_t(multiple) % divisor == 0)
-          return true;
-      }
+  if (!isa<ShapedType>(value.getType()) &&
+      hintProvesMultiple(
+          op->getAttrOfType<DenseIntElementsAttr>("tt.divisibility"), divisor))
+    return true;
   auto multiple = [&](Value input, uint64_t d) {
     return isKnownMultiple(input, d, depth - 1);
   };
@@ -826,20 +841,45 @@ OpFoldResult inferAxisStride(ArrayRef<SubAxisInfo> subAxes,
 }
 
 // Divisibility proofs and exact unit conversion.
-std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
-                                              int64_t divisor) {
-  if (!info.hasStructuredDecomposition() ||
-      llvm::is_contained(info.getShape(), 0))
-    return std::nullopt;
-  auto origin = getIntegerConstant(info.scalarOffset, 64);
-  if (failed(origin))
-    return std::nullopt;
-  if (origin->getSExtValue() % divisor)
-    return origin->getSExtValue();
+// tensor.cast preserves all lanes. Recover a static extent erased from the
+// descriptor by following the matching casts of the exact offset tensor.
+static ArrayRef<int64_t> getDivisibilityShape(const OffsetInfo &info) {
+  ArrayRef<int64_t> shape = info.getShape();
+  if (!info.fullOffsets || !llvm::is_contained(shape, ShapedType::kDynamic))
+    return shape;
+  Value full = dyn_cast<Value>(info.fullOffsets);
+  while (full) {
+    auto cast = full.getDefiningOp<tensor::CastOp>();
+    if (!cast)
+      break;
+    full = cast.getSource();
+    auto type = dyn_cast<RankedTensorType>(full.getType());
+    if (!type)
+      break;
+    if (type.hasStaticShape())
+      return type.getShape();
+  }
+  return shape;
+}
 
-  // With all coordinates zero except one digit set to one, the displacement
-  // is origin + stride. Such a lane exists only when the digit has size > 1.
-  for (auto [axis, extent] : llvm::zip_equal(info.axes, info.getShape())) {
+std::optional<DivisibilityViolation>
+findDivisibilityViolation(const OffsetInfo &info, int64_t divisor) {
+  ArrayRef<int64_t> shape = getDivisibilityShape(info);
+  // Neither a lane nor a pair of lanes is guaranteed for a possibly empty tile.
+  if (llvm::any_of(shape, [](int64_t extent) { return extent <= 0; }))
+    return std::nullopt;
+  // A partial origin may be only one term of the first lane's offset.
+  FailureOr<llvm::APInt> origin = failure();
+  if (info.hasStructuredDecomposition())
+    origin = getIntegerConstant(info.scalarOffset, 64);
+  if (succeeded(origin) && origin->getSExtValue() % divisor)
+    return DivisibilityViolation{origin->getSExtValue()};
+
+  // Changing one digit from zero to one gives offsets x and x + stride.
+  // Other axes stay fixed, even when their own strides are unknown.
+  for (auto [axis, extent] : llvm::zip_equal(info.axes, shape)) {
+    if (axis.kind == AxisKind::Unknown && axis.subAxes.empty())
+      continue;
     SubAxisInfo linear{extent, axis.stride};
     ArrayRef<SubAxisInfo> digits = axis.subAxes.empty()
                                        ? ArrayRef<SubAxisInfo>(linear)
@@ -848,8 +888,11 @@ std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
       if (digit.shape <= 1)
         continue;
       auto stride = getIntegerConstant(digit.stride, 64);
-      if (succeeded(stride) && stride->getSExtValue() % divisor)
-        return (*origin + *stride).getSExtValue();
+      if (failed(stride) || stride->getSExtValue() % divisor == 0)
+        continue;
+      if (succeeded(origin))
+        return DivisibilityViolation{(*origin + *stride).getSExtValue()};
+      return DivisibilityViolation{stride->getSExtValue(), /*isStride=*/true};
     }
   }
   return std::nullopt;

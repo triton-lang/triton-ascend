@@ -108,6 +108,11 @@ class NPUUtils(object):
     def load_binary(self, name, kernel, shared, device, mix_mode):
         return self._load_mod().load_kernel_binary(name, kernel, shared, device, mix_mode)
 
+    def unload_module(self, module):
+        # Called by CompiledKernel.__del__ in the process that loaded the
+        # binary; a null handle from a failed load is a no-op in the extension.
+        self._load_mod().unload_module(module)
+
     def _get_npu_device_limit_form_env(self) -> tuple[int, int]:
         """Read and validate the NPU_DEVICE_LIMIT env var, return the capped AICore and AIVector counts.
 

@@ -53,6 +53,13 @@
 #include <variant>
 #endif
 
+// Binary handles returned by load_kernel_binary, mapped to the device that
+// loaded them. unload_module runs on whichever thread drops the last
+// CompiledKernel reference, and CANN only frees the device-side copy of a
+// binary in the context that loaded it, so the device has to be recorded.
+// All accesses happen with the GIL held.
+static std::unordered_map<void *, int32_t> module_devices;
+
 // Compatibility shim for CANN runtime API transition (rt -> aclrt in 9.1.0).
 #ifdef TRITON_CANN_910
 using cann_error = aclError;
@@ -88,6 +95,15 @@ static inline cann_error cann_memcpy(void *dst, size_t destMax, const void *src,
                      static_cast<aclrtMemcpyKind>(kind));
 }
 static inline const char *cann_get_soc_name() { return aclrtGetSocName(); }
+static inline cann_error cann_get_device(int32_t *device) {
+  return aclrtGetDevice(device);
+}
+static inline cann_error cann_synchronize_device() {
+  return aclrtSynchronizeDevice();
+}
+static inline cann_error cann_unregister_kernel(void *handle) {
+  return aclrtBinaryUnLoad(reinterpret_cast<aclrtBinHandle>(handle));
+}
 static inline std::tuple<void *, void *>
 cann_register_kernel(const char *name, const void *data, size_t data_size,
                      const char *kernel_mode_str) {
@@ -117,6 +133,7 @@ cann_register_kernel(const char *name, const void *data, size_t data_size,
   }
   return std::make_tuple(binHandle, funcHandle);
 }
+static void forget_kernel_module(void *handle) { module_devices.erase(handle); }
 #else
 using cann_error = rtError_t;
 using cann_stream = rtStream_t;
@@ -151,9 +168,21 @@ static inline const char *cann_get_soc_name() {
     return nullptr;
   return name;
 }
+static inline cann_error cann_get_device(int32_t *device) {
+  return rtGetDevice(device);
+}
+static inline cann_error cann_synchronize_device() {
+  return rtDeviceSynchronize();
+}
+static inline cann_error cann_unregister_kernel(void *handle) {
+  rtDevBinHandle devbinHandle = reinterpret_cast<rtDevBinHandle>(handle);
+  return rtDevBinaryUnRegister(&devbinHandle);
+}
 // Use map to differentiate same name functions from different binary
 static std::unordered_map<std::string, size_t> registered_names;
 static std::unordered_map<std::string, std::unique_ptr<size_t>> func_stubs;
+// Binary handle -> stub name, so unloading a binary also releases its stub.
+static std::unordered_map<void *, std::string> module_stubs;
 static inline std::tuple<void *, void *>
 cann_register_kernel(const char *name, const void *data, size_t data_size,
                      const char *kernel_mode_str) {
@@ -186,10 +215,23 @@ cann_register_kernel(const char *name, const void *data, size_t data_size,
   if (rtRet != RT_ERROR_NONE) {
     printf("rtFunctionRegister failed(stubName = %s), 0x%x\n", stubName.c_str(),
            rtRet);
+    func_stubs.erase(registered.first);
+    rtDevBinaryUnRegister(&devbinHandle);
     return {nullptr, nullptr};
   }
+  module_stubs[devbinHandle] = stubName;
 
   return std::make_tuple(devbinHandle, func_stub_handle);
+}
+// Drop the bookkeeping of a successfully unloaded binary, including the
+// host-side stub that rtFunctionRegister bound to it.
+static void forget_kernel_module(void *handle) {
+  module_devices.erase(handle);
+  auto stub = module_stubs.find(handle);
+  if (stub != module_stubs.end()) {
+    func_stubs.erase(stub->second);
+    module_stubs.erase(stub);
+  }
 }
 #endif
 
@@ -277,7 +319,10 @@ static std::tuple<void *, void *> registerKernel(const char *name,
     printf("cann_set_device failed, 0x%x\n", rtRet);
     return {nullptr, nullptr};
   }
-  return cann_register_kernel(name, data, data_size, kernel_mode_str);
+  auto handles = cann_register_kernel(name, data, data_size, kernel_mode_str);
+  if (std::get<0>(handles) != nullptr)
+    module_devices[std::get<0>(handles)] = device;
+  return handles;
 }
 
 static PyObject *loadKernelBinary(PyObject *self, PyObject *args) {
@@ -306,6 +351,77 @@ static PyObject *loadKernelBinary(PyObject *self, PyObject *args) {
   }
 
   return Py_BuildValue("(KKiii)", mod, func, 0, 0, n_max_threads);
+}
+
+// Report an unload problem as a RuntimeWarning and tell whether the warning
+// was raised. unload_module runs from CompiledKernel.__del__, where an
+// exception would only be printed as "Exception ignored"; a binary that could
+// not be unloaded stays registered until the process exits.
+static bool warnUnloadFailure(const char *what, unsigned long long module,
+                              int32_t device, cann_error ret) {
+  char message[192];
+  snprintf(message, sizeof(message),
+                "%s (module 0x%llx, device %d, error 0x%x); the binary stays "
+                "registered",
+                what, module, device, static_cast<unsigned>(ret));
+  return PyErr_WarnEx(PyExc_RuntimeWarning, message, 1) >= 0;
+}
+
+// Counterpart of load_kernel_binary, called by CompiledKernel.__del__ once the
+// kernel is unreachable. The handle is forgotten only after CANN accepted the
+// unload, so a repeated call for the same handle is detected instead of being
+// forwarded to the runtime.
+static PyObject *unloadModule(PyObject *self, PyObject *args) {
+  unsigned long long module;
+  if (!PyArg_ParseTuple(args, "K", &module)) {
+    return nullptr;
+  }
+  void *handle = reinterpret_cast<void *>(module);
+  // load_kernel_binary reports a failed registration with a null handle.
+  if (handle == nullptr) {
+    Py_RETURN_NONE;
+  }
+  auto loaded = module_devices.find(handle);
+  if (loaded == module_devices.end()) {
+    std::string message =
+        "Skipping unload of NPU kernel binary 0x" + std::to_string(module) +
+        ": it was not loaded by this process or was already unloaded";
+    if (PyErr_WarnEx(PyExc_RuntimeWarning, message.c_str(), 1) < 0)
+      return nullptr;
+    Py_RETURN_NONE;
+  }
+  const int32_t device = loaded->second;
+
+  // CANN frees the device-side copy of a binary only in the context that
+  // loaded it, so select the loading device first. The launch streams are not
+  // known here and CANN does not defer an unload behind queued tasks, so the
+  // device is drained before the function pointers of the binary go away. The
+  // GIL is released because the drain waits for device work.
+  int32_t previous_device = -1;
+  cann_error ret;
+  Py_BEGIN_ALLOW_THREADS
+  ret = cann_get_device(&previous_device);
+  if (ret == CANN_SUCCESS && previous_device != device)
+    ret = cann_set_device(device);
+  if (ret == CANN_SUCCESS)
+    ret = cann_synchronize_device();
+  if (ret == CANN_SUCCESS)
+    ret = cann_unregister_kernel(handle);
+  if (previous_device >= 0 && previous_device != device) {
+    cann_error restore = cann_set_device(previous_device);
+    if (ret == CANN_SUCCESS)
+      ret = restore;
+  }
+  Py_END_ALLOW_THREADS
+
+  if (ret != CANN_SUCCESS) {
+    if (!warnUnloadFailure("Failed to unload NPU kernel binary", module,
+                           device, ret))
+      return nullptr;
+    Py_RETURN_NONE;
+  }
+  forget_kernel_module(handle);
+  Py_RETURN_NONE;
 }
 
 static PyObject *getArch(PyObject *self, PyObject *args) {
@@ -588,6 +704,8 @@ extern "C" void triton_async_launch(void *func_obj, const char *name) {
 static PyMethodDef NpuUtilsMethods[] = {
     {"load_kernel_binary", loadKernelBinary, METH_VARARGS,
      "Load NPU kernel binary into NPU driver"},
+    {"unload_module", unloadModule, METH_VARARGS,
+     "Unload a kernel binary previously returned by load_kernel_binary"},
     {"get_arch", getArch, METH_VARARGS, "Get soc version of NPU"},
     {"get_vector_clock_rate", getVectorClockRate, METH_VARARGS,
      "Get vector-core clock rate in kHz for a logical device ID, or warn and "

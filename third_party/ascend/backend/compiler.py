@@ -3501,6 +3501,11 @@ class AscendBackend(BaseBackend):
         # SIMT kernels and regress their memory access.
         return normalized.get("compile_mode") in ("simt_only", "simd_simt")
 
+    # main 侧新契约：block_batching 的 bind() 经此别名读取 binding policy
+    # （main 区间引入）。feature 的 use_alignment_specialization 语义
+    # （simd_simt 混合模式同样抑制）保持不变。
+    _warm_binding_policy = use_alignment_specialization
+
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
         if target.backend == "npu":

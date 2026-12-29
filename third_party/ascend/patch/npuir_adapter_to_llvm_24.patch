@@ -7,7 +7,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
    add_definitions(-D__LLVM_MAJOR_VERSION_22_COMPATIBLE__)
 +endif()
 +
-+# LLVM 24 (e.g. Triton Ascend 3.9) needs additional API adaptations on top of 21/22.
++# LLVM 24 (e.g. Triton Ascend 3.10) needs additional API adaptations on top of 21/22.
 +option(LLVM_MAJOR_VERSION_24_COMPATIBLE "NPUIR build with LLVM 24 or later" OFF)
 +if(LLVM_MAJOR_VERSION_24_COMPATIBLE)
 +  message(STATUS "Building with LLVM 24 or later")

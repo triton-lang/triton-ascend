@@ -1,0 +1,98 @@
+# `triton.language.extra.ccu`: Native Zero-AIV IO-Die `CCU` Operators for Ascend A5
+
+> **[中文使用指南 (`README_zh.md`)](./README_zh.md)**
+
+`triton.language.extra.ccu` (also accessible via `from triton.language.extra.cann import ccu` and `torch.ops.triton_ccu.*`) exposes the off-compute **IO-Die Communication Computing Unit (`CCU`)** on Huawei Ascend A5 (`Ascend 950DT` & `Ascend 950PR`) as native, out-of-the-box PyTorch and `@triton.jit` operators.
+
+- **Zero Compute-Core or UB Tax (`0 AIV`, `0 B` UB):** Full-chip Triton / CANN Cube GEMMs retain **`97.0–99.0%` of `420+ TFLOPS`** while IO-Die `CCU` drives all Unified Bus (`UBC_CTP`) links concurrently at up to **`296.65 GB/s` bidirectional per card**.
+- **Zero `aclshmem` / Symmetric-Memory Pool Required:** Operates directly on standard `torch.npu` (`NPUCachingAllocator`) tensors via `libhcomm.so` (`HcommCcuGetMemToken`), automatically JIT-compiling its zero-header C++17 runtime on first use.
+- **Native Hardware `FP16` / `BF16` / `FP32` Atomic `WriteReduce`:** Performs remote atomic `SUM` accumulation directly on the IO-Die (`0` sender AIVs, `0` receiver AIVs).
+- **`torch.compile` & `@triton.jit` Ready:** Registers `torch.ops.triton_ccu.*` custom ops with `FakeTensor` shape inference for `torch.compile`, and provides `32 B` / `64 B` `PIPE_MTE3` coherent-L2 intrinsics for zero-D2H mid-kernel `@triton.jit` ↔ `CCU` pipelining.
+
+---
+
+## 1. Native Functional Operators (Out-of-the-Box on Standard `torch.npu` Tensors)
+
+```python
+import torch
+import torch.distributed as dist
+import triton.language.extra.ccu as ccu  # or: from triton.language.extra.cann import ccu
+
+if ccu.is_ccu_available():
+    # 1. Zero-AIV functional collectives (also registered as torch.ops.triton_ccu.*)
+    y_ag = ccu.all_gather(x_local)                          # [W * M, K]
+    y_rs = ccu.reduce_scatter(x_full)                       # [M, N] (FP16 / BF16 / FP32 hardware WriteReduce)
+    y_ar = ccu.all_reduce(x_local)                          # [M, K] (arbitrary numel supported)
+    y_a2a = ccu.all_to_all(tokens_in)                       # uniform or variable splits
+    y_a2av = ccu.all_to_all_v_gm(tokens_in, out_rows, desc) # 0-D2H NPU GM [3, W] int64 byte descriptor
+    y_comb = ccu.all_to_all_reduce(peer_contribs)           # [W, M, H] -> [M, H] hardware WriteReduce
+
+    # 2. Overlapped Compute + 0-AIV CCU native ops (persistent workspaces auto-cached)
+    out_tp_ag = ccu.allgather_matmul(x_local, weight)       # 1.22x-1.26x faster than HCCL + Matmul on 4x 950DT
+    out_tp_rs = ccu.matmul_reduce_scatter(x_full, weight)   # N-panel all-port overlap, up to 1.33x faster
+```
+
+For pre-allocated buffers or manual dual-stream overlap (`async_op=True` returning a stream-ordered `CcuWork` handle), use the lower-level destination-passing primitives:
+
+```python
+work = ccu.ccu_all_to_all_single(recv_buf, send_buf, async_op=True)
+shared_expert_out = torch.matmul(hidden_states, w_shared)   # 100% of 32 AIC / 64 AIV remain free
+work.wait()                                                 # STARS hardware event join (0 CPU blocking)
+```
+
+---
+
+## 2. Coherent-L2 `@triton.jit` ↔ IO-Die `CCU` Mailbox (`0` D2H)
+
+`@triton.jit` kernels can dynamically publish `(src_byte_off, dst_byte_off, nbytes)` descriptors via `PIPE_MTE3` vector stores into coherent L2 and wake a pre-launched IO-Die `CCU` sidecar without returning to Python:
+
+```python
+import triton
+import triton.language as tl
+from triton.language.extra.ccu import (
+    CcuContext,
+    CcuPipelinedMailbox,
+    ccu_publish_ready_value,
+    ccu_publish_slice_desc,
+    ccu_wakeup_stage,
+)
+
+@triton.jit(do_not_specialize=["rank", "epoch", "stage_src_bytes", "stage_dst_bytes"])
+def epilogue_wakeup_ccu_kernel(
+    stage_ctrl_ptr,
+    rank,
+    epoch,
+    stage_src_bytes,
+    stage_dst_bytes,
+    N_PEERS: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    SLOT_BYTES: tl.constexpr,
+    READY_BASE_WORD: tl.constexpr = 72,
+):
+    for slot in tl.static_range(0, NUM_SLOTS):
+        ccu_publish_ready_value(stage_ctrl_ptr, slot, epoch, READY_BASE_WORD=READY_BASE_WORD)
+        for pi in tl.static_range(0, N_PEERS):
+            slice_idx = slot * N_PEERS + pi
+            src_off = stage_src_bytes + slot * SLOT_BYTES
+            dst_off = stage_dst_bytes + (rank * NUM_SLOTS + slot) * SLOT_BYTES
+            ccu_publish_slice_desc(stage_ctrl_ptr, slice_idx, src_off, dst_off, SLOT_BYTES)
+    ccu_wakeup_stage(stage_ctrl_ptr)
+```
+
+> **Important:** Always pre-warm `@triton.jit` kernels once before calling `mailbox.prelaunch(stage)` so cold Triton compilation does not run while IO-Die `CCU`'s hardware watchdog is spinning. For ergonomic peer-indexed puts and chunked pipelining, `triton.language.extra.ccu` also provides `putmem_nbi(ctrl, dst_off, src_off, nbytes, pe, RANK, WORLD_SIZE, SLOT=0)`, `commit(ctrl, epoch)`, `plan_chunk_rows(...)`, `READY_STRIDE`, `num_chunks=2..8`, `stages_per_launch=2..8` (fused multi-substage DMA pipelining in a single `HcommCcuKernelLaunch`), and `publish_ready=False` (direct-to-output zero-receiver-copy transfers).
+
+---
+
+## 3. Running Unit & Multi-NPU Hardware Tests
+
+```bash
+# Single-process unit tests (DSL, mailbox layout, FakeTensor custom ops, JIT extension)
+pytest -sv third_party/ascend/unittest/pytest_ut/test_ccu_ops.py
+
+# Multi-rank Ascend A5 (950DT / 950PR) hardware verification (2 or 4 cards)
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 \
+  third_party/ascend/unittest/pytest_ut/test_ccu_ops.py
+
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node=4 \
+  third_party/ascend/unittest/pytest_ut/test_ccu_ops.py
+```

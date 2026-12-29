@@ -121,10 +121,10 @@ index cab58801f..6a4ef1ce6 100644
  add_subdirectory(test)
  
 diff --git a/bin/CMakeLists.txt b/bin/CMakeLists.txt
-index cc0b4fa15..82f52f87e 100644
+index cc0b4fa15..3b6c2521b 100644
 --- a/bin/CMakeLists.txt
 +++ b/bin/CMakeLists.txt
-@@ -1,11 +1,38 @@
+@@ -1,11 +1,39 @@
  get_property(triton_libs GLOBAL PROPERTY TRITON_LIBS)
  
 +include_directories(
@@ -152,6 +152,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -163,7 +164,7 @@ index cc0b4fa15..82f52f87e 100644
    # tests
    TritonTestAnalysis
    TritonTestDialect
-@@ -27,6 +54,25 @@ mlir_check_all_link_libraries(triton-reduce)
+@@ -27,6 +55,26 @@ mlir_check_all_link_libraries(triton-reduce)
  llvm_update_compile_flags(triton-reduce)
  target_link_libraries(triton-reduce PRIVATE
    ${triton_libs}
@@ -178,6 +179,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -189,7 +191,7 @@ index cc0b4fa15..82f52f87e 100644
    # tests
    TritonTestAnalysis
    TritonTestDialect
-@@ -47,6 +93,25 @@ add_llvm_executable(triton-lsp triton-lsp.cpp PARTIAL_SOURCES_INTENDED)
+@@ -47,6 +95,26 @@ add_llvm_executable(triton-lsp triton-lsp.cpp PARTIAL_SOURCES_INTENDED)
  llvm_update_compile_flags(triton-lsp)
  target_link_libraries(triton-lsp PRIVATE
    ${triton_libs}
@@ -204,6 +206,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -215,7 +218,7 @@ index cc0b4fa15..82f52f87e 100644
    # tests
    TritonTestAnalysis
    TritonTestDialect
-@@ -86,6 +151,26 @@ export_executable_symbols_for_plugins(triton-llvm-opt)
+@@ -86,6 +154,27 @@ export_executable_symbols_for_plugins(triton-llvm-opt)
  add_llvm_executable(triton-tensor-layout triton-tensor-layout.cpp PARTIAL_SOURCES_INTENDED)
  target_link_libraries(triton-tensor-layout PRIVATE
    ${triton_libs}
@@ -230,6 +233,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -243,10 +247,10 @@ index cc0b4fa15..82f52f87e 100644
    TritonTestDialect
    TritonTestProton
 diff --git a/bin/RegisterTritonDialects.h b/bin/RegisterTritonDialects.h
-index 48049f026..78eabc5f9 100644
+index 48049f026..fbd523736 100644
 --- a/bin/RegisterTritonDialects.h
 +++ b/bin/RegisterTritonDialects.h
-@@ -1,6 +1,36 @@
+@@ -1,6 +1,38 @@
  #pragma once
 +#include "ascend/include/AutoBlockify/Passes.h"
 +#include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
@@ -272,9 +276,11 @@ index 48049f026..78eabc5f9 100644
 +#include "ascend/include/TritonToUnstructure/Passes.h"
 +
 +#include "bishengir/Dialect/Annotation/IR/Annotation.h"
++#include "bishengir/Dialect/ArithExt/IR/ArithExt.h"
 +#include "bishengir/Dialect/HACC/IR/HACC.h"
 +#include "bishengir/Dialect/HFusion/IR/HFusion.h"
 +#include "bishengir/Dialect/HIVM/IR/HIVM.h"
++#include "bishengir/Dialect/MathExt/IR/MathExt.h"
 +#include "bishengir/Dialect/Scope/IR/Scope.h"
 +
  #include "amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
@@ -283,7 +289,7 @@ index 48049f026..78eabc5f9 100644
  #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
  #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
  #include "proton/Dialect/include/Conversion/ProtonGPUToLLVM/Passes.h"
-@@ -85,6 +115,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -85,6 +117,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerConvertTritonGPUToLLVMPass();
    mlir::triton::registerConvertNVGPUToLLVMPass();
    mlir::triton::registerAllocateSharedMemoryNvPass();
@@ -303,7 +309,7 @@ index 48049f026..78eabc5f9 100644
    mlir::registerLLVMDIScope();
    mlir::LLVM::registerInlinerInterface(registry);
    mlir::NVVM::registerInlinerInterface(registry);
-@@ -136,16 +179,39 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -136,16 +181,40 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::proton::gpu::registerScheduleBufferStorePass();
    mlir::triton::proton::gpu::registerAddSchedBarriersPass();
  
@@ -341,6 +347,7 @@ index 48049f026..78eabc5f9 100644
 +      mlir::triton::ascend::TritonAscendDialect, mlir::hivm::HIVMDialect,
 +      mlir::scope::ScopeDialect, mlir::hacc::HACCDialect,
 +      mlir::annotation::AnnotationDialect, mlir::hfusion::HFusionDialect,
++      mlir::arithExt::ArithExtDialect, mlir::mathExt::MathExtDialect,
 +      mlir::tensor::TensorDialect, mlir::linalg::LinalgDialect,
 +      mlir::memref::MemRefDialect, mlir::bufferization::BufferizationDialect,
 +      mlir::func::FuncDialect>();
@@ -1576,33 +1583,40 @@ index b1dd327bb..c49330d40 100644
  
  @core._tensor_member_fn
 diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
-index 0c4d71049..f3e55b366 100644
+index 0c4d71049..4ed4af5f9 100644
 --- a/python/triton/runtime/autotuner.py
 +++ b/python/triton/runtime/autotuner.py
-@@ -5,6 +5,8 @@ import time
+@@ -5,7 +5,9 @@
  import inspect
  import hashlib
  import json
-+from contextlib import contextmanager, nullcontext
+-from functools import cached_property
++from contextlib import nullcontext
 +from contextvars import ContextVar
- from functools import cached_property
++from functools import cached_property, wraps
  from typing import Dict, Tuple, List, Optional
  
-@@ -16,6 +18,28 @@ from .cache import get_cache_manager, triton_key
+ from .. import knobs
+@@ -14,6 +16,31 @@
+ from .driver import driver
+ from .cache import get_cache_manager, triton_key
  from triton._C.libtriton import get_cache_invalidating_env_vars
- 
- 
-+_autotuning_kernel = ContextVar("triton_autotuning_kernel", default=None)
 +
 +
-+@contextmanager
-+def _autotune_scope(kernel):
-+    # Scope the default policy to this kernel without changing explicit options.
-+    token = _autotuning_kernel.set(kernel)
-+    try:
-+        yield
-+    finally:
-+        _autotuning_kernel.reset(token)
++_in_autotune = ContextVar("triton_in_autotune", default=False)
++
++
++def _autotune_scope(fn):
++    """Disable block batching for all launches in this tuning context."""
++    @wraps(fn)
++    def wrapped(*args, **kwargs):
++        token = _in_autotune.set(True)
++        try:
++            return fn(*args, **kwargs)
++        finally:
++            _in_autotune.reset(token)
++
++    return wrapped
 +
 +
 +def _exact_request_scope():
@@ -1612,12 +1626,10 @@ index 0c4d71049..f3e55b366 100644
 +    backend = make_backend(driver.active.get_current_target())
 +    factory = getattr(backend, "get_exact_request_scope", None)
 +    return nullcontext() if factory is None else factory()
-+
-+
- class Autotuner(KernelInterface):
  
-     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None, post_hook=None,
-@@ -126,7 +150,7 @@ class Autotuner(KernelInterface):
+
+ class Autotuner(KernelInterface):
+@@ -126,7 +153,7 @@
          return self._do_bench
  
      def _bench(self, *args, config, **meta):
@@ -1626,7 +1638,13 @@ index 0c4d71049..f3e55b366 100644
  
          verbose = knobs.autotuning.print
          if verbose:
-@@ -147,10 +171,11 @@ class Autotuner(KernelInterface):
+@@ -142,15 +169,17 @@
+         current = dict(meta, **config.all_kwargs())
+         full_nargs = {**self.nargs, **current}
+
++        @_autotune_scope
+         def kernel_call():
+             if config.pre_hook:
                  config.pre_hook(full_nargs)
              self.pre_hook(full_nargs)
              try:
@@ -1634,7 +1652,7 @@ index 0c4d71049..f3e55b366 100644
 -                    *args,
 -                    **current,
 -                )
-+                with _autotune_scope(self.base_fn), _exact_request_scope():
++                with _exact_request_scope():
 +                    self.fn.run(
 +                        *args,
 +                        **current,
@@ -1642,7 +1660,7 @@ index 0c4d71049..f3e55b366 100644
              except Exception as e:
                  try:
                      self.post_hook(full_nargs, exception=e)
-@@ -162,7 +187,7 @@ class Autotuner(KernelInterface):
+@@ -162,7 +191,7 @@
  
          try:
              return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
@@ -1651,24 +1669,20 @@ index 0c4d71049..f3e55b366 100644
              if verbose:
                  print(f"Autotuning failed with {e}")
              return [float("inf"), float("inf"), float("inf")]
-@@ -249,10 +274,11 @@ class Autotuner(KernelInterface):
-         if config.pre_hook is not None:
-             full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
-             config.pre_hook(full_nargs)
--        ret = self.fn.run(
--            *args,
--            **kwargs,
--            **config.all_kwargs(),
--        )
-+        with _autotune_scope(self.base_fn):
-+            ret = self.fn.run(
-+                *args,
-+                **kwargs,
-+                **config.all_kwargs(),
-+            )
-         self.nargs = None
-         return ret
-@@ -288,11 +314,12 @@ class Autotuner(KernelInterface):
+@@ -209,6 +238,7 @@
+             }), file_name, binary=False)
+         return False
+
++    @_autotune_scope
+     def run(self, *args, **kwargs):
+         self.nargs = dict(zip(self.arg_names, args))
+         used_cached_result = True
+@@ -284,15 +314,17 @@
+                 pruned_configs = sorted(est_timing.keys(), key=lambda x: est_timing[x])[:top_k]
+         return pruned_configs
+
++    @_autotune_scope
+     def warmup(self, *args, **kwargs):
          self.nargs = dict(zip(self.arg_names, args))
          ret = []
          for autotune_config in self.prune_configs(kwargs):
@@ -1677,7 +1691,7 @@ index 0c4d71049..f3e55b366 100644
 -                **kwargs,
 -                **autotune_config.all_kwargs(),
 -            ))
-+            with _autotune_scope(self.base_fn), _exact_request_scope():
++            with _exact_request_scope():
 +                ret.append(self.fn.warmup(
 +                    *args,
 +                    **kwargs,
@@ -1867,7 +1881,7 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f50681..ca03551 100644
+index 0f50681..4b50f6b 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
 @@ -9,7 +9,7 @@ import re
@@ -1935,7 +1949,7 @@ index 0f50681..ca03551 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-@@ -666,7 +682,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -666,7 +682,18 @@ class JITFunction(JITCallable, KernelInterface[T]):
          self.compile = compile
          self.ASTSource = ASTSource
          binder = create_function_from_signature(self.signature, self.params, backend)
@@ -1947,6 +1961,7 @@ index 0f50681..ca03551 100644
 +        if handler is not None:
 +            create_cache = getattr(handler, "create_key_cache", dict)
 +            key_cache = create_cache()
++            kernel_cache = getattr(key_cache, "kernel_cache", kernel_cache)
 +            bind = getattr(handler, "bind", None)
 +            backend.jit_run = (bind(self, backend, self._run_jit_tail, key_cache) if bind is not None else
 +                               partial(handler.run, self, backend=backend, jit_tail=self._run_jit_tail))
@@ -1954,7 +1969,7 @@ index 0f50681..ca03551 100644
  
      def _pack_args(self, backend, kwargs, bound_args, specialization, options):
          # options
-@@ -704,20 +730,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -704,20 +731,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
          for hook in self.pre_run_hooks:
              hook(*args, **kwargs)
  
@@ -1998,7 +2013,7 @@ index 0f50681..ca03551 100644
              if kernel is None:
                  return None
  
-@@ -731,7 +772,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -731,7 +773,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
          if not warmup:
              # canonicalize grid
              assert grid is not None
@@ -2009,7 +2024,7 @@ index 0f50681..ca03551 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,6 +782,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,6 +783,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()

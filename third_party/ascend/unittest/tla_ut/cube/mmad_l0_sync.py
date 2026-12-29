@@ -200,7 +200,7 @@ def _check_compiled(kernel, case, directory):
     path = directory / "temps" / "module.hivm.opt.mlir"
     assert path.is_file(), "missing post-sync IR; check this toolchain's save-temps filenames"
     text = path.read_text()
-    assert "call @mmadl0_a5_half_to_float(" in text, "missing standalone MMAD lowering"
+    assert "call @mmadl0_half_to_float(" in text, "missing standalone MMAD lowering"
     assert "hivm.hir.mmadL0" not in text
     _check_events(text)
     assert "hivm.hir.pipe_barrier[<PIPE_ALL>]" in text

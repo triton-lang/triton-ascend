@@ -55,6 +55,22 @@ class StoreL2CachePolicy(Enum):
     WT_SHARE_FIRST_VICTIM = 12
 
 
+class PadMode(Enum):
+    """Padding mode for GM-to-UB loads.
+
+    - ``PadNull``: no padding.
+    - ``PadFirstElem``: pad using the first element.
+    - ``PadValue``: pad using the configured pad value.
+
+    Whether a mode is valid with the supplied pad value or padding counts is
+    checked by the backend.
+    """
+
+    PadNull = "PadNull"
+    PadFirstElem = "PadFirstElem"
+    PadValue = "PadValue"
+
+
 class AtomicKind(Enum):
     """Atomic mode selected by the independent :func:`set_atomic` control.
 
@@ -134,9 +150,12 @@ class FixpipeSubBlock(Enum):
 class FixpipePreQuantMode(Enum):
     """Pre-quantization conversion applied by an L0C Fixpipe transfer.
 
-    - ``NO_QUANT``: no conversion.
+    - ``NO_QUANT``: default mode. For compatibility, the TA frontend emits
+      explicit ``DEQF16`` for ``int32`` to ``float16`` with a scalar ``quant_scale``.
     - ``F322F16``: ``float32`` to ``float16``.
     - ``S322I8``: ``int32`` to ``int8``.
+    - ``DEQF16``: scale ``int32`` by ``quant_scale`` and write ``float16``
+      to GM on Ascend950. Prefer this explicit mode for scaled writes.
     - ``QF322F32_PRE``: quantized ``float32`` to ``float32``.
     - ``F322BF16``: ``float32`` to ``bfloat16``.
     - ``QF322BF16_PRE``: scale ``float32`` by ``quant_scale`` before rounding
@@ -149,6 +168,7 @@ class FixpipePreQuantMode(Enum):
     NO_QUANT = "NO_QUANT"
     F322F16 = "F322F16"
     S322I8 = "S322I8"
+    DEQF16 = "DEQF16"
     QF322F32_PRE = "QF322F32_PRE"
     F322BF16 = "F322BF16"
     QF322BF16_PRE = "QF322BF16_PRE"
@@ -208,7 +228,7 @@ def _scalar(value, semantic, dtype=None):
         raise TypeError("DMA scalar operands must be scalar values")
     if dtype is not None:
         result = semantic.cast(result, dtype)
-    elif not result.dtype.is_int():
+    elif not result.dtype.is_int() or result.dtype.is_bool():
         raise TypeError("DMA index operands must be integers")
     return result.handle
 
@@ -228,25 +248,31 @@ def _unit_flag_args(control, group_id):
 
 @dataclass(frozen=True)
 class LoadGM2UBParams:
-    """Cache configuration for :func:`load_gm_to_ub`.
+    """Configuration for :func:`load_gm_to_ub`.
 
-    :param l2_cache_ctrl: Compile-time L2 cache control, one of the
-        ``tla.LoadL2CachePolicy`` members. ``None`` selects ``NORMAL_FV``.
-    :type l2_cache_ctrl: tla.LoadL2CachePolicy or None
+    ``l2_cache_ctrl`` takes a ``LoadL2CachePolicy`` and defaults to ``NORMAL_FV``.
+    ``valid_extent=(axis, length)`` copies an unpadded prefix with the original
+    strides. Runtime lengths must fit both views. Padding counts must be
+    nonnegative. Explicit right padding requires Ascend960.
     """
     l2_cache_ctrl: LoadL2CachePolicy = None
+    pad_mode: PadMode = None
+    pad_value: object = None
+    left_padding_num: object = None
+    right_padding_num: object = None
+    valid_extent: tuple = None
 
 
 @dataclass(frozen=True)
 class StoreUB2GMParams:
-    """Cache configuration for :func:`store_ub_to_gm`.
+    """Configuration for :func:`store_ub_to_gm`.
 
-    :param l2_cache_ctrl: Compile-time write policy from
-        ``tla.StoreL2CachePolicy``. ``None`` keeps the default ``NORMAL_FV``.
-        Read policies and raw integers are rejected.
-    :type l2_cache_ctrl: tla.StoreL2CachePolicy or None
+    ``l2_cache_ctrl`` takes a ``StoreL2CachePolicy``. When omitted, the backend
+    uses its default store policy. ``valid_extent=(axis, length)`` stores a
+    prefix with the original strides. Runtime lengths must fit both views.
     """
     l2_cache_ctrl: StoreL2CachePolicy = None
+    valid_extent: tuple = None
 
 
 class LoadGM2L1Mode(Enum):
@@ -320,6 +346,12 @@ class FixpipeL0C2GMParams:
     :param quant_scale: Optional scalar scale, converted to ``tl.float32``.
         Required combinations with ``pre_quant`` are backend-dependent.
         ``None`` (default) omits the operand.
+        For scaled INT32 to FP16 on Ascend950, prefer
+        ``pre_quant=tla.FixpipePreQuantMode.DEQF16`` with a scalar
+        ``quant_scale``. This requires 4D L0C to 2D GM, ``NZ2ND`` and
+        ``NO_RELU`` without splitting. For the same types and a supplied scale
+        (including zero), the TA frontend converts ``NO_QUANT`` or ``None`` to
+        explicit ``DEQF16`` in HIVM IR. Without a scale, the default is unchanged.
     :type quant_scale: int, float, scalar tl.tensor or None
     :param unit_flag_ctrl: Compile-time UnitFlag mode. ``None`` (default)
         leaves it unset. ``DISABLED`` (0), ``ENABLED_WITHOUT_UPDATE`` (2) and
@@ -446,6 +478,27 @@ def _route(src, dst, spaces):
         raise ValueError(f"DMA interface expects {spaces}, got {(src.space, dst.space)}")
 
 
+def _dma_prefix_handles(src, dst, extent, semantic):
+    extent = _unwrap_if_constexpr(extent)
+    if extent is None:
+        return src.handle, dst.handle
+    axis, length = extent
+    axis = _integer(axis, "valid_extent axis")
+    if len(src.shape) != len(dst.shape) or not 0 <= axis < len(src.shape):
+        raise ValueError("valid_extent requires matching view ranks and a valid axis")
+    if src.shape[:axis] != dst.shape[:axis] or src.shape[axis + 1:] != dst.shape[axis + 1:]:
+        raise ValueError("DMA view shapes must match outside the valid_extent axis")
+    length = _unwrap_if_constexpr(length)
+    if type(length) is int and (length < 0 or any(cap is not None and length > cap
+                                                  for cap in (src.shape[axis], dst.shape[axis]))):
+        raise ValueError("valid_extent length is outside the view capacities")
+    length = _scalar(length, semantic)
+    if length is None:
+        raise TypeError("valid_extent length must be an integer scalar")
+    prefix = semantic.builder.create_tla_dma_prefix
+    return prefix(src.handle, axis, length), prefix(dst.handle, axis, length)
+
+
 def _ub_pair(src, dst, name):
     _route(src, dst, (("ub", "ub"), ))
     if src.dtype != dst.dtype:
@@ -477,9 +530,9 @@ def copy_ub_to_ub(src, dst, *, _semantic=None):
     and satisfy backend alignment constraints. Overlapping copies do not have
     memmove semantics; use disjoint source/destination regions.
     """
-    from .scope import _check_not_in_simd
+    from .scope import _check_not_in_vf
 
-    _check_not_in_simd("tla.copy_ub_to_ub", _semantic)
+    _check_not_in_vf("tla.copy_ub_to_ub", _semantic)
     _ub_pair(src, dst, "tla.copy_ub_to_ub")
     _compatible_shape(dst.shape, src.shape, "tla.copy_ub_to_ub")
     _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
@@ -516,7 +569,26 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
         l2_cache_ctrl = LoadL2CachePolicy.NORMAL_FV
     if not isinstance(l2_cache_ctrl, LoadL2CachePolicy):
         raise TypeError("l2_cache_ctrl must be a tla.LoadL2CachePolicy or None")
-    _semantic.builder.create_tla_load(src.handle, dst.handle, l2_cache_ctrl.value)
+    if _unwrap_if_constexpr(p.valid_extent) is not None and any(
+            _unwrap_if_constexpr(value) is not None
+            for value in (p.pad_mode, p.pad_value, p.left_padding_num, p.right_padding_num)):
+        raise ValueError("valid_extent requires an unpadded GM-to-UB copy")
+    left = _unwrap_if_constexpr(p.left_padding_num)
+    right = _unwrap_if_constexpr(p.right_padding_num)
+    if any(type(count) is int and count < 0 for count in (left, right)):
+        raise ValueError("DMA padding counts must be nonnegative")
+    if type(right) is int and right == 0:
+        right = None
+    if right is not None:
+        from triton.language.extra.cann.libdevice import _is_a6_target
+
+        if not _is_a6_target(_semantic):
+            raise ValueError("explicit right_padding_num requires Ascend960")
+    src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
+    _semantic.builder.create_tla_load(src_handle, dst_handle, l2_cache_ctrl.value,
+                                      _enum_attr(p.pad_mode, PadMode, "padmode", _semantic),
+                                      _scalar(p.pad_value, _semantic, src.dtype), _scalar(left, _semantic),
+                                      _scalar(right, _semantic))
 
 
 @builtin
@@ -528,8 +600,7 @@ def store_ub_to_gm(src, dst, params=None, _semantic=None):
     :param dst: GM destination with ``space="gm"``, typically created with
         ``tla.view``. Its element type must match ``src``.
     :type dst: tla.buffer
-    :param params: Optional write-cache configuration. Omission keeps
-        ``NORMAL_FV``. The policy applies to MTE3 DMA stores.
+    :param params: Optional prefix and write-cache configuration.
     :type params: tla.StoreUB2GMParams or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
@@ -545,7 +616,8 @@ def store_ub_to_gm(src, dst, params=None, _semantic=None):
     policy = _unwrap_if_constexpr(p.l2_cache_ctrl)
     if policy is not None and not isinstance(policy, StoreL2CachePolicy):
         raise TypeError("l2_cache_ctrl must be a tla.StoreL2CachePolicy or None")
-    _semantic.builder.create_tla_store(src.handle, dst.handle, None if policy is None else policy.value)
+    src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
+    _semantic.builder.create_tla_store(src_handle, dst_handle, None if policy is None else policy.value)
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
@@ -745,12 +817,14 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     Logical L0A is ``[M,K]`` and L0B is ``[K,N]``. Physical L0A/L0B is
     ``[K/C0,MN/16,16,C0]``. Both physical endpoints must have inner dimensions
     ``(16, C0)``, where ``C0=32/sizeof(dtype)``: 16 for float16/bfloat16 and
-    8 for float32. Partial or oversized inner fractals are rejected,
+    8 for float32 and 32 for int8. Partial or oversized inner fractals are rejected,
     including when ``is_transpose=True``.
-    Both endpoints must have the same float16, bfloat16 or float32 dtype.
-    K and effective M/N must be multiples of 16. No rounding or zero fill
-    is performed. NPUIR interprets source transpose and layout hints, checks
-    matrix compatibility and performs any required layout conversion.
+    Both endpoints must have the same float16, bfloat16, float32 or int8 dtype.
+    On Ascend950, int8 uses one complete 32-aligned K tile. Transposed copies
+    to L0A require M aligned to 32. Non-transposed copies to L0B require N
+    aligned to 32. No rounding or zero fill is performed. NPUIR interprets
+    source transpose and layout hints, checks matrix compatibility and performs
+    any required layout conversion.
 
     .. note::
         Emit in ``tla.scope.cube()``. Use ``tla.subview`` for matrix origins
@@ -769,8 +843,8 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     _route(src, dst, (("l1", "l0a"), ("l1", "l0b")))
     p = _params(params, CopyL1ToL0Params)
     transpose = _boolean(p.is_transpose, "is_transpose")
-    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
-        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16 or float32 types")
+    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32, int8):
+        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16, float32 or int8 types")
     c0 = 256 // src.dtype.primitive_bitwidth
     for view in (src, dst):
         if len(view.shape) not in (2, 4):
@@ -781,15 +855,29 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
 
 
 def _fixpipe(src, dst, p, semantic):
+    quant = _unwrap_if_constexpr(p.pre_quant)
+    scale = _scalar(p.quant_scale, semantic, float32)
+    i32_to_f16 = src.dtype == int32 and dst.dtype == float16
+    if quant in (None, FixpipePreQuantMode.NO_QUANT) and i32_to_f16 and scale is not None:
+        quant = FixpipePreQuantMode.DEQF16
+    if quant is FixpipePreQuantMode.DEQF16:
+        if not i32_to_f16:
+            raise ValueError("DEQF16 requires INT32 to FP16")
+        if scale is None:
+            raise ValueError("DEQF16 requires a scalar quant_scale")
+        # Only the UB and L1 routes expose dual-destination and channel splitting.
+        if (src.space != "l0c" or dst.space != "gm" or len(src.shape) != 4 or len(dst.shape) != 2
+                or _unwrap_if_constexpr(p.dma_mode) is not FixpipeDMAMode.NZ2ND
+                or _unwrap_if_constexpr(p.pre_relu) not in (None, FixpipePreReluMode.NO_RELU)):
+            raise ValueError("DEQF16 requires 4D L0C to 2D GM with NZ2ND and NO_RELU without splitting")
     attrs = {
         "dma_mode": _enum_attr(p.dma_mode, FixpipeDMAMode, "dma_mode", semantic),
-        "pre_quant": _enum_attr(p.pre_quant, FixpipePreQuantMode, "fixpipe_pre_quant_mode", semantic),
+        "pre_quant": _enum_attr(quant, FixpipePreQuantMode, "fixpipe_pre_quant_mode", semantic),
         "pre_relu": _enum_attr(p.pre_relu, FixpipePreReluMode, "fixpipe_pre_relu_mode", semantic),
     }
     if isinstance(p, FixpipeL0C2UBParams):
         dual = _unwrap_if_constexpr(p.dual_dst_mode)
-        # Native single-target lowering selects sub_block_idx only when the
-        # optional dual-mode attribute is absent; NO_DUAL is its default.
+        # Omit the default single-destination mode.
         if dual != FixpipeDualDstMode.NO_DUAL:
             attrs["dual_dst_mode"] = _enum_attr(dual, FixpipeDualDstMode, "fixpipe_dual_dst_mode", semantic)
         attrs["sub_block_idx"] = _enum_attr(p.sub_block_idx, FixpipeSubBlock, "fixpipe_sub_block", semantic)
@@ -797,9 +885,8 @@ def _fixpipe(src, dst, p, semantic):
         attrs["channel_split"] = semantic.builder.get_bool_attr(_boolean(p.channel_split, "channel_split"))
         attrs["c0_pad_en"] = semantic.builder.get_bool_attr(_boolean(p.c0_pad_en, "c0_pad_en"))
     unit_flag_ctrl, unit_flag_group_id = _unit_flag_args(p.unit_flag_ctrl, p.unit_flag_group_id)
-    semantic.builder.create_tla_fixpipe(src.handle, dst.handle, attrs,
-                                        quant_scale=_scalar(p.quant_scale, semantic, float32),
-                                        unit_flag_ctrl=unit_flag_ctrl, unit_flag_group_id=unit_flag_group_id)
+    semantic.builder.create_tla_fixpipe(src.handle, dst.handle, attrs, quant_scale=scale, unit_flag_ctrl=unit_flag_ctrl,
+                                        unit_flag_group_id=unit_flag_group_id)
 
 
 @builtin
@@ -897,6 +984,22 @@ def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
     """
     _route(src, dst, (("l0c", "l1"), ))
     _fixpipe(src, dst, _params(params, FixpipeL0C2L1Params), _semantic)
+
+
+@builtin
+def dcci(buf, *, entire=False, _semantic=None):
+    """Clean and invalidate the scalar DCache for a GM or UB buffer.
+
+    By default this affects the line containing the buffer's first element;
+    ``entire=True`` affects all lines of that cache. This performs no pipe or
+    cross-core synchronization. Order producers and consumers explicitly.
+    """
+    from .scope import _check_not_in_vf
+    _check_not_in_vf("tla.dcci", _semantic)
+    buf = _unwrap_if_constexpr(buf)
+    if not isinstance(buf, buffer) or buf.space not in ("gm", "ub"):
+        raise TypeError("dcci expects a GM or UB buffer")
+    _semantic.builder.create_tla_dcci(buf.handle, _boolean(entire, "entire"))
 
 
 @builtin

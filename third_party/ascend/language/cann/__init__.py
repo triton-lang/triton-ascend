@@ -26,4 +26,17 @@ from . import extension
 extension.parallel = extension.aux_ops.parallel
 math.tanh = libdevice.tanh
 
-__all__ = ["libdevice", "extension"]
+__all__ = ["libdevice", "extension", "ccu"]
+
+
+def __getattr__(name: str):
+    if name == "ccu":
+        import importlib
+
+        try:
+            mod = importlib.import_module("triton.language.extra.ccu")
+        except ImportError:
+            mod = importlib.import_module("..ccu", __name__)
+        globals()["ccu"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

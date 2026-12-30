@@ -111,6 +111,8 @@ def dual_stream_overlap(
     work = comm_fn()
     comp_out = compute_fn()
     if work is not None and hasattr(work, "wait"):
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
         work.wait(torch.npu.current_stream())
     return comp_out
 

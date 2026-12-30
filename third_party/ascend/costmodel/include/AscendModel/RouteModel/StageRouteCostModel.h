@@ -238,6 +238,8 @@ struct StageModelFeatures {
 /// Logical GM access, before SIMD sub-block or SIMT lane mapping. Unknown
 /// strides are not zero and a unit inner stride does not imply a packed tile.
 struct StageMemoryAccess {
+  // Stable within the analyzed TTIR. No pointer identity survives in JSON.
+  int64_t transposeSourceOrdinal = -1;
   /// Logical address geometry, not proof of physical instructions or lanes.
   enum class LayoutClass {
     Unknown,
@@ -624,6 +626,14 @@ struct StageResourceCycles {
   bool hasLegacyTransposeFallback = false;
   bool hasAbsorbedCubeDotTranspose = false;
   bool hasUnprofiledTranspose = false;
+  // One record per completion, with exactly the contributing TTIR loads.
+  struct HostService {
+    std::string owner;
+    std::vector<int64_t> ordinals;
+    double serviceNs;
+    llvm::json::Object toJSON() const;
+  };
+  std::vector<HostService> transposeHosts;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.
   double operationCompletion = 0.0;

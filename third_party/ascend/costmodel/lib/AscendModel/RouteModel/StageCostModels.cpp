@@ -1307,6 +1307,351 @@ static void mapCompositeDotPaths(StageWorkload &work,
   }
 }
 
+static const StageMemoryAccess *uniqueSource(const StageWorkload &w,
+                                             const TransposeWorkload &t) {
+  const StageMemoryAccess *src = nullptr;
+  for (const auto &a : w.memoryAccesses) {
+    if (a.transposeSourceOrdinal != t.loadOrdinal)
+      continue;
+    if (src || a.store || a.count != 1 || a.shape != t.inputShape ||
+        a.elementBits != t.elementBits || !a.isFloatElement ||
+        a.activeElementRatio != 1 || a.strides.size() != 2 ||
+        a.strides[1] != 1 || a.strides[0].value_or(0) < t.inputShape[1] ||
+        a.addressDependsOnLoadedIndex ||
+        a.addressHasNonAffineTensorComputation ||
+        a.addressDependsOnLoopCarriedData ||
+        a.addressHasTensorControlFlowSelection)
+      return nullptr;
+    src = &a;
+  }
+  return src;
+}
+
+// An unaligned pitch does not necessarily split a row. Count actual
+// crossings in the descriptor's relative address pattern. Wide slices
+// saturate transfer throughput and use a separate row/payload envelope.
+static double singleReadService(const TransposeProfile &p, int64_t r, int64_t k,
+                                int64_t bits, int64_t stride, double trips) {
+  const auto &v = p.single;
+  const int64_t bytes = bits / 8, line = p.alignmentBytes;
+  const int64_t phase = (stride % line) * bytes % line;
+  const bool half = bits == 16, large = std::max(r, k) > p.maxSlice;
+  std::string key = large ? "large." : "small.";
+  key += phase ? "split." : "aligned.";
+  key += half ? "half" : "float";
+  const double count = std::max(1., trips);
+  if (!llvm::is_contained(v.domains, key)) {
+    // Preserve the independently validated aligned-half v1 service.
+    if (!large && !phase && half && p.readBaseNs && p.readPerElementNs &&
+        p.readFirstNs)
+      return p.readBaseNs + p.readPerElementNs * r * k + p.readFirstNs / count;
+    return 0;
+  }
+  if (phase % 32 || !v.base || !v.firstFloor || !v.firstElement)
+    return 0;
+  double steady = v.base;
+  if (large) {
+    double payload = half ? v.largeHalf : v.largeWord;
+    if (std::min(r, k) < p.maxSlice || std::max(r, k) > v.maxSlice ||
+        !payload || !v.largeRow || (phase && !half && !v.largePhase))
+      return 0;
+    steady += v.largeRow * r + payload * r * k;
+    if (phase && !half)
+      steady += v.largePhase;
+  } else {
+    if (!v.element || k * bytes > line)
+      return 0;
+    int64_t crossings = 0;
+    for (int64_t i = 0; phase && i < r; ++i)
+      crossings += (i * phase % line + k * bytes > line);
+    steady += v.element * r * k;
+    if (crossings) {
+      if (!v.crossSetup || !v.crossRow)
+        return 0;
+      steady += v.crossSetup + crossings * v.crossRow;
+    }
+  }
+  const double first = std::max(steady, v.firstFloor + v.firstElement * r * k);
+  return steady + (first - steady) / count;
+}
+
+// One descriptor per source per AIV. The first establishes the stream;
+// subsequent descriptors share the MTE2 completion. Pitch classes describe
+// measured service regimes, independent of the source program or its AST.
+static double wideReadService(const TransposeProfile &p, int64_t r, int64_t k,
+                              int64_t bits, int64_t stride, int64_t reads) {
+  const auto &v = p.wideRead;
+  int64_t bytes = bits / 8, line = p.alignmentBytes;
+  if (std::min(r, k) < p.maxSlice || std::max(r, k) > v.maxSlice ||
+      v.pageBytes <= 0 ||
+      stride > std::numeric_limits<int64_t>::max() / bytes || !v.base ||
+      !v.row || !v.element || (k * bytes > line && !v.wide) ||
+      (reads > 1 && (!v.descriptor || !v.stream)))
+    return 0;
+
+  int64_t pitch = stride * bytes, phase = pitch % line;
+  if (phase % 32)
+    return 0;
+  std::string key = reads == 1 ? "single." : "group.";
+  double scale = 1;
+  if (pitch % v.pageBytes == 0) {
+    key += "page";
+    scale = v.pageScale;
+  } else if (!phase) {
+    // Even line counts outside the page class have pitch-dependent stalls.
+    if ((pitch / line) % 2 == 0)
+      return 0;
+    key += "odd";
+    scale = v.oddScale;
+  } else {
+    // For long streams, the last 32-byte phase did not generalize.
+    if (r > p.maxSlice && line - phase == 32)
+      return 0;
+    key += "split";
+    if (reads > 1)
+      scale = v.splitScale;
+  }
+  key += bits == 16 ? ".half" : ".float";
+  if (!llvm::is_contained(v.domains, key))
+    return 0;
+  double cells = static_cast<double>(r) * k;
+  double first =
+      v.base + v.row * r + v.element * cells + (k * bytes > line ? v.wide : 0);
+  return (first + (reads - 1) * (v.descriptor + v.stream * cells)) * scale;
+}
+
+// Price one common MTE2 -> V notification. Check the complete group before
+// changing any access. Traffic accounting uses the original logical stage.
+static bool replaceReadGroup(const LogicalStage &stage, StageWorkload &w,
+                             const TransposeWorkload &x,
+                             const TransposeProfile &p, int64_t parts,
+                             StageResourceCycles &out) {
+  if (x.groupOrdinal < 0 || x.groupOrdinal != x.loadOrdinal ||
+      x.groupSize < 1 || x.groupSize > p.maxReads || x.inputShape.size() != 2 ||
+      !x.fullInnerTiles() || parts != 2 || p.minSlice <= 0 ||
+      p.alignmentBytes <= 0 || (x.elementBits != 16 && x.elementBits != 32))
+    return false;
+  int64_t rows = x.inputShape[0], cols = x.inputShape[1] / parts;
+  int64_t extent = std::max(rows, cols);
+  bool wide = extent > p.maxSlice;
+  int64_t limit = std::max(p.maxSlice, p.wideRead.maxSlice);
+  if (x.groupSize == 1)
+    limit = std::max(limit, p.single.maxSlice);
+  if (x.inputShape[1] % parts || std::min(rows, cols) < p.minSlice ||
+      extent > limit)
+    return false;
+  // The calibrated plain and permuted rows must both be 32-byte aligned.
+  if ((rows * x.elementBits / 8) % 32 || (cols * x.elementBits / 8) % 32)
+    return false;
+  std::vector<int64_t> ids;
+  std::optional<bool> split;
+  int64_t stride = 0;
+  for (const auto &t : w.transposeWorkloads) {
+    if (t.groupOrdinal != x.groupOrdinal)
+      continue;
+    if (t.directSimdCubeDotRhsOnly || t.count != 1 || t.loadOrdinal < 0 ||
+        t.simdCandidate != SimdHostCandidate::TransposeRead ||
+        !t.mixedVectorUse || !t.fullInnerTiles() ||
+        t.groupSize != x.groupSize || t.inputShape != x.inputShape ||
+        t.logicalElements != rows * cols * parts ||
+        t.elementBits != x.elementBits ||
+        llvm::is_contained(ids, t.loadOrdinal))
+      return false;
+    const auto *read = uniqueSource(w, t);
+    if (!read || read->isFlatContiguous())
+      return false;
+    bool off =
+        (*read->strides[0] %
+         (p.alignmentBytes / std::gcd(p.alignmentBytes, t.elementBits / 8))) !=
+        0;
+    // A shared price needs a common pitch, not just the same alignment.
+    if (split && (*split != off || (wide && stride != *read->strides[0])))
+      return false;
+    stride = *read->strides[0];
+    split = off;
+    ids.push_back(t.loadOrdinal);
+  }
+  if (static_cast<int64_t>(ids.size()) != x.groupSize || !split)
+    return false;
+  double ns = 0;
+  // Single split half retains the v2 crossing service for every trip count.
+  if (wide && p.wideRead.maxSlice > 0 &&
+      !(x.groupSize == 1 && x.elementBits == 16 && *split)) {
+    ns = wideReadService(p, rows, cols, x.elementBits, stride, x.groupSize);
+  } else if (x.groupSize == 1) {
+    ns = singleReadService(p, rows, cols, x.elementBits, stride,
+                           stage.iterationCount);
+  } else {
+    if (!p.groupBaseNs || !p.groupElementNs || !p.descriptorNs ||
+        !p.groupSplitNs)
+      return false;
+    ns = p.groupBaseNs + p.groupElementNs * rows * cols +
+         (x.groupSize - 2) * p.descriptorNs + (*split ? p.groupSplitNs : 0);
+  }
+  const double elements = x.groupSize * x.logicalElements;
+  const double bytes = elements * x.elementBits / 8, warps = elements / 32;
+  if (!(ns > 0) || !std::isfinite(ns * p.systemMHz) || w.loadBytes < bytes ||
+      w.loadOperations < x.groupSize || w.loadWarpInstructions < warps)
+    return false;
+  w.loadBytes -= bytes;
+  w.loadOperations -= x.groupSize;
+  w.loadWarpInstructions -= warps;
+  llvm::erase_if(w.memoryAccesses, [&](const auto &a) {
+    return llvm::is_contained(ids, a.transposeSourceOrdinal);
+  });
+  out.transposeHosts.push_back({"nddma", std::move(ids), ns});
+  return true;
+}
+
+// Straight-line vector producers can be partitioned into separate load
+// stages. Prove all member ledgers before making any substitution. The
+// last read carries the shared completion, and every stage retains its
+// own logical traffic. Never split a group across implementation choices.
+using ReadPlan = std::map<int64_t, double>;
+static ReadPlan planSplitReads(const StagePartition &partition,
+                               const HardwareProfile &hw) {
+  ReadPlan plan;
+  if (!hw.transposeProfile || !hw.transposeProfile->hosts ||
+      !hw.simdCubeDotRhsTransposeAbsorptionVerified)
+    return plan;
+  std::map<int64_t, SmallVector<const LogicalStage *, 4>> groups;
+  for (const auto &s : partition.stages) {
+    const auto &w = s.workload;
+    // Mixed can replace any locally materializable stage with a SIMT
+    // scope. Only bundle stages forced to SIMD in every Mixed plan. The
+    // membership check below rejects the entire group if one is excluded.
+    if (w.transposeWorkloads.size() != 1 || !s.simdLegal ||
+        s.localSimtMaterializable || s.features.hasLoop ||
+        s.iterationCount != 1 || w.loadOperations < 1 || w.indirectLoadBytes ||
+        w.partialContinuousLoadBytes || !w.continuousLoadCounts.empty() ||
+        s.features.hasReduction || !s.reductionContributions.empty())
+      continue;
+    const auto &t = w.transposeWorkloads.front();
+    if (t.groupSize < 2 || t.groupOrdinal < 0 || t.loadOrdinal < 0 ||
+        t.groupSize > hw.transposeProfile->maxReads)
+      continue;
+    auto op = w.operationCounts.find("layout.transpose");
+    if (op == w.operationCounts.end() || op->second.size() != 1 ||
+        op->second.begin()->first != t.logicalElements ||
+        op->second.begin()->second != 1 ||
+        w.loadBytes < t.logicalElements * t.elementBits / 8 ||
+        w.loadWarpInstructions < t.logicalElements / 32 ||
+        !uniqueSource(w, t) ||
+        IndirectGatherMemoryCostModel()
+            .cost(s, hw, {StageMode::SIMD, 1, false})
+            .load)
+      continue;
+    groups[t.groupOrdinal].push_back(&s);
+  }
+  for (const auto &group : groups) {
+    const auto &members = group.second;
+    if (members.size() < 2 ||
+        !llvm::all_of(members, [&](const LogicalStage *s) {
+          return s->workload.transposeWorkloads.front().groupSize ==
+                 static_cast<int64_t>(members.size());
+        }))
+      continue;
+    StageWorkload joined;
+    for (auto *s : members)
+      joined.merge(s->workload);
+    StageResourceCycles proof;
+    auto leader = llvm::find_if(joined.transposeWorkloads, [&](const auto &t) {
+      return t.loadOrdinal == group.first;
+    });
+    if (leader == joined.transposeWorkloads.end() ||
+        !replaceReadGroup(*members.front(), joined, *leader,
+                          *hw.transposeProfile, hw.cvAivSubblocks, proof))
+      continue;
+    const auto &service = proof.transposeHosts.front();
+    for (auto id : service.ordinals)
+      plan[id] = id == service.ordinals.back() ? service.serviceNs : 0.;
+  }
+  return plan;
+}
+
+static void mapTransposeHosts(const LogicalStage &stage,
+                              const HardwareProfile &hw, bool simd,
+                              bool replaceReads, const ReadPlan *split,
+                              llvm::ArrayRef<int64_t> pricedSimdReads,
+                              StageWorkload &w, StageResourceCycles &out) {
+  const auto *p = hw.transposeProfile.get();
+  auto op = w.operationCounts.find("layout.transpose");
+  if (!p || !p->hosts || !hw.simdCubeDotRhsTransposeAbsorptionVerified ||
+      op == w.operationCounts.end())
+    return;
+  double total = 0;
+  for (auto [size, count] : op->second)
+    total += size * count;
+  if (!transposeWorkloadsDescribeOperation(w, total))
+    return;
+  if (simd && replaceReads)
+    for (const auto &t : w.transposeWorkloads) {
+      if (split && split->count(t.loadOrdinal) &&
+          w.transposeWorkloads.size() == 1 && uniqueSource(w, t)) {
+        w.loadBytes -= t.logicalElements * t.elementBits / 8;
+        w.loadOperations -= 1;
+        w.loadWarpInstructions -= t.logicalElements / 32;
+        llvm::erase_if(w.memoryAccesses, [&](const auto &a) {
+          return a.transposeSourceOrdinal == t.loadOrdinal;
+        });
+        out.transposeHosts.push_back(
+            {"nddma", {t.loadOrdinal}, split->at(t.loadOrdinal)});
+      } else
+        replaceReadGroup(stage, w, t, *p, hw.cvAivSubblocks, out);
+    }
+
+  llvm::erase_if(w.transposeWorkloads, [&](const TransposeWorkload &t) {
+    if (t.directSimdCubeDotRhsOnly || t.count != 1 || t.inputShape.size() != 2)
+      return false;
+    if (simd && t.loopFixpipeGM) {
+      out.transposeHosts.push_back({"loop_fixpipe_gm", {}, 0});
+    } else if (!simd) {
+      if (t.simtCandidate != SimtHostCandidate::PointwiseDot ||
+          !t.fullInnerTiles() || t.loadOrdinal < 0)
+        return false;
+      // A proven CV transpose read with no SIMD service is still charged
+      // as a materialization. Do not discount only its SIMT competitor.
+      // A real SIMD gather has no such requirement.
+      if (t.simdCandidate == SimdHostCandidate::TransposeRead &&
+          t.mixedVectorUse &&
+          !llvm::is_contained(pricedSimdReads, t.loadOrdinal))
+        return false;
+      // Keep the load, conversion into the dot operand and ELF feedback.
+      out.transposeHosts.push_back({"simt_view", {t.loadOrdinal}, 0});
+    } else if (t.simdCandidate == SimdHostCandidate::FixpipeUB) {
+      int64_t m = t.inputShape[0], n = t.inputShape[1];
+      if (hw.cvAivSubblocks != 2 || m % 16 || n % 16 || m < 16 || n < 32 ||
+          m > 128 || n > 128 || m * n > 8192 || !p->ubSetupNs || !p->ubWideNs ||
+          !p->ubElementNs || p->alignmentBytes <= 0)
+        return false;
+      // Delta to the ordinary write. NZ2DN uses two FIX instructions
+      // for at least two column fragments. Sub-line writes have a
+      // different payload rate; the vector epilogue is priced normally.
+      int64_t line = m * 4;
+      double ns = p->ubSetupNs + (line > p->alignmentBytes ? p->ubWideNs : 0) +
+                  p->ubElementNs * m * n * (line < p->alignmentBytes ? 3 : 1);
+      if (!std::isfinite(ns * p->systemMHz))
+        return false;
+      out.operationCompletion += ns * p->systemMHz / 1000;
+      out.transposeHosts.push_back({"fixpipe_ub", {}, ns});
+    } else if (t.loadOrdinal < 0 ||
+               !llvm::any_of(
+                   out.transposeHosts,
+                   [&](const auto &host) {
+                     return llvm::is_contained(host.ordinals, t.loadOrdinal);
+                   }))
+      return false;
+    // The same removed work drives throughput, issue and startup.
+    auto &count = op->second[t.logicalElements];
+    count -= t.count;
+    if (count == 0)
+      op->second.erase(t.logicalElements);
+    return true;
+  });
+  if (op->second.empty())
+    w.operationCounts.erase(op);
+}
+
 // v3.1 warp-shape-aware SIMT 1D scan cost.  The ScanOpToLLVM lowering has
 // three structural regimes (single-warp fast path / cross-warp Sklansky merge
 // / general path) keyed off N and the kernel warp count; the segment cost
@@ -1322,7 +1667,8 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
             bool allowContiguousModel = true,
             std::vector<StridedOpDesc> *outStridedOps = nullptr,
             bool *outStridedHasLoopAccum = nullptr,
-            bool allowStridedModel = true) {
+            bool allowStridedModel = true, const ReadPlan *split = nullptr,
+            llvm::ArrayRef<int64_t> pricedSimdReads = {}) {
   StageResourceCycles resources;
   resources.fittedReductionLatency = calibratedReduction.value_or(0.0);
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
@@ -1342,6 +1688,10 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
       work.merge(std::move(residual));
     }
   }
+  if ((simd || wholeSimt) && hardwareProfile &&
+      (!simd || superblockFactor == 1))
+    mapTransposeHosts(stage, *hardwareProfile, simd, !fitted.load, split,
+                      pricedSimdReads, work, resources);
   if (wholeSimt)
     mapCompositeDotPaths(work, profile, superblockFactor, resources);
   resources.setup = work.paysKernelSetup ? profile.setupCycles : 0.0;
@@ -2836,6 +3186,10 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     // old flat-throughput bound without charging those bytes a second time.
     resources.store = std::max(resources.store, resources.storeLayoutService);
   }
+  for (const auto &host : resources.transposeHosts)
+    if (host.owner == "nddma")
+      resources.load +=
+          host.serviceNs * hardwareProfile->transposeProfile->systemMHz / 1000;
   return materializeControlFlow(stage, mode, resources, profile.controlFlow);
 }
 
@@ -4452,6 +4806,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
   if (!profile.isValid())
     return llvm::createStringError(std::errc::invalid_argument,
                                    "HardwareProfile is invalid");
+  const auto split = planSplitReads(partition, profile);
   StageCostTable table;
   table.operationOwnershipComplete = partition.operationOwnershipComplete;
   table.modeledOperationCount = partition.modeledOperationCount;
@@ -4664,6 +5019,9 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       }
     }
 
+    // SIMD is evaluated first. Bind the actual accepted services, not an
+    // estimate repeated against a possibly different SIMT workload.
+    llvm::SmallVector<int64_t, 4> pricedSimdReads;
     for (const StageImplementation &implementation : implementations) {
       const bool selectable = isDeclaredLegal(stage, implementation);
       if (!selectable && !implementation.localScope)
@@ -4713,7 +5071,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           implementation.mode == StageMode::SIMT && !implementation.localScope,
           std::nullopt, fitted, &profile, &claimedContiguousOps,
           allowContiguousForStage, &claimedStridedOps, &stridedHasLoopAccum,
-          allowStridedForStage);
+          allowStridedForStage,
+          implementation.aivSubblocks <= 1 ? &split : nullptr, pricedSimdReads);
       if (!resources)
         continue;
       auto mapping =
@@ -4863,8 +5222,11 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+elementwise_workload";
 
       bool usedSaturatedComputeFallback = false;
+      for (const auto &host : resources->transposeHosts)
+        cost.formulaEvidence += "+transpose:" + host.owner;
       bool hasUnprofiledExecution = resources->hasUnprofiledTranspose;
       const bool transposePricedViaWorkload =
+          !resources->transposeHosts.empty() ||
           resources->hasLegacyTransposeFallback ||
           resources->hasAbsorbedCubeDotTranspose;
       for (const auto &entry : stage.workload.operationCounts) {
@@ -5017,8 +5379,14 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
                                        stage.id.c_str());
       if (collectCalibrationEstimates && implementation.localScope)
         logicalCost.simtCalibrationEstimates.push_back(cost);
-      if (selectable)
+      if (selectable) {
+        if (implementation.mode == StageMode::SIMD)
+          for (const auto &host : cost.resources.transposeHosts)
+            if (host.owner == "nddma")
+              pricedSimdReads.append(host.ordinals.begin(),
+                                     host.ordinals.end());
         logicalCost.implementations.push_back(std::move(cost));
+      }
     }
 
     if (logicalCost.implementations.empty())

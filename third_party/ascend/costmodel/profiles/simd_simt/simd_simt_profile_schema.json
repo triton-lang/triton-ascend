@@ -13,6 +13,287 @@
         "unknown_contention_multiplier"
       ],
       "properties": {
+        "transpose_hosts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "base_ns",
+            "per_element_ns",
+            "first_extra_ns",
+            "group_base_ns",
+            "group_per_element_ns",
+            "descriptor_ns",
+            "group_split_ns",
+            "ub_setup_ns",
+            "ub_wide_ns",
+            "ub_element_ns",
+            "version",
+            "npuir",
+            "min_slice",
+            "max_slice",
+            "max_reads",
+            "alignment_bytes"
+          ],
+          "properties": {
+            "base_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "per_element_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "first_extra_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "group_base_ns": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "group_per_element_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "descriptor_ns": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "group_split_ns": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "ub_setup_ns": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "ub_wide_ns": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "ub_element_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "version": {
+              "enum": [
+                1,
+                2,
+                3
+              ]
+            },
+            "npuir": {
+              "const": "9756b309751b"
+            },
+            "min_slice": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "max_slice": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "max_reads": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "alignment_bytes": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "single_base_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "single_element_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "cross_setup_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "cross_row_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "first_floor_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "first_element_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "large_row_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "large_word_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "large_half_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "large_phase_ns": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_single_slice": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "single_domains": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "large.aligned.float",
+                  "large.aligned.half",
+                  "large.split.float",
+                  "large.split.half",
+                  "small.aligned.float",
+                  "small.aligned.half",
+                  "small.split.float",
+                  "small.split.half"
+                ]
+              }
+            },
+            "wide_read": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Per-AIV wide NDDMA stream with one completion. A missing domain keeps baseline charges on both sides.",
+              "required": [
+                "max_slice",
+                "page_bytes",
+                "base_ns",
+                "row_ns",
+                "element_ns",
+                "wide_ns",
+                "descriptor_ns",
+                "stream_ns",
+                "page_scale",
+                "odd_scale",
+                "group_split_scale",
+                "domains"
+              ],
+              "properties": {
+                "max_slice": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "page_bytes": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "base_ns": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "row_ns": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "element_ns": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "wide_ns": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "descriptor_ns": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "stream_ns": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "page_scale": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "odd_scale": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "group_split_scale": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "domains": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "group.odd.float",
+                      "group.odd.half",
+                      "group.page.float",
+                      "group.page.half",
+                      "group.split.float",
+                      "single.odd.float",
+                      "single.odd.half",
+                      "single.page.float",
+                      "single.page.half",
+                      "single.split.float"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "version": {
+                    "enum": [
+                      2,
+                      3
+                    ]
+                  }
+                },
+                "required": [
+                  "version"
+                ]
+              },
+              "then": {
+                "required": [
+                  "single_base_ns",
+                  "single_element_ns",
+                  "cross_setup_ns",
+                  "cross_row_ns",
+                  "first_floor_ns",
+                  "first_element_ns",
+                  "large_row_ns",
+                  "large_word_ns",
+                  "large_half_ns",
+                  "large_phase_ns",
+                  "max_single_slice",
+                  "single_domains"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "version": {
+                    "const": 3
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "wide_read"
+                ]
+              }
+            }
+          ]
+        },
         "logical_elements_per_system_cycle": {
           "type": "number",
           "exclusiveMinimum": 0,

@@ -598,7 +598,9 @@ class IndirectMemoryParameters;
 class ContiguousMemoryParameters;
 class StridedMemoryParameters;
 
+struct TransposeProfile;
 struct HardwareProfile {
+  std::shared_ptr<const TransposeProfile> transposeProfile;
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::shared_ptr<const StridedMemoryParameters> stridedMemoryParameters;

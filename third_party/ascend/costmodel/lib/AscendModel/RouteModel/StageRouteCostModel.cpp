@@ -806,6 +806,15 @@ std::string StageMemoryAccess::layoutKey() const {
   return key;
 }
 
+llvm::json::Object StageResourceCycles::HostService::toJSON() const {
+  llvm::json::Array ids;
+  for (auto id : ordinals)
+    ids.push_back(id);
+  return llvm::json::Object{{"owner", owner},
+                            {"load_ordinals", std::move(ids)},
+                            {"service_ns", serviceNs}};
+}
+
 llvm::json::Object StageMemoryAccess::toJSON() const {
   llvm::json::Array consumers;
   for (const auto &path : dotConsumerPaths)
@@ -817,7 +826,7 @@ llvm::json::Object StageMemoryAccess::toJSON() const {
   for (const auto &stride : strides)
     strideJSON.push_back(stride ? llvm::json::Value(*stride)
                                 : llvm::json::Value(nullptr));
-  return llvm::json::Object{
+  llvm::json::Object result{
       {"shape", std::move(shapeJSON)},
       {"strides", std::move(strideJSON)},
       {"element_bits", elementBits},
@@ -847,6 +856,9 @@ llvm::json::Object StageMemoryAccess::toJSON() const {
       {"layout_key", layoutKey()},
       {"layout_class", stringifyStageMemoryLayout(layoutClass())},
   };
+  if (transposeSourceOrdinal >= 0)
+    result["transpose_source_ordinal"] = transposeSourceOrdinal;
+  return result;
 }
 
 std::string AtomicWorkload::profileKey() const { return kind + "." + dataType; }
@@ -1597,6 +1609,8 @@ bool StageResourceCycles::isFiniteAndNonNegative() const {
 
 llvm::json::Object StageResourceCycles::toJSON() const {
   llvm::json::Object result;
+  if (!transposeHosts.empty())
+    result["transpose_hosts"] = objectsToJSON(transposeHosts);
   for (const auto &[key, value] : keyedValues())
     result[key] = value;
   llvm::json::Object scanFormulas;
@@ -1620,6 +1634,8 @@ llvm::json::Object StageResourceCycles::toJSON() const {
 
 llvm::json::Object StageResourceCycles::toCompactJSON() const {
   llvm::json::Object result;
+  if (!transposeHosts.empty())
+    result["transpose_hosts"] = objectsToJSON(transposeHosts);
   if (!scanFormulaCounts.empty()) {
     llvm::json::Object scanFormulas;
     for (const auto &[id, count] : scanFormulaCounts)

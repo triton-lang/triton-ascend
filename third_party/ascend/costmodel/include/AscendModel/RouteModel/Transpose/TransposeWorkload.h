@@ -16,6 +16,11 @@
 
 namespace mlir::ascend {
 
+// TTIR evidence is intentionally separate from the verified pricing owner.
+// A local match neither proves the target pass ran nor grants a free view.
+enum class SimdHostCandidate : uint8_t { None, TransposeRead, FixpipeUB };
+enum class SimtHostCandidate : uint8_t { None, PointwiseDot };
+
 /// Mode-independent semantic description of one TTIR `tt.trans` operation.
 struct TransposeWorkload {
   /// Input tensor shape when statically known; empty for dynamic shapes.
@@ -46,6 +51,24 @@ struct TransposeWorkload {
   /// `tt.dot` within the same or a descendant region, and every consuming Stage
   /// is guaranteed SIMD-only (SIMD-legal and not local-SIMT-materializable).
   bool directSimdCubeDotRhsOnly = false;
+
+  bool loopFixpipeGM = false;
+
+  SimdHostCandidate simdCandidate = SimdHostCandidate::None;
+  SimtHostCandidate simtCandidate = SimtHostCandidate::None;
+  int64_t loadOrdinal = -1;
+  bool mixedVectorUse = false;
+  // Zero denotes an unproved bound. A full first iteration does not
+  // authorize using the same descriptor for a padded final iteration.
+  int64_t lastInnerExtent = 0;
+  bool implicitRead = false;
+  bool fullInnerTiles() const {
+    return inputShape.size() == 2 && lastInnerExtent > 0 &&
+           lastInnerExtent == inputShape[1];
+  }
+  bool soleDotRhs = false;
+  // A common vector expression is one potential MTE2 completion group.
+  int64_t groupOrdinal = -1, groupSize = 0;
 
   bool isValid() const;
   bool canMergeWith(const TransposeWorkload &other) const;

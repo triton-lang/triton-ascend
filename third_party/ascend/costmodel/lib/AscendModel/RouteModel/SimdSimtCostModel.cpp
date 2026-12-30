@@ -3016,6 +3016,8 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
     }
     timing.systemCounterFrequencyMHz = reader.number(
         *kernelTiming, "system_counter_frequency_mhz", "profile.kernel_timing");
+    hardware.transposeProfile = readTransposeHosts(
+        root->getObject("transpose_hosts"), timing.systemCounterFrequencyMHz);
     timing.evidence =
         reader.string(*kernelTiming, "evidence", "profile.kernel_timing");
     if (!timing.isValid())

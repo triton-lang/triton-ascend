@@ -13,6 +13,79 @@
 #include <limits>
 
 namespace mlir::ascend {
+std::shared_ptr<const TransposeProfile>
+readTransposeHosts(const llvm::json::Object *host, double systemMHz) {
+  if (!host || !std::isfinite(systemMHz) || systemMHz <= 0)
+    return {};
+  auto p = std::make_shared<TransposeProfile>();
+  p->systemMHz = systemMHz;
+  {
+    auto value = [&](llvm::StringRef key) {
+      double v = host->getNumber(key).value_or(0);
+      return v > 0 && std::isfinite(v) ? v : 0.;
+    };
+    auto version = host->getInteger("version").value_or(0);
+    p->hosts = (version >= 1 && version <= 3) &&
+               host->getString("npuir").value_or("") == "9756b309751b";
+    p->readBaseNs = value("base_ns");
+    p->readPerElementNs = value("per_element_ns");
+    p->readFirstNs = value("first_extra_ns");
+    p->groupBaseNs = value("group_base_ns");
+    p->groupElementNs = value("group_per_element_ns");
+    p->groupSplitNs = value("group_split_ns");
+    p->descriptorNs = value("descriptor_ns");
+    p->ubSetupNs = value("ub_setup_ns");
+    p->ubWideNs = value("ub_wide_ns");
+    p->ubElementNs = value("ub_element_ns");
+    p->alignmentBytes = host->getInteger("alignment_bytes").value_or(0);
+    p->minSlice = host->getInteger("min_slice").value_or(0);
+    p->maxSlice = host->getInteger("max_slice").value_or(0);
+    p->maxReads = host->getInteger("max_reads").value_or(0);
+    if (version == 2 || version == 3) {
+      auto &v = p->single;
+      v.maxSlice = host->getInteger("max_single_slice").value_or(0);
+      v.base = value("single_base_ns");
+      v.element = value("single_element_ns");
+      v.crossSetup = value("cross_setup_ns");
+      v.crossRow = value("cross_row_ns");
+      v.firstFloor = value("first_floor_ns");
+      v.firstElement = value("first_element_ns");
+      v.largeRow = value("large_row_ns");
+      v.largeWord = value("large_word_ns");
+      v.largeHalf = value("large_half_ns");
+      v.largePhase = value("large_phase_ns");
+      if (const auto *domains = host->getArray("single_domains"))
+        for (const auto &item : *domains)
+          if (auto key = item.getAsString())
+            v.domains.push_back(key->str());
+    }
+    if (version == 3) {
+      if (const auto *service = host->getObject("wide_read")) {
+        auto &v = p->wideRead;
+        auto get = [&](llvm::StringRef key) {
+          double x = service->getNumber(key).value_or(0);
+          return x > 0 && std::isfinite(x) ? x : 0.;
+        };
+        v.maxSlice = service->getInteger("max_slice").value_or(0);
+        v.pageBytes = service->getInteger("page_bytes").value_or(0);
+        v.base = get("base_ns");
+        v.row = get("row_ns");
+        v.element = get("element_ns");
+        v.wide = get("wide_ns");
+        v.descriptor = get("descriptor_ns");
+        v.stream = get("stream_ns");
+        v.pageScale = get("page_scale");
+        v.oddScale = get("odd_scale");
+        v.splitScale = get("group_split_scale");
+        if (const auto *domains = service->getArray("domains"))
+          for (const auto &item : *domains)
+            if (auto key = item.getAsString())
+              v.domains.push_back(key->str());
+      }
+    }
+  }
+  return p;
+}
 
 bool TransposeWorkload::isValid() const {
   if (elementBits < 0 || logicalElements <= 0 || !std::isfinite(count) ||
@@ -38,7 +111,15 @@ bool TransposeWorkload::canMergeWith(const TransposeWorkload &other) const {
          legacyInnermostExtent == other.legacyInnermostExtent &&
          legacyFallbackElementsOverride ==
              other.legacyFallbackElementsOverride &&
-         directSimdCubeDotRhsOnly == other.directSimdCubeDotRhsOnly;
+         directSimdCubeDotRhsOnly == other.directSimdCubeDotRhsOnly &&
+         loopFixpipeGM == other.loopFixpipeGM &&
+         loadOrdinal == other.loadOrdinal &&
+         simdCandidate == other.simdCandidate &&
+         simtCandidate == other.simtCandidate &&
+         mixedVectorUse == other.mixedVectorUse &&
+         lastInnerExtent == other.lastInnerExtent &&
+         groupOrdinal == other.groupOrdinal && groupSize == other.groupSize &&
+         implicitRead == other.implicitRead && soleDotRhs == other.soleDotRhs;
 }
 
 int64_t TransposeWorkload::legacyFallbackWorkElements() const {
@@ -58,7 +139,7 @@ llvm::json::Object TransposeWorkload::toJSON() const {
   llvm::json::Array orderJSON;
   for (int32_t axis : order)
     orderJSON.push_back(static_cast<int64_t>(axis));
-  return llvm::json::Object{
+  llvm::json::Object result{
       {"input_shape", std::move(shapeJSON)},
       {"order", std::move(orderJSON)},
       {"element_bits", elementBits},
@@ -70,6 +151,32 @@ llvm::json::Object TransposeWorkload::toJSON() const {
       {"legacy_fallback_work_elements", legacyFallbackWorkElements()},
       {"direct_simd_cube_dot_rhs_only", directSimdCubeDotRhsOnly},
   };
+  if (loopFixpipeGM)
+    result["loop_fixpipe_gm"] = true;
+  if (loadOrdinal >= 0 || simdCandidate != SimdHostCandidate::None) {
+    result["simd_host_candidate"] =
+        simdCandidate == SimdHostCandidate::FixpipeUB ? "fixpipe_ub"
+        : simdCandidate == SimdHostCandidate::TransposeRead && mixedVectorUse
+            ? "mixed_transpose_read"
+            : "unproven";
+    result["simt_host_candidate"] =
+        simtCandidate == SimtHostCandidate::PointwiseDot ? "pointwise_dot"
+                                                         : "unproven";
+    result["single_use_dot_rhs"] = soleDotRhs;
+    if (loadOrdinal >= 0) {
+      result["ttir_load_ordinal"] = loadOrdinal;
+      result["inner_bound_aligned"] = fullInnerTiles();
+      result["read_group"] = groupOrdinal;
+      result["group_size"] = groupSize;
+      result["implicit_read"] = implicitRead;
+      result["inner_tile_status"] = lastInnerExtent == 0 ? "unproven"
+                                    : fullInnerTiles()   ? "full"
+                                                         : "partial";
+      if (lastInnerExtent > 0)
+        result["last_inner_extent"] = lastInnerExtent;
+    }
+  }
+  return result;
 }
 
 llvm::StringRef stringifyTransposePricingMode(TransposePricingMode mode) {

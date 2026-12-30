@@ -12,7 +12,39 @@
 
 #include "llvm/ADT/StringRef.h"
 
+#include <memory>
+#include <string>
+#include <vector>
+
 namespace mlir::ascend {
+
+struct TransposeProfile {
+  bool hosts = false;
+  // One descriptor, measured independently from shared completion groups.
+  struct SingleRead {
+    int64_t maxSlice = 0;
+    double base = 0, element = 0, crossSetup = 0, crossRow = 0;
+    double firstFloor = 0, firstElement = 0;
+    double largeRow = 0, largeWord = 0, largeHalf = 0, largePhase = 0;
+    std::vector<std::string> domains;
+  } single;
+  // Shared descriptor stream, priced per AIV, including one completion.
+  struct WideRead {
+    int64_t maxSlice = 0, pageBytes = 0;
+    double base = 0, row = 0, element = 0, wide = 0;
+    double descriptor = 0, stream = 0;
+    double pageScale = 0, oddScale = 0, splitScale = 0;
+    std::vector<std::string> domains;
+  } wideRead;
+  double readBaseNs = 0, readPerElementNs = 0, readFirstNs = 0;
+  double groupBaseNs = 0, groupElementNs = 0, descriptorNs = 0,
+         groupSplitNs = 0;
+  double ubSetupNs = 0, ubWideNs = 0, ubElementNs = 0;
+  int64_t alignmentBytes = 0, minSlice = 0, maxSlice = 0, maxReads = 0;
+  double systemMHz = 0;
+};
+std::shared_ptr<const TransposeProfile>
+readTransposeHosts(const llvm::json::Object *, double);
 
 enum class TransposePricingMode {
   /// Legacy weighted fallback pricing for materialized transposes.

@@ -399,6 +399,7 @@ def _resolve_costmodel_cores(opt):
     counts = json.loads(profile.read_bytes()).get("physical_core_counts", {})
     if not isinstance(counts, dict):
         raise ValueError("physical_core_counts must map target names to core counts")
+    nominal = None
     for target, entry in counts.items():
         if target.lower() == opt.arch.lower():
             if not isinstance(entry, dict):
@@ -406,8 +407,24 @@ def _resolve_costmodel_cores(opt):
             pair = entry.get("aic"), entry.get("aiv")
             if any(type(n) is not int or not 0 < n <= 2147483647 for n in pair):
                 raise ValueError(f"invalid physical_core_counts for {target}")
-            return pair
-    return None
+            nominal = pair
+            break
+    # No device: an explicit limit still applies, as it will for the launcher.
+    # Same "cube,vector" format as NPUUtils._get_npu_device_limit_form_env; keep
+    # the check local because tests load this module with a stubbed driver.
+    limit = os.getenv("NPU_DEVICE_LIMIT", "").strip()
+    if limit:
+        parts = limit.split(",")
+        if len(parts) != 2 or not all(part.strip().isdecimal() for part in parts):
+            raise ValueError(f"invalid NPU_DEVICE_LIMIT={limit!r}; expected 'cube_core_num,vector_core_num'")
+        pair = tuple(int(part) for part in parts)
+        if any(not 0 < n <= 2147483647 for n in pair):
+            raise ValueError(f"invalid NPU_DEVICE_LIMIT={limit!r}; both counts must be positive")
+        if nominal and (pair[0] > nominal[0] or pair[1] > nominal[1]):
+            raise ValueError(f"invalid NPU_DEVICE_LIMIT={limit!r}; exceeds the profile core counts "
+                             f"({nominal[0]},{nominal[1]}) for {opt.arch}")
+        return pair
+    return nominal
 
 
 def _graph_optimize_core_num(opt):
@@ -1580,7 +1597,10 @@ def _run_ta_auto_blockify_v1(mod, metadata, opt, *, super_block_factor=None) -> 
     if getattr(opt, "costmodel_cores", None):
         physical_vector_cores = opt.costmodel_cores[1]
     elif getattr(opt, "compile_mode", None) == "simd_simt" and opt.auto_simt_scope_mode != "off":
-        raise ValueError(f"AutoBlockify V1 needs device or profile core counts for {opt.arch}")
+        profile = (getattr(opt, "auto_simt_model_profile", "")
+                   or _costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
+        raise ValueError(f"AutoBlockify V1 needs device or profile core counts for {opt.arch}: no NPU is available, "
+                         f"NPU_DEVICE_LIMIT is unset, and {profile} has no physical_core_counts entry for {opt.arch}")
     else:
         physical_vector_cores = int(NPUUtils().get_aivector_core_num())
     if super_block_factor is None:

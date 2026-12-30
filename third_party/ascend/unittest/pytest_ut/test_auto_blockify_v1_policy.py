@@ -100,6 +100,27 @@ def test_device_limits_override_profile_for_analysis_and_compilation(monkeypatch
         assert _compile_device_limit(opt) == (True, 8, 16)
 
 
+def test_offline_device_limit_overrides_profile_core_counts(monkeypatch):
+    monkeypatch.delenv("TRITON_ASCEND_COMPILE_MODE", raising=False)
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
+    with patch.dict("sys.modules", torch=SimpleNamespace()):
+        opt = NPUOptions(arch="Ascend950PR_9579", compile_mode="simd_simt", auto_simt_scope_mode="auto")
+    capability = json.loads(_publish_route_transform_capability({}, opt))
+    assert capability["physical_aicore_count"] == 8
+    assert capability["physical_vector_core_count"] == 16
+    assert _compile_device_limit(opt) == (True, 8, 16)
+    # Without a limit the offline pair is the profile's SKU table entry.
+    monkeypatch.delenv("NPU_DEVICE_LIMIT")
+    with patch.dict("sys.modules", torch=SimpleNamespace()):
+        nominal = NPUOptions(arch="Ascend950PR_9579", compile_mode="simd_simt", auto_simt_scope_mode="auto")
+    assert nominal.costmodel_cores == (28, 56)
+    assert _compile_device_limit(nominal) == (False, 28, 56)
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", "32,64")
+    with pytest.raises(ValueError, match="NPU_DEVICE_LIMIT"):
+        with patch.dict("sys.modules", torch=SimpleNamespace()):
+            NPUOptions(arch="Ascend950PR_9579", compile_mode="simd_simt", auto_simt_scope_mode="auto")
+
+
 def test_route_transform_groups_programs_after_axis_coalescing():
     metadata = {
         "ttir_layout_merge_applied": True,

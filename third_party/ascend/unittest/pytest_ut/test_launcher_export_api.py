@@ -365,3 +365,66 @@ def test_c_api_rejects_invalid_dynamic_dot_row_configuration(native_api, changes
     handle = native_api.triton_npu_create_plan_v1(ct.byref(config), None, 0, error, len(error))
     assert not handle
     assert b"invalid dynamic DotRow configuration" in error.value
+
+
+def test_queued_workspace_peak(tmp_path):
+    import os
+    import subprocess
+
+    import torch
+    from triton.backends.ascend.utils import is_cann_version_at_least
+
+    if not is_cann_version_at_least(9, 1, 0):
+        pytest.skip("workspace sharing requires a stream capture query")
+
+    # Keep every callback pending without relying on queue timing or allocating
+    # GiBs on the device. The callbacks are discarded without launching kernels.
+    source = tmp_path / "queue.cpp"
+    source.write_text(r"""
+#include <cstdint>
+#include <functional>
+#include <vector>
+static std::vector<std::function<int()>> pending;
+static uint64_t live;
+extern "C" void triton_async_launch(void *fn, const char *) {
+  pending.push_back(*static_cast<std::function<int()> *>(fn));
+}
+extern "C" void *triton_allocate_workspace_on_stream(uint64_t bytes, void *) {
+  live += bytes;
+  return new uint64_t(bytes);
+}
+extern "C" void triton_release_workspace(void *ptr) {
+  auto *bytes = static_cast<uint64_t *>(ptr);
+  live -= *bytes;
+  delete bytes;
+}
+extern "C" uint64_t live_bytes() { return live; }
+extern "C" void discard() { pending.clear(); }
+""")
+    library = tmp_path / "queue.so"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-shared", "-fPIC", source, "-o", library], check=True)
+    queue = ct.CDLL(str(library))
+    queue.live_bytes.restype = ct.c_uint64
+    queue.discard.restype = None
+    runtime, _ = launcher.get_runtime(str(library))
+    config = launcher.LaunchSpec(flags=launcher.TASKQUEUE | launcher.AUTO_MAP, workspace_size=327680, ordered_locks=0,
+                                 unordered_locks=0, lock_init_value=0, participant_factor=1, physical_blocks=20,
+                                 coalesce_factor=1, coalesce_axis=-1, task_type=1, mix_ratio=0,
+                                 shared_mem_dynamic_size=0)
+    launch = runtime.create_launcher(config.as_dict(), [])
+    streams = [torch.npu.Stream(), torch.npu.Stream()]
+    size = config.workspace_size * 512 * 14
+    try:
+        for _ in range(16):
+            for stream in streams:
+                launch(512, 14, 1, stream.npu_stream, 0, {"kernel_name": "queued"}, None, None, None)
+            assert queue.live_bytes() == 2 * size
+        launch(256, 14, 1, streams[0].npu_stream, 0, {"kernel_name": "smaller"}, None, None, None)
+        assert queue.live_bytes() == 2 * size
+        # Older pending launches should use the grown buffer too.
+        for factor in range(2, 6):
+            launch(512 * factor, 14, 1, streams[0].npu_stream, 0, {"kernel_name": "larger"}, None, None, None)
+            assert queue.live_bytes() == (1 + factor) * size
+    finally:
+        queue.discard()
+    assert queue.live_bytes() == 0

@@ -75,7 +75,9 @@ struct BackendApi {
     async = resolve<decltype(async)>(handle, "triton_async_launch");
   }
 };
-inline BackendApi &backendApi() {
+// Each launcher module embeds its own helper path. Do not let the dynamic
+// linker coalesce this function-local static across separately built modules.
+static inline BackendApi &backendApi() {
   static BackendApi api;
   return api;
 }

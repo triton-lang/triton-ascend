@@ -118,7 +118,8 @@ public:
                                    PatternRewriter &rewriter);
 
   Value createNewPtr(Value oldPtr, const Location loc,
-                     PatternRewriter &rewriter);
+                     PatternRewriter &rewriter,
+                     bool enableExpandedRemainder = false);
 
   Value createNewAddPtr(Value oldPtr, const Location loc,
                         PatternRewriter &rewriter);

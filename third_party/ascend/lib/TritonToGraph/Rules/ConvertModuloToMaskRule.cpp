@@ -21,6 +21,7 @@
  */
 
 #include "TritonToGraph/GraphOptimizationRule.h"
+#include "Utils/ArithMatchers.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -280,38 +281,6 @@ bool areLoadsMaskable(ArrayRef<triton::LoadOp> loads, int64_t axis,
   return true;
 }
 
-// Matches the divsi/muli/subi expansion of a modulo.  It is equivalent to
-// `x % d` by the signed-division identity x == (x / d) * d + x % d.
-bool matchExpandedModulo(arith::SubIOp subtract, Value &dividend,
-                         Value &divisor,
-                         SmallVectorImpl<Operation *> &patternOps) {
-  auto multiply = subtract.getRhs().getDefiningOp<arith::MulIOp>();
-  if (!multiply)
-    return false;
-
-  arith::DivSIOp divide;
-  Value candidateDivisor;
-  if (auto lhs = multiply.getLhs().getDefiningOp<arith::DivSIOp>()) {
-    divide = lhs;
-    candidateDivisor = multiply.getRhs();
-  } else if (auto rhs = multiply.getRhs().getDefiningOp<arith::DivSIOp>()) {
-    divide = rhs;
-    candidateDivisor = multiply.getLhs();
-  } else {
-    return false;
-  }
-
-  if (divide.getLhs() != subtract.getLhs() ||
-      divide.getRhs() != candidateDivisor)
-    return false;
-
-  dividend = subtract.getLhs();
-  divisor = candidateDivisor;
-  patternOps.assign({subtract.getOperation(), multiply.getOperation(),
-                     divide.getOperation()});
-  return true;
-}
-
 std::optional<ModuloCandidate> analyzeModulo(Operation *op) {
   ModuloCandidate candidate;
   if (auto remainder = dyn_cast<arith::RemSIOp>(op)) {
@@ -319,9 +288,12 @@ std::optional<ModuloCandidate> analyzeModulo(Operation *op) {
     candidate.divisor = remainder.getRhs();
     candidate.patternOps.push_back(op);
   } else if (auto subtract = dyn_cast<arith::SubIOp>(op)) {
-    if (!matchExpandedModulo(subtract, candidate.dividend, candidate.divisor,
-                             candidate.patternOps))
+    auto expanded = matchExpandedRemSI(subtract);
+    if (!expanded)
       return std::nullopt;
+    candidate.dividend = expanded->div.getLhs();
+    candidate.divisor = expanded->div.getRhs();
+    candidate.patternOps = {op, expanded->mul, expanded->div};
   } else {
     return std::nullopt;
   }

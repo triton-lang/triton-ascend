@@ -138,6 +138,8 @@ public:
   LogicalResult visitOperandMul(arith::MulIOp mulOp, PtrState &state,
                                 const Location loc, OpBuilder &builder);
 
+  void seedExpandedRemainder(Value ptr, Location loc, OpBuilder &builder);
+
   LogicalResult visitOperandSub(arith::SubIOp subOp, PtrState &state,
                                 const Location loc, OpBuilder &builder);
 
@@ -165,8 +167,9 @@ public:
   LogicalResult visitOperandExtSI(arith::ExtSIOp extOp, PtrState &state,
                                   const Location loc, OpBuilder &builder);
 
-  LogicalResult visitOperandRem(arith::RemSIOp remOp, PtrState &state,
-                                const Location loc, OpBuilder &builder);
+  LogicalResult visitOperandRem(Operation *op, Value dividend, Value divisor,
+                                PtrState &state, Location loc,
+                                OpBuilder &builder);
 
   LogicalResult visitOperandDiv(arith::DivSIOp divOp, PtrState &state,
                                 const Location loc, OpBuilder &builder);

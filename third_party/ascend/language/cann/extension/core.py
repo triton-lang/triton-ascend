@@ -876,10 +876,11 @@ def conv2d(input: tl.tensor, weight: tl.tensor, bias: tl.tensor = None, stride=N
     dilation_h, dilation_w = (dilation, dilation) if isinstance(dilation, int) else dilation
 
     is_batched = len(input.shape) == 4
-    H_in = input.shape[-2]
-    W_in = input.shape[-1]
-    kH = weight.shape[2]
-    kW = weight.shape[3]
+    # Unwrap dimensions before computing "same" padding so it stays a tuple of Python ints.
+    H_in_val = _unwrap_if_constexpr(input.shape[-2])
+    W_in_val = _unwrap_if_constexpr(input.shape[-1])
+    kH_val = _unwrap_if_constexpr(weight.shape[2])
+    kW_val = _unwrap_if_constexpr(weight.shape[3])
 
     def _check_and_normalize_padding(param):
         """Keep ints as ints and tuples as tuples; lists are accepted and
@@ -911,8 +912,8 @@ def conv2d(input: tl.tensor, weight: tl.tensor, bias: tl.tensor = None, stride=N
             if stride_h != 1 or stride_w != 1:
                 raise ValueError("padding='same' is only supported when stride=1")
             # Total padding needed per dimension; extra element goes to bottom/right
-            pad_h_total = (H_in - 1) * stride_h + dilation_h * (kH - 1) + 1 - H_in
-            pad_w_total = (W_in - 1) * stride_w + dilation_w * (kW - 1) + 1 - W_in
+            pad_h_total = (H_in_val - 1) * stride_h + dilation_h * (kH_val - 1) + 1 - H_in_val
+            pad_w_total = (W_in_val - 1) * stride_w + dilation_w * (kW_val - 1) + 1 - W_in_val
             padding_int = (pad_h_total // 2, pad_h_total - pad_h_total // 2, pad_w_total // 2,
                            pad_w_total - pad_w_total // 2)
     else:
@@ -923,11 +924,6 @@ def conv2d(input: tl.tensor, weight: tl.tensor, bias: tl.tensor = None, stride=N
 
     C_in = input.shape[-3] if is_batched else input.shape[0]
     C_out = weight.shape[0]
-
-    H_in_val = _unwrap_if_constexpr(input.shape[-2])
-    W_in_val = _unwrap_if_constexpr(input.shape[-1])
-    kH_val = _unwrap_if_constexpr(weight.shape[2])
-    kW_val = _unwrap_if_constexpr(weight.shape[3])
 
     def _compute_output(in_size, pad_before, pad_after, dil, k, strd):
         return -int(-((in_size + pad_before + pad_after - dil * (k - 1) - 1) / strd + 1))

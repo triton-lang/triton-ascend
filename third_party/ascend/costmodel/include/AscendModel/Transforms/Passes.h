@@ -10,6 +10,7 @@
 #include "mlir/Pass/Pass.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace mlir {
 class ModuleOp;
@@ -23,7 +24,12 @@ namespace ascend {
 #define GEN_PASS_DECL
 #include "AscendModel/Transforms/Passes.h.inc"
 
-/// Resolve the warp count before building the route candidates.
+/// No value means that none of rules 01, 02 or 05 permits route selection.
+std::optional<int64_t> costModelWarpsIfEligible(ModuleOp module,
+                                                int64_t numWarps,
+                                                bool numWarpsExplicit);
+
+/// Compatibility API for callers interested only in the warp count.
 int64_t resolveCostModelNumWarps(ModuleOp module, int64_t numWarps,
                                  bool numWarpsExplicit);
 

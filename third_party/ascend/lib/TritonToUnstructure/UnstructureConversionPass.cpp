@@ -796,13 +796,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   unsigned rank = info.offsets.axes.size();
   bool scalarLike =
       !info.block && info.hasScalarBase() && info.offsets.isUniform();
-  SmallVector<bool> structuredAxes;
-  for (auto [size, axis] :
-       llvm::zip_equal(ptrType.getShape(), info.offsets.axes))
-    structuredAxes.push_back(
-        info.hasScalarBase() &&
-        (axis.kind == mlir::triton::ptr::AxisKind::Structured || size == 1 ||
-         (info.block && axis.kind == mlir::triton::ptr::AxisKind::Invariant)));
+  auto structuredAxes = triton::getStructuredAccessAxes(info);
   auto isStructured = [&] {
     return llvm::all_of(structuredAxes, [](bool v) { return v; });
   };

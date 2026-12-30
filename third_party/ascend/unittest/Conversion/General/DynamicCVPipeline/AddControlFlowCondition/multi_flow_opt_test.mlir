@@ -31,11 +31,11 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // The counter loads of the loop are gathered at the beginning of the
         // body of the main loop, in front of the blocks that read them. A
         // counter is read once per iteration, the blocks share the value.
-        // CHECK:       %[[C0:.+]] = memref.load
-        // CHECK:       %[[V5:.+]] = memref.load
-        // CHECK:       %[[C2:.+]] = memref.load
-        // CHECK:       %[[C1:.+]] = memref.load
-        // CHECK:       %[[V6:.+]] = memref.load
+        // CHECK:       %[[C0:.+]] = llvm.load volatile
+        // CHECK:       %[[V5:.+]] = llvm.load volatile
+        // CHECK:       %[[C2:.+]] = llvm.load volatile
+        // CHECK:       %[[C1:.+]] = llvm.load volatile
+        // CHECK:       %[[V6:.+]] = llvm.load volatile
         // CHECK:       %[[D0:.+]] = arith.subi %[[C0]], %[[V5]]
         // CHECK:       arith.cmpi sgt, %[[D0]]
         // CHECK:       %[[D1:.+]] = arith.subi %[[C2]], %[[V5]]
@@ -104,16 +104,16 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // A counter is read once per iteration: the counter of the vector
         // block 5 is read by the cube blocks 0, 2 and 1, the counter of the
         // vector block 6 by the cube block 1.
-        // CHECK:       %[[CB0:.+]] = memref.load
-        // CHECK:       %[[V5C0:.+]] = memref.load
-        // CHECK:       %[[V5C1:.+]] = memref.load
+        // CHECK:       %[[CB0:.+]] = llvm.load volatile
+        // CHECK:       %[[V5C0:.+]] = llvm.load volatile
+        // CHECK:       %[[V5C1:.+]] = llvm.load volatile
         // The counter of the cube block 1 is read by the preload condition of
         // the cube block 0, the counter of the cube block 2 by its own
         // preload condition.
-        // CHECK:       %[[CB1:.+]] = memref.load
-        // CHECK:       %[[CB2:.+]] = memref.load
-        // CHECK:       %[[V6C0:.+]] = memref.load
-        // CHECK:       %[[V6C1:.+]] = memref.load
+        // CHECK:       %[[CB1:.+]] = llvm.load volatile
+        // CHECK:       %[[CB2:.+]] = llvm.load volatile
+        // CHECK:       %[[V6C0:.+]] = llvm.load volatile
+        // CHECK:       %[[V6C1:.+]] = llvm.load volatile
         // CHECK:       %[[P0:.+]] = arith.subi %[[CB0]], %[[V5C0]]
         // CHECK:       arith.cmpi slt, %[[P0]]
         // CHECK:       %[[P1:.+]] = arith.subi %[[CB0]], %[[V5C1]]

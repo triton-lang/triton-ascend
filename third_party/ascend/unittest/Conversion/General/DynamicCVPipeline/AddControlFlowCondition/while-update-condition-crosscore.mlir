@@ -1,4 +1,4 @@
-// RUN: triton-opt --add-control-flow-condition %s | FileCheck %s
+// RUN: triton-opt --add-control-flow-condition %s | FileCheck %s --implicit-check-not=memref_ext.volatile
 
 // UpdateConditionInfo on scf.while: cross-core (核间) buffer conditions.
 // Same dual-scope crossCoreDeps skeleton as while-update-condition-counter;
@@ -25,15 +25,15 @@
 // once per iteration, the blocks that need it share the value.
 // Vector if=5: consumes a cube block (c_cube - c_vec > 0) and produces to
 // another cube block (c_vec - c_cube < 1); both and-ed with the while counter.
-// CHECK: %[[LD_C5:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_C5]] {memref_ext.volatile}
-// CHECK: %[[LD_V5:.*]] = memref.load %[[MEM_V5:.*]][] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V5]] {memref_ext.volatile}
+// CHECK: %[[PTR_C5:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_C5:.*]] = llvm.load volatile %[[PTR_C5]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_V5:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_V5:.*]] = llvm.load volatile %[[PTR_V5]] : !llvm.ptr<11> -> i32
 // The counter of the cube block is read once, both blocks use its value.
-// CHECK: %[[LD_C6:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_C6]] {memref_ext.volatile}
-// CHECK: %[[LD_V6:.*]] = memref.load %[[MEM_V6:.*]][] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V6]] {memref_ext.volatile}
+// CHECK: %[[PTR_C6:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_C6:.*]] = llvm.load volatile %[[PTR_C6]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_V6:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_V6:.*]] = llvm.load volatile %[[PTR_V6]] : !llvm.ptr<11> -> i32
 // CHECK: %[[DIFF_IN5:.*]] = arith.subi %[[LD_C5]], %[[LD_V5]] : i32
 // CHECK: %[[SGT5:.*]] = arith.cmpi sgt, %[[DIFF_IN5]], %{{.*}} : i32
 // CHECK: %[[DIFF_OUT5:.*]] = arith.subi %[[LD_V5]], %[[LD_C6]] : i32
@@ -49,7 +49,7 @@
 // The block bumps only its own counter: the value it already read for the
 // conditions is reused, the counter is not loaded again.
 // CHECK: %[[ADD5:.*]] = arith.addi %[[LD_V5]], %{{.*}} : i32
-// CHECK: memref.store %[[ADD5]], %[[MEM_V5]][] : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: memref.store %[[ADD5]], %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
 // CHECK: } {{.*}}ssbuffer.if = 5
 
 // Vector if=6: consumer-only (c_cube - c_vec > 0), and-ed with while counter.
@@ -58,7 +58,7 @@
 // CHECK: %[[AND6:.*]] = arith.andi %[[SGT6]], %{{.*}}
 // CHECK: scf.if %[[AND6]]
 // CHECK: %[[ADD6:.*]] = arith.addi %[[LD_V6]], %{{.*}} : i32
-// CHECK: memref.store %[[ADD6]], %[[MEM_V6]][] : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: memref.store %[[ADD6]], %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
 // CHECK: } {{.*}}ssbuffer.if = 6
 
 // Cube if=0: producer of the vector block, so it waits until it is less than
@@ -66,18 +66,18 @@
 // copies, so the cube compares against both of them. A counter is read once
 // per iteration: the counter of the cube block 1 is read by the block 0 and
 // by the block 1 itself.
-// CHECK: %[[LD_OWN0:.*]] = memref.load %[[MEM_OWN0:.*]][] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_OWN0]] {memref_ext.volatile}
-// CHECK: %[[LD_V0:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V0]] {memref_ext.volatile}
-// CHECK: %[[LD_V1:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V1]] {memref_ext.volatile}
-// CHECK: %[[LD_OWN1:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_OWN1]] {memref_ext.volatile}
-// CHECK: %[[LD_V6C0:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V6C0]] {memref_ext.volatile}
-// CHECK: %[[LD_V6C1:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V6C1]] {memref_ext.volatile}
+// CHECK: %[[PTR_OWN0:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_OWN0:.*]] = llvm.load volatile %[[PTR_OWN0]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_V0:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_V0:.*]] = llvm.load volatile %[[PTR_V0]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_V1:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_V1:.*]] = llvm.load volatile %[[PTR_V1]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_OWN1:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_OWN1:.*]] = llvm.load volatile %[[PTR_OWN1]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_V6C0:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_V6C0:.*]] = llvm.load volatile %[[PTR_V6C0]] : !llvm.ptr<11> -> i32
+// CHECK: %[[PTR_V6C1:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<11>
+// CHECK: %[[LD_V6C1:.*]] = llvm.load volatile %[[PTR_V6C1]] : !llvm.ptr<11> -> i32
 // CHECK: %[[DIFF0:.*]] = arith.subi %[[LD_OWN0]], %[[LD_V0]] : i32
 // CHECK: %[[SLT0:.*]] = arith.cmpi slt, %[[DIFF0]], %{{.*}} : i32
 // CHECK: %[[DIFF1:.*]] = arith.subi %[[LD_OWN0]], %[[LD_V1]] : i32
@@ -92,7 +92,7 @@
 // CHECK: scf.if %[[AND0]]
 // The cube reuses the value of its own counter that it already read.
 // CHECK: %[[ADD0:.*]] = arith.addi %[[LD_OWN0]], %{{.*}} : i32
-// CHECK: memref.store %[[ADD0]], %[[MEM_OWN0]][] : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: memref.store %[[ADD0]], %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
 // CHECK: } {{.*}}ssbuffer.if = 0
 
 // CHECK: scf.yield

@@ -76,6 +76,29 @@ def test_dot_partial_axes(stride, k):
 
 
 @triton.jit
+def _dot_padded_rows(a, b, out, m, rows, cols, stride, other, UNIT: tl.constexpr):
+    i = tl.arange(0, 16)
+    step = 1 if UNIT else stride
+    mask = (i[:, None] < rows) & (i[None, :] < cols)
+    lhs = tl.load(a + (i[:, None] % m) * 64 + 16 + i[None, :] * step, mask, other=other)
+    rhs = tl.load(b + i[:, None] * 16 + i[None, :])
+    tl.store(out + i[:, None] * 16 + i[None, :], tl.dot(lhs, rhs))
+
+
+@pytest.mark.parametrize("unit", [True, False])
+@pytest.mark.parametrize("rows,cols,other", [(0, 16, 2.0), (16, 0, -3.0), (5, 11, 2.0), (1, 7, -4.0)])
+def test_dot_padded_rows(unit, rows, cols, other):
+    # Multiplication by identity exposes the untouched rows and the padded
+    # suffix of a short transfer, including when no row is transferred.
+    a = (torch.arange(5 * 64) % 7 - 3).half().reshape(5, 64)
+    expected = torch.full((16, 16), other, dtype=torch.float32)
+    expected[:rows, :cols] = a[torch.arange(rows) % 5, 16:16 + cols]
+    out = torch.empty_like(expected, device="npu")
+    _dot_padded_rows[(1, )](a.npu(), torch.eye(16, dtype=torch.float16).npu(), out, 5, rows, cols, 1, other, unit)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
 def _short_row_store(out, origin, pitch, cols):
     row = tl.arange(0, 16)[:, None]
     col = tl.arange(0, 4)[None, :]

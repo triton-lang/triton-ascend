@@ -78,6 +78,57 @@ tt.func public @matrix_inner_stride(%p: !tt.ptr<f16>, %rows: tensor<16xi32>, %st
 
 // -----
 
+// When the entire row is masked, a zero-trip DMA cannot initialize the
+// Cube tile. The static row path fills a local tile in the empty branch.
+// The dynamic path must reject unit stride on an empty interval and start
+// the gather at the pad value.
+// CHECK-LABEL: tt.func public @empty_matrix_rows
+// CHECK-DAG: %[[PAD:.*]] = arith.constant dense<0.000000e+00> : tensor<16x16xf16>
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f16
+// CHECK: %[[ACTIVE:.*]] = arith.cmpi sgt, %{{.*}}, %c0 : index
+// CHECK: %[[A:.*]] = scf.if %[[ACTIVE]] -> (tensor<16x16xf16>)
+// CHECK: memref.copy {{.*}} : memref<1x?xf16
+// CHECK: } else {
+// CHECK-NEXT: %[[EMPTY:.*]] = memref.alloc() : memref<16x16xf16>
+// CHECK-NEXT: linalg.fill ins(%[[ZERO]] : f16) outs(%[[EMPTY]] : memref<16x16xf16>)
+// CHECK-NEXT: %[[FILLED:.*]] = bufferization.to_tensor %[[EMPTY]]
+// CHECK-NEXT: scf.yield %[[FILLED]] : tensor<16x16xf16>
+// CHECK: %[[UNIT:.*]] = arith.cmpi eq, %{{.*}}, %c1 : index
+// CHECK: %[[FAST:.*]] = arith.andi %[[UNIT]], %[[ACTIVE]]
+// CHECK: %[[B:.*]] = scf.if %[[FAST]] -> (tensor<16x16xf16>)
+// CHECK: memref.copy {{.*}} : memref<1x?xf16
+// CHECK: } else {
+// CHECK: scf.for {{.*}} iter_args({{.*}} = %[[PAD]])
+// CHECK: tensor.insert
+// CHECK: tt.dot %[[A]], %[[B]]
+tt.func public @empty_matrix_rows(%p: !tt.ptr<f16>, %rows: tensor<16xi32>, %stride: i32, %k: i32, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
+  %i = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %rr = tt.broadcast %r : tensor<16x1xi32> -> tensor<16x16xi32>
+  %c = tt.expand_dims %i {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %cc = tt.broadcast %c : tensor<1x16xi32> -> tensor<16x16xi32>
+  %limit = tt.splat %k : i32 -> tensor<16xi32>
+  %active = arith.cmpi slt, %i, %limit : tensor<16xi32>
+  %m = tt.expand_dims %active {axis = 0 : i32} : tensor<16xi1> -> tensor<1x16xi1>
+  %mask = tt.broadcast %m : tensor<1x16xi1> -> tensor<16x16xi1>
+  %pad = arith.constant dense<0.0> : tensor<16x16xf16>
+  %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %aoff = arith.addi %rr, %cc : tensor<16x16xi32>
+  %a = tt.addptr %base, %aoff : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %lhs = tt.load %a, %mask, %pad : tensor<16x16x!tt.ptr<f16>>
+  %step = tt.splat %stride : i32 -> tensor<16xi32>
+  %scaled = arith.muli %i, %step : tensor<16xi32>
+  %col = tt.expand_dims %scaled {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %cols = tt.broadcast %col : tensor<1x16xi32> -> tensor<16x16xi32>
+  %boff = arith.addi %rr, %cols : tensor<16x16xi32>
+  %b = tt.addptr %base, %boff : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %rhs = tt.load %b, %mask, %pad : tensor<16x16x!tt.ptr<f16>>
+  %dot = tt.dot %lhs, %rhs, %acc : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return %dot : tensor<16x16xf32>
+}
+
+// -----
+
 // A lane-dependent predicate prevents a row copy. Keep the matrix rank
 // even for individual elements, and never read an inactive lane.
 // CHECK-LABEL: tt.func public @masked_matrix

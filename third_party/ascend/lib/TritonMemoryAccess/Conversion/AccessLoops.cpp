@@ -25,6 +25,7 @@
 #include "MemoryView.h"
 #include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "Utils/Utils.h"
+#include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
@@ -33,6 +34,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Matchers.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -358,6 +360,7 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
   else if (kind == SliceKind::Matrix && !blockBounds)
     pitch = getRowPitch(access, copyAxis, run);
   Value local, deferredOther;
+  bool restoreMatrixPad = false;
   if constexpr (std::is_same_v<Op, LoadOp>) {
     local = rewriter.create<memref::AllocOp>(loc, bufType);
     Value other = adaptor.getOther();
@@ -369,8 +372,17 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
       bool partial = bounds && !blockBounds &&
                      !isConstantIntValue(bounds->dims[copyAxis],
                                          tile.getDimSize(copyAxis));
-      deferredOther =
-          initializeLoadBuffer(local, other, loc, rewriter, partial);
+      // Cube row DMA can zero-pad a short row, but it cannot supply an
+      // arbitrary pad value or initialize a row that was never copied.
+      restoreMatrixPad =
+          kind == SliceKind::Matrix && bounds && !blockBounds &&
+          (!isConstantIntValue(bounds->dims.front(), tile.getDimSize(0)) ||
+           (partial && !matchPattern(other, m_PosZeroFloat()) &&
+            !matchPattern(other, m_Zero()))) &&
+          ConverterUtils::getScalarValue(other, loc, rewriter);
+      if (!restoreMatrixPad)
+        deferredOther =
+            initializeLoadBuffer(local, other, loc, rewriter, partial);
     }
   } else if (!pitch || tile.getRank() > 2) {
     local = rewriter.create<bufferization::ToMemrefOp>(loc, bufType,
@@ -420,6 +432,15 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
   if constexpr (std::is_same_v<Op, LoadOp>) {
     Value loaded = rewriter.create<bufferization::ToTensorOp>(loc, tile, local,
                                                               true, true);
+    if (restoreMatrixPad) {
+      // Keep padding elementwise. Inserting a short slice into a filled
+      // tile can overwrite the rest of the final transfer unit.
+      Value init = rewriter.create<tensor::EmptyOp>(loc, tile, ValueRange{});
+      auto select = rewriter.create<hfusion::SelectOp>(
+          loc, ValueRange{adaptor.getMask(), loaded, adaptor.getOther()},
+          ValueRange{init});
+      return select.getResults().front();
+    }
     if (deferredOther)
       loaded = rewriter.create<arith::SelectOp>(loc, adaptor.getMask(), loaded,
                                                 deferredOther);

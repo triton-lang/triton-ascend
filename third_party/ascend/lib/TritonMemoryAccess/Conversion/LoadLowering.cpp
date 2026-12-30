@@ -850,8 +850,6 @@ FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
     return emitSlices(op, adaptor, access, {1}, width, 1, SliceKind::Matrix,
                       parallel, rw);
   };
-  if (plan == MatrixLoad::Rows)
-    return rows(run);
   auto gather = [&] { return gatherMatrix(op, adaptor, access, rw); };
   if (plan == MatrixLoad::Gather)
     return gather();
@@ -860,20 +858,62 @@ FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
   auto tile = access.tile;
   bool pitched = plan == MatrixLoad::DynamicPitch;
   int64_t width = tile.getDimSize(1);
-  const auto &axis = access.info.offsets.axes[pitched ? 0 : 1];
-  Value stride =
-      getValueOrCreateConstantIndexOp(rw, loc, remapBound(axis.stride, rw));
-  Value limit = rw.create<arith::ConstantIndexOp>(loc, pitched ? width : 1);
-  auto cmp = pitched ? arith::CmpIPredicate::sge : arith::CmpIPredicate::eq;
-  Value legal = rw.create<arith::CmpIOp>(loc, cmp, stride, limit);
-  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, legal, true);
+  Value condition;
+  if (plan != MatrixLoad::Rows) {
+    const auto &axis = access.info.offsets.axes[pitched ? 0 : 1];
+    Value stride =
+        getValueOrCreateConstantIndexOp(rw, loc, remapBound(axis.stride, rw));
+    Value limit = rw.create<arith::ConstantIndexOp>(loc, pitched ? width : 1);
+    auto cmp = pitched ? arith::CmpIPredicate::sge : arith::CmpIPredicate::eq;
+    condition = rw.create<arith::CmpIOp>(loc, cmp, stride, limit);
+  }
+  // Cube can fold a scalar fill into the row DMA. With no active rows or
+  // columns that DMA never runs. Keep the pad explicit on the empty path.
+  Value other = adaptor.getOther();
+  const auto *bounds = access.bounds();
+  Value scalarPad = bounds && other
+                        ? ConverterUtils::getScalarValue(other, loc, rw)
+                        : Value{};
+  if (scalarPad) {
+    for (OpFoldResult size : bounds->dims) {
+      if (auto extent = getConstantIntValue(size)) {
+        if (*extent <= 0)
+          return other;
+        continue;
+      }
+      Value extent =
+          getValueOrCreateConstantIndexOp(rw, loc, remapBound(size, rw));
+      Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+      Value active = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
+                                              extent, zero);
+      condition =
+          condition
+              ? rw.create<arith::AndIOp>(loc, condition, active).getResult()
+              : active;
+    }
+  }
+  if (!condition)
+    return rows(run);
+  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, condition, true);
   OpBuilder::InsertionGuard guard(rw);
   rw.setInsertionPointToStart(choice.thenBlock());
-  auto fast = pitched ? copyTile(op, adaptor, analysis, tile, rw) : rows(width);
+  auto fast = pitched ? copyTile(op, adaptor, analysis, tile, rw)
+                      : rows(plan == MatrixLoad::Rows ? run : width);
   if (failed(fast))
     return failure();
   rw.create<scf::YieldOp>(loc, *fast);
   rw.setInsertionPointToStart(choice.elseBlock());
+  if (plan == MatrixLoad::Rows) {
+    // Keep the fill in the same memory space as the row copy. Yielding
+    // the original tensor here can require an unsupported cross-core copy.
+    auto type = MemRefType::get(tile.getShape(), tile.getElementType());
+    Value buffer = rw.create<memref::AllocOp>(loc, type);
+    initializeLoadBuffer(buffer, scalarPad, loc, rw, false);
+    Value pad =
+        rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true);
+    rw.create<scf::YieldOp>(loc, pad);
+    return choice.getResult(0);
+  }
   auto fallback = pitched ? rows(width) : gather();
   if (failed(fallback))
     return failure();

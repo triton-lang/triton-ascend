@@ -47,6 +47,7 @@ __all__ = [
     "check_cmp",
     "check_total_bits",
     "lanes_for",
+    "elements_per_block",
 ]
 
 #: Total bits of one physical vector register (hivm::util::VL_BITS).
@@ -211,13 +212,18 @@ def lanes_for(elem_bits):
     return VL_BITS // elem_bits
 
 
+def elements_per_block(elem_bits):
+    """Number of elements in a 32-byte UB block."""
+    return 256 // elem_bits
+
+
 def check_vsstb_stride(stride, elem_bits, what="vsstb"):
     """Validate the positive, 32-byte-block-aligned immediate element stride."""
     if type(stride) is not int or stride <= 0:
         raise ValueError(f"{what} stride must be a positive compile-time integer")
     if elem_bits not in (8, 16, 32):
         raise ValueError(f"{what} requires 8-, 16-, or 32-bit elements")
-    block = 256 // elem_bits
+    block = elements_per_block(elem_bits)
     if stride % block or stride // block > 0xffff:
         raise ValueError(f"{what} stride must be a multiple of the 32B block size and fit 16 bits")
     return stride

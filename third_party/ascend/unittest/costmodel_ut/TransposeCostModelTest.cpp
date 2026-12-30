@@ -1077,4 +1077,503 @@ TEST(TransposeCostModelTest,
   }
 }
 
+static std::shared_ptr<mlir::ascend::TransposeProfile> testCalibration() {
+  auto p = std::make_shared<mlir::ascend::TransposeProfile>();
+  p->systemMHz = 1000;
+  return p;
+}
+TEST(TransposeCostModelTest, HostEvidenceCannotMergeAcrossReadsOrConsumers) {
+  TransposeWorkload t;
+  t.hasStaticGeometry = true;
+  t.inputShape = {32, 64};
+  t.order = {1, 0};
+  t.elementBits = 32;
+  t.logicalElements = 2048;
+  t.legacyInnermostExtent = 64;
+  t.loadOrdinal = 3;
+  t.simdCandidate = mlir::ascend::SimdHostCandidate::TransposeRead;
+  t.mixedVectorUse = true;
+  t.lastInnerExtent = t.inputShape.back();
+  EXPECT_TRUE(t.canMergeWith(t));
+  auto other = t;
+  other.loadOrdinal = 4;
+  EXPECT_FALSE(t.canMergeWith(other));
+  other = t;
+  other.simtCandidate = mlir::ascend::SimtHostCandidate::PointwiseDot;
+  EXPECT_FALSE(t.canMergeWith(other));
+  auto json = other.toJSON();
+  EXPECT_EQ(json.getString("simt_host_candidate").value_or(""),
+            "pointwise_dot");
+  EXPECT_EQ(json.getString("simd_host_candidate").value_or(""),
+            "mixed_transpose_read");
+  EXPECT_FALSE(json.getBoolean("single_use_dot_rhs").value_or(true));
+  EXPECT_FALSE(other.directSimdCubeDotRhsOnly);
+  other = t;
+  other.lastInnerExtent = 36;
+  EXPECT_FALSE(t.canMergeWith(other));
+  EXPECT_FALSE(other.fullInnerTiles());
+  auto tail = other.toJSON();
+  EXPECT_EQ(tail.getInteger("last_inner_extent").value_or(-1), 36);
+  EXPECT_EQ(tail.getString("inner_tile_status").value_or(""), "partial");
+  other = t;
+  other.groupOrdinal = 42;
+  EXPECT_FALSE(t.canMergeWith(other));
+  other = t;
+  other.groupSize = 2;
+  EXPECT_FALSE(t.canMergeWith(other));
+  other = t;
+  other.implicitRead = true;
+  EXPECT_FALSE(t.canMergeWith(other));
+  other = t;
+  other.simdCandidate = mlir::ascend::SimdHostCandidate::None;
+  EXPECT_FALSE(t.canMergeWith(other));
+}
+
+TEST(TransposeCostModelTest, ReplaceOnlyBoundReadsAndKeepOtherLoads) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%x: tensor<32x64xf32>) {
+        %a = tt.trans %x {order = array<i32: 1, 0>} : tensor<32x64xf32> -> tensor<64x32xf32>
+        return
+      }
+    }
+  )mlir",
+                                                   context, mod, part));
+  auto &st = part.stages.front();
+  st.iterationCount = 2;
+  st.costModelKind = StageCostModelKind::LoopCarriedRecurrence;
+  auto &w = st.workload;
+  w.dotOperations = 1;
+  w.loadOperations = 3;
+  w.loadBytes = 3 * 8192;
+  w.loadWarpInstructions = 3 * 64;
+  w.operationCounts["layout.transpose"][2048] = 2;
+  auto t = w.transposeWorkloads.front();
+  w.transposeWorkloads.clear();
+  t.simdCandidate = mlir::ascend::SimdHostCandidate::TransposeRead;
+  t.simtCandidate = mlir::ascend::SimtHostCandidate::PointwiseDot;
+  t.lastInnerExtent = t.inputShape.back();
+  t.mixedVectorUse = true;
+  t.groupOrdinal = 3;
+  t.groupSize = 2;
+  mlir::ascend::StageMemoryAccess a;
+  a.shape = t.inputShape;
+  a.elementBits = 32;
+  a.isFloatElement = true;
+  a.strides = {4096, 1};
+  w.memoryAccesses.push_back(a);
+  for (int i : {3, 4}) {
+    a.transposeSourceOrdinal = t.loadOrdinal = i;
+    w.transposeWorkloads.push_back(t);
+    w.memoryAccesses.push_back(a);
+  }
+  auto hw = makeTransposeProfile();
+  hw.baseSimtWarpCount = 4;
+  hw.cvAivSubblocks = 2;
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  p->alignmentBytes = 128;
+  p->groupBaseNs = 369;
+  p->groupElementNs = 1. / 32;
+  p->descriptorNs = 160;
+  p->groupSplitNs = 43;
+  p->minSlice = 16;
+  p->maxSlice = 32;
+  p->maxReads = 4;
+  auto check = [&](bool dma, unsigned views) {
+    auto res = StageCostEvaluator().evaluate(part, hw);
+    ASSERT_TRUE(bool(res)) << llvm::toString(res.takeError());
+    for (auto mode : {StageMode::SIMD, StageMode::SIMT}) {
+      auto *path = findImpl(*res, mode);
+      ASSERT_NE(path, nullptr);
+      const auto &r = path->resources;
+      bool vector = mode == StageMode::SIMD;
+      ASSERT_EQ(r.transposeHosts.size(), vector ? unsigned(dma) : views);
+      if (vector && dma) {
+        EXPECT_EQ(r.transposeHosts.front().ordinals,
+                  (std::vector<int64_t>{3, 4}));
+        EXPECT_DOUBLE_EQ(r.transposeHosts.front().serviceNs, 401);
+        EXPECT_GT(r.load, 401);
+      }
+      EXPECT_EQ(r.transpose == 0, vector ? dma : views == 2);
+    }
+    EXPECT_EQ(w.memoryAccesses.size(), 3u);
+    EXPECT_EQ(w.loadBytes, 3 * 8192);
+  };
+  check(false, 0);
+  p->hosts = true;
+  check(true, 2);
+  w.memoryAccesses.back().transposeSourceOrdinal = 3;
+  check(false, 0);
+  w.memoryAccesses.back().transposeSourceOrdinal = 4;
+  auto &y = w.transposeWorkloads.back();
+  y.simtCandidate = mlir::ascend::SimtHostCandidate::None;
+  check(true, 1);
+  y.lastInnerExtent = 36;
+  check(false, 0);
+  y.lastInnerExtent = 0;
+  check(false, 0);
+  y.lastInnerExtent = 64;
+  y.groupSize = 3;
+  check(false, 0); // a descriptor in another stage
+  y.groupSize = 2;
+  y.groupOrdinal = -1;
+  check(false, 0); // an intervening wait
+  y.groupOrdinal = 3;
+  y.mixedVectorUse = false;
+  check(false, 0);
+  y.mixedVectorUse = true;
+  w.memoryAccesses[1].strides[0] = 4032;
+  check(true, 1);
+  w.memoryAccesses[1].strides[0] = 4033;
+  check(false, 0); // do not mix pitch regimes within one service
+}
+
+static void makeCvReadStage(mlir::MLIRContext &context,
+                            mlir::OwningOpRef<mlir::ModuleOp> &mod,
+                            StagePartition &part) {
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%x: tensor<32x64xf32>) {
+        %a = tt.trans %x {order = array<i32: 1, 0>} : tensor<32x64xf32> -> tensor<64x32xf32>
+        return
+      }
+    }
+  )mlir",
+                                                   context, mod, part));
+  auto &s = part.stages.front();
+  s.localSimtMaterializable = false;
+  s.iterationCount = 1;
+  auto &w = s.workload;
+  w.loadOperations = 1;
+  w.loadBytes = 8192;
+  w.loadWarpInstructions = 64;
+  auto &t = w.transposeWorkloads.front();
+  t.simdCandidate = mlir::ascend::SimdHostCandidate::TransposeRead;
+  t.simtCandidate = mlir::ascend::SimtHostCandidate::PointwiseDot;
+  t.lastInnerExtent = 64;
+  t.mixedVectorUse = true;
+  t.loadOrdinal = t.groupOrdinal = 3;
+  t.groupSize = 1;
+  mlir::ascend::StageMemoryAccess a;
+  a.transposeSourceOrdinal = 3;
+  a.shape = t.inputShape;
+  a.elementBits = 32;
+  a.isFloatElement = true;
+  a.strides = {4096, 1};
+  w.memoryAccesses.push_back(a);
+}
+
+TEST(TransposeCostModelTest, AViewRequiresAnActualServiceOnlyForFusedReads) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(makeCvReadStage(context, mod, part));
+  auto &stage = part.stages.front();
+  auto &w = stage.workload;
+  auto &t = w.transposeWorkloads.front();
+  auto hw = makeTransposeProfile();
+  hw.cvAivSubblocks = 2;
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  p->hosts = true;
+  p->alignmentBytes = 128;
+  p->minSlice = 16;
+  p->maxSlice = 32;
+  p->maxReads = 4;
+  auto &one = p->single;
+  one.maxSlice = 64;
+  one.base = 188;
+  one.element = .078125;
+  one.firstFloor = 294;
+  one.firstElement = .04;
+  one.crossSetup = 75;
+  one.crossRow = 2;
+  auto check = [&](double service, bool view) {
+    auto table = StageCostEvaluator().evaluate(part, hw);
+    ASSERT_TRUE(bool(table)) << llvm::toString(table.takeError());
+    auto *simd = findImpl(*table, StageMode::SIMD);
+    auto *simt = findImpl(*table, StageMode::SIMT);
+    ASSERT_TRUE(simd && simt);
+    ASSERT_EQ(simd->resources.transposeHosts.size(), service > 0 ? 1u : 0u);
+    if (service > 0)
+      EXPECT_NEAR(simd->resources.transposeHosts.front().serviceNs, service,
+                  1e-7);
+    EXPECT_EQ(simt->resources.transposeHosts.size(), view ? 1u : 0u);
+    EXPECT_EQ(simt->resources.transpose == 0, view);
+    EXPECT_EQ(simd->resources.transpose == 0, service > 0);
+  };
+  check(0, false);
+  t.groupSize = 5;
+  check(0, false);
+  t.groupSize = 1;
+  t.mixedVectorUse = false;
+  check(0, true); // A non-fused SIMD path need not own a read.
+  t.mixedVectorUse = true;
+  one.domains = {"small.aligned.float"};
+  check(334.96, true);
+  stage.iterationCount = 2;
+  check(301.48, true);
+  t.simtCandidate = mlir::ascend::SimtHostCandidate::None;
+  check(301.48, false); // Keep the real SIMT exchange.
+  t.simtCandidate = mlir::ascend::SimtHostCandidate::PointwiseDot;
+  w.memoryAccesses.back().strides[0] = 4112;
+  check(0, false);
+  one.domains.push_back("small.split.float");
+  check(375, true); // 16 rows cross a line.
+  w.memoryAccesses.back().strides[0] = 4113;
+  check(0, false);
+  t.lastInnerExtent = 36;
+  check(0, false);
+}
+
+TEST(TransposeCostModelTest, WideReadNeedsOnePitchAndAnAdmittedService) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(makeCvReadStage(context, mod, part));
+  auto &w = part.stages.front().workload;
+  auto hw = makeTransposeProfile();
+  hw.cvAivSubblocks = 2;
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  p->hosts = true;
+  p->alignmentBytes = 128;
+  p->minSlice = 16;
+  p->maxSlice = 32;
+  p->maxReads = 4;
+  auto &v = p->wideRead;
+  v.maxSlice = 64;
+  v.pageBytes = 4096;
+  v.base = 100;
+  v.row = 1;
+  v.element = .125;
+  v.wide = 8;
+  v.descriptor = 12;
+  v.stream = .25;
+  v.oddScale = .9;
+  v.pageScale = .8;
+  v.splitScale = .95;
+
+  auto &a = w.memoryAccesses.front();
+  auto &t = w.transposeWorkloads.front();
+  t.inputShape = a.shape = {32, 128};
+  t.logicalElements = 4096;
+  t.lastInnerExtent = 128;
+  w.loadBytes = 16384;
+  w.loadWarpInstructions = 128;
+  w.operationCounts["layout.transpose"].clear();
+  w.operationCounts["layout.transpose"][4096] = 1;
+  auto check = [&](double expected) {
+    auto table = StageCostEvaluator().evaluate(part, hw);
+    ASSERT_TRUE(bool(table)) << llvm::toString(table.takeError());
+    auto *simd = findImpl(*table, StageMode::SIMD);
+    auto *simt = findImpl(*table, StageMode::SIMT);
+    ASSERT_TRUE(simd && simt);
+    auto &services = simd->resources.transposeHosts;
+    ASSERT_EQ(services.size(), expected > 0 ? 1u : 0u);
+    EXPECT_EQ(simt->resources.transposeHosts.size(),
+              expected > 0 ? w.transposeWorkloads.size() : 0u);
+    if (expected > 0) {
+      EXPECT_EQ(services.front().ordinals.size(), w.transposeWorkloads.size());
+      EXPECT_NEAR(services.front().serviceNs, expected, 1e-6);
+    }
+  };
+  check(0);
+  v.domains = {"single.page.float"};
+  check(396 * .8);
+  a.strides[0] = 1056;
+  check(0);
+  v.domains.push_back("single.odd.float");
+  check(396 * .9);
+  a.strides[0] = 1040;
+  t.groupSize = 2;
+  w.loadBytes *= 2;
+  w.loadWarpInstructions *= 2;
+  w.loadOperations = 2;
+  w.operationCounts["layout.transpose"][4096] = 2;
+  w.memoryAccesses.push_back(a);
+  w.transposeWorkloads.push_back(t);
+  w.memoryAccesses.back().transposeSourceOrdinal = 4;
+  w.transposeWorkloads.back().loadOrdinal = 4;
+  check(0);
+  v.domains.push_back("group.split.float");
+  check((396 + 524) * .95);
+  // Matching line phase alone cannot establish a shared stream.
+  w.memoryAccesses.back().strides[0] = 1072;
+  check(0);
+  w.memoryAccesses.front().strides[0] = 1073;
+  w.memoryAccesses.back().strides[0] = 1073;
+  check(0);
+}
+
+TEST(TransposeCostModelTest, SplitCompletionRequiresSimdForEveryMember) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(makeCvReadStage(context, mod, part));
+  part.stages.front().workload.transposeWorkloads.front().groupSize = 2;
+  auto second = part.stages.front();
+  second.id = "trailing_read";
+  second.workload.transposeWorkloads.front().loadOrdinal = 4;
+  second.workload.memoryAccesses.back().transposeSourceOrdinal = 4;
+  part.stages.push_back(std::move(second));
+  auto hw = makeTransposeProfile();
+  hw.cvAivSubblocks = 2;
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  p->hosts = true;
+  p->alignmentBytes = 128;
+  p->minSlice = 16;
+  p->maxSlice = 32;
+  p->maxReads = 4;
+  p->groupBaseNs = 430;
+  p->groupElementNs = .06;
+  p->descriptorNs = 165;
+  p->groupSplitNs = 43;
+  auto check = [&](bool joined) {
+    auto table = StageCostEvaluator().evaluate(part, hw);
+    ASSERT_TRUE(bool(table)) << llvm::toString(table.takeError());
+    for (unsigned index : {0u, 1u}) {
+      const auto &s = part.stages[index];
+      for (auto mode : {StageMode::SIMD, StageMode::SIMT}) {
+        auto *impl = findImpl(*table, mode, s.id);
+        ASSERT_NE(impl, nullptr);
+        auto &r = impl->resources;
+        ASSERT_EQ(r.transposeHosts.size(), joined ? 1u : 0u);
+        if (joined && mode == StageMode::SIMD)
+          EXPECT_NEAR(r.transposeHosts.front().serviceNs, index ? 491.44 : 0.,
+                      1e-7);
+        EXPECT_EQ(r.transpose == 0, joined);
+      }
+    }
+  };
+  check(true);
+  for (unsigned index : {0u, 1u}) {
+    auto &member = part.stages[index];
+    member.localSimtMaterializable = true;
+    member.localSimtFactors = {1};
+    check(false);
+    member.localSimtMaterializable = false;
+    member.localSimtFactors.clear();
+  }
+}
+
+TEST(TransposeCostModelTest, InversePermutationRequiresAnExclusiveEdge) {
+  for (bool shared : {false, true}) {
+    std::string code = R"mlir(
+      module {
+        func.func @kernel(%x: tensor<16x32xf32>) {
+          %a = tt.trans %x {order = array<i32: 1, 0>} : tensor<16x32xf32> -> tensor<32x16xf32>
+          %b = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x16xf32> -> tensor<16x32xf32>
+          return
+        }
+      }
+    )mlir";
+    if (shared)
+      code.insert(code.find("return"),
+                  "%extra = arith.addf %a, %a : tensor<32x16xf32>\n");
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(code, context, mod, part));
+    double count = 0;
+    for (const auto &stage : part.stages)
+      for (const auto &t : stage.workload.transposeWorkloads)
+        count += t.count;
+    EXPECT_EQ(count, shared ? 2 : 0);
+  }
+}
+
+TEST(TransposeCostModelTest, DualFixpipeChargesHostAndKeepsSimtExchange) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%x: tensor<32x64xf32>) {
+        %a = tt.trans %x {order = array<i32: 1, 0>} : tensor<32x64xf32> -> tensor<64x32xf32>
+        return
+      }
+    }
+    )mlir",
+                                                   context, mod, part));
+  auto &t = part.stages.front().workload.transposeWorkloads.front();
+  t.simdCandidate = mlir::ascend::SimdHostCandidate::FixpipeUB;
+  auto hw = makeTransposeProfile();
+  hw.cvAivSubblocks = 2;
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  p->hosts = true;
+  p->alignmentBytes = 128;
+  p->ubSetupNs = 25;
+  p->ubWideNs = 8;
+  p->ubElementNs = 1. / 128;
+  auto res = StageCostEvaluator().evaluate(part, hw);
+  ASSERT_TRUE(bool(res)) << llvm::toString(res.takeError());
+  auto *a = findImpl(*res, StageMode::SIMD);
+  auto *b = findImpl(*res, StageMode::SIMT);
+  ASSERT_TRUE(a && b);
+  EXPECT_EQ(a->resources.transpose, 0);
+  ASSERT_EQ(a->resources.transposeHosts.size(), 1u);
+  EXPECT_DOUBLE_EQ(a->resources.transposeHosts.front().serviceNs, 41);
+  EXPECT_GE(a->resources.operationCompletion, 41);
+  EXPECT_GT(b->resources.transpose, 0);
+  EXPECT_TRUE(b->resources.transposeHosts.empty());
+}
+
+TEST(TransposeCostModelTest, ReadCandidateFollowsPointwiseUseToDot) {
+  const char *ir = R"mlir(
+    module {
+      func.func @kernel(%ptr: !tt.ptr<bf16>, %scale: bf16,
+                        %lhs: tensor<16x32xbf16>, %acc: tensor<16x16xf32>,
+                        %peer: tensor<32x16xbf16>) {
+        %i = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+        %j = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %s = arith.constant dense<2048> : tensor<16xi32>
+        %r = arith.muli %i, %s : tensor<16xi32>
+        %x = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %y = tt.expand_dims %j {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %bx = tt.broadcast %x : tensor<16x1xi32> -> tensor<16x32xi32>
+        %by = tt.broadcast %y : tensor<1x32xi32> -> tensor<16x32xi32>
+        %offset = arith.addi %bx, %by : tensor<16x32xi32>
+        %base = tt.splat %ptr : !tt.ptr<bf16> -> tensor<16x32x!tt.ptr<bf16>>
+        %p = tt.addptr %base, %offset : tensor<16x32x!tt.ptr<bf16>>, tensor<16x32xi32>
+        %a = tt.load %p : tensor<16x32x!tt.ptr<bf16>>
+        %t = tt.trans %a {order = array<i32: 1, 0>} : tensor<16x32xbf16> -> tensor<32x16xbf16>
+        %b = tt.splat %scale : bf16 -> tensor<32x16xbf16>
+        %rhs = arith.mulf %t, %b : tensor<32x16xbf16>
+        %dot = tt.dot %lhs, %rhs, %acc : tensor<16x32xbf16> * tensor<32x16xbf16> -> tensor<16x16xf32>
+        return
+      }
+    }
+  )mlir";
+  for (bool conflict : {false, true}) {
+    std::string text(ir);
+    if (conflict)
+      text.replace(text.find("%t, %b :"), 6, "%t, %peer");
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(
+        partitionWithLocalSimtLoop(text, context, mod, false, part));
+    unsigned transposes = 0;
+    for (const auto &st : part.stages) {
+      for (const auto &t : st.workload.transposeWorkloads) {
+        ++transposes;
+        EXPECT_EQ(t.simdCandidate,
+                  mlir::ascend::SimdHostCandidate::TransposeRead);
+        EXPECT_TRUE(t.soleDotRhs);
+        EXPECT_EQ(t.simtCandidate,
+                  conflict ? mlir::ascend::SimtHostCandidate::None
+                           : mlir::ascend::SimtHostCandidate::PointwiseDot);
+      }
+    }
+    EXPECT_EQ(transposes, 1u);
+  }
+}
+
 } // namespace

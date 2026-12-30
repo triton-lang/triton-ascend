@@ -1102,6 +1102,518 @@ static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
   return true;
 }
 
+static Operation *producer(Value v, StringRef name) {
+  Operation *op = v ? v.getDefiningOp() : nullptr;
+  return op && op->getName().getStringRef() == name ? op : nullptr;
+}
+
+static Value inputOf(Value v, StringRef name, unsigned i = 0) {
+  Operation *op = producer(v, name);
+  return op && i < op->getNumOperands() ? op->getOperand(i) : Value();
+}
+
+static Operation *onlyUser(Value v, StringRef name) {
+  if (!v || !v.hasOneUse())
+    return nullptr;
+  Operation *op = *v.getUsers().begin();
+  return op->getName().getStringRef() == name ? op : nullptr;
+}
+static Value expandedAxis(Value v, int64_t axis) {
+  auto *op = producer(v, "tt.expand_dims");
+  if (!op)
+    return {};
+  auto a = op->getAttrOfType<IntegerAttr>("axis");
+  return a && a.getInt() == axis ? op->getOperand(0) : Value();
+}
+static bool isPlainCubeBody(Operation *trans, Operation *dot,
+                            Operation *store) {
+  Block *body = trans->getBlock();
+  auto loop = trans->getOperand(0).getDefiningOp<scf::ForOp>();
+  if ((loop ? loop->getBlock() != body || loop.getBody() != dot->getBlock()
+            : dot->getBlock() != body) ||
+      store->getBlock() != body)
+    return false;
+  Operation *parent = body->getParentOp();
+  if (isa<scf::ForOp>(parent) && parent->hasAttr("ta.auto_blockify_v1.loop"))
+    parent = parent->getParentOp();
+  if (!isa<FunctionOpInterface>(parent))
+    return false;
+
+  SmallVector<Block *> blocks{body};
+  if (loop)
+    blocks.push_back(loop.getBody());
+  for (auto *block : blocks)
+    for (Operation &op : *block) {
+      if ((loop && &op == loop.getOperation()) || &op == trans || &op == dot ||
+          &op == store || op.hasTrait<OpTrait::IsTerminator>())
+        continue;
+      llvm::StringRef name = op.getName().getStringRef();
+      if (name == "tt.trans" && op.getNumResults() == 1 &&
+          llvm::all_of(op.getResult(0).getUsers(),
+                       [&](Operation *user) { return user == dot; }))
+        continue;
+      if (name == "tt.load" && op.getNumOperands() == 1)
+        continue;
+      if (!llvm::StringSwitch<bool>(name)
+               .Cases("tt.get_program_id", "tt.get_num_programs", true)
+               .Cases("tt.make_range", "tt.expand_dims", "tt.broadcast", true)
+               .Cases("tt.addptr", "tt.splat", "arith.constant", true)
+               .Cases("arith.addi", "arith.muli", "arith.divui", true)
+               .Cases("arith.remui", "arith.minui", "arith.ceildivui", true)
+               .Default(false))
+        return false;
+    }
+  return true;
+}
+
+static bool isDirectFixpipeStore(Operation *trans, RankedTensorType input) {
+  // Measured FP32 output tiles, aligned on both axes. Casts, tails and
+  // non-contiguous or indirect destinations retain independent pricing.
+  if (!input.getElementType().isF32() || input.getEncoding() ||
+      trans->getNumOperands() != 1 || input.getNumElements() > 8192 ||
+      !llvm::all_of(input.getShape(), [](int64_t extent) {
+        return extent >= 32 && extent <= 128 && extent % 32 == 0;
+      }))
+    return false;
+  Value value = trans->getOperand(0);
+  auto loop = value.getDefiningOp<scf::ForOp>();
+  Operation *dot = value.getDefiningOp();
+  if (!loop)
+    return false;
+  if (loop) {
+    if (loop.getNumResults() != 1 || !loop.getRegionIterArgs()[0].hasOneUse())
+      return false;
+    Value yielded = loop.getBody()->getTerminator()->getOperand(0);
+    dot = producer(yielded, "tt.dot");
+    if (!dot || !yielded.hasOneUse() ||
+        dot->getOperand(2) != loop.getRegionIterArgs()[0])
+      return false;
+  }
+  Value output = trans->getResult(0);
+  if (!dot || dot->getName().getStringRef() != "tt.dot" ||
+      dot->getNumOperands() != 3 || !value.hasOneUse() || !output.hasOneUse())
+    return false;
+  auto a = dyn_cast<RankedTensorType>(dot->getOperand(0).getType());
+  auto b = dyn_cast<RankedTensorType>(dot->getOperand(1).getType());
+  if (!a || !b || !a.hasStaticShape() || !b.hasStaticShape() ||
+      a.getRank() != 2 || b.getRank() != 2 || a.getEncoding() ||
+      b.getEncoding() || a.getElementType() != b.getElementType() ||
+      (!a.getElementType().isF16() && !a.getElementType().isBF16()))
+    return false;
+  auto init = (loop ? loop.getInitArgs()[0] : dot->getOperand(2))
+                  .getDefiningOp<arith::ConstantOp>();
+  if (!init)
+    return false;
+  auto values = dyn_cast<DenseFPElementsAttr>(init.getValue());
+  if (!values || !values.isSplat() ||
+      !values.getSplatValue<APFloat>().isPosZero())
+    return false;
+
+  Operation *store = *output.getUsers().begin();
+  if (store->getName().getStringRef() != "tt.store" ||
+      store->getNumOperands() != 2 || store->getOperand(1) != output ||
+      !isPlainCubeBody(trans, dot, store))
+    return false;
+  Value ptr = store->getOperand(0);
+  auto pointers = dyn_cast<RankedTensorType>(ptr.getType());
+  if (!pointers || pointers.getEncoding())
+    return false;
+  auto element = dyn_cast<triton::PointerType>(pointers.getElementType());
+  if (!element || element.getAddressSpace() != 1)
+    return false;
+  auto access = describeMemoryAccess(store, ptr, output.getType(), true);
+  return access.isFlatContiguous() && !access.addressDependsOnLoadedIndex &&
+         !access.addressHasNonAffineTensorComputation &&
+         !access.addressHasTensorControlFlowSelection;
+}
+// A transpose survives as a view up to the first consumer which requires a
+// different layout. A rank-one broadcast is flexible. An unrelated matrix,
+// a loop-carried value or a second consumer is a separate layout constraint.
+// Return the scalar offset in range(0, extent) + splat(offset).
+static Value tileStart(Value indices, int64_t extent) {
+  auto *add = producer(indices, "arith.addi");
+  if (!add)
+    return {};
+  for (unsigned i : {0u, 1u}) {
+    auto *range = producer(add->getOperand(i), "tt.make_range");
+    if (!range)
+      continue;
+    auto start = range->getAttrOfType<IntegerAttr>("start");
+    auto end = range->getAttrOfType<IntegerAttr>("end");
+    if (start && end && start.getInt() == 0 && end.getInt() == extent)
+      return inputOf(add->getOperand(1 - i), "tt.splat");
+  }
+  return {};
+}
+
+// A multiple of K alone does not establish a full tile. Require the
+// actual induction variable, a zero-based unit-step loop and no offset.
+static int64_t lastInnerExtent(Operation *load, Operation *cmp, int64_t k,
+                               int64_t bound) {
+  auto loop = dyn_cast_or_null<scf::ForOp>(load->getParentOp());
+  // An unrolled range(0, K) < c can prove a short read by itself.
+  if (auto *range = producer(cmp->getOperand(0), "tt.make_range")) {
+    auto start = range->getAttrOfType<IntegerAttr>("start");
+    auto end = range->getAttrOfType<IntegerAttr>("end");
+    return start && end && start.getInt() == 0 && end.getInt() == k && bound > 0
+               ? std::min(bound, k)
+               : 0;
+  }
+  auto *mul = producer(tileStart(cmp->getOperand(0), k), "arith.muli");
+  if (!loop || !mul || k <= 0 || bound <= 0 ||
+      getConstantInteger(loop.getLowerBound()) != 0 ||
+      getConstantInteger(loop.getStep()) != 1 ||
+      getConstantInteger(loop.getUpperBound()) != 1 + (bound - 1) / k ||
+      mul->getOperand(0) != loop.getInductionVar() ||
+      getConstantInteger(mul->getOperand(1)) != k)
+    return 0;
+  // The generated index covers the padded tile even when the load is
+  // masked. Reject a signed overflow before interpreting the predicate.
+  auto ty = dyn_cast<IntegerType>(mul->getResult(0).getType());
+  if (!ty || ty.getWidth() > 64 ||
+      (bound - 1) / k * k >
+          APInt::getSignedMaxValue(ty.getWidth()).getSExtValue() - (k - 1))
+    return 0;
+  return 1 + (bound - 1) % k;
+}
+
+// Collect strict bounds implied by incoming edges. Stop at joins: a
+// comparison on just one predecessor is not a proof for this load.
+static bool fullRowTile(Operation *load, Operation *cmp, int64_t n) {
+  Value limit = inputOf(cmp->getOperand(1), "tt.splat");
+  Value start = tileStart(cmp->getOperand(0), n);
+  if (!start || !limit)
+    return false;
+  using Relation = std::pair<Value, Value>;
+  SmallVector<Relation> less;
+  llvm::SmallPtrSet<Block *, 8> seen;
+  for (Block *b = load->getBlock(); b && seen.insert(b).second;) {
+    Block *pred = b->getSinglePredecessor();
+    if (!pred) {
+      if (!b->hasNoPredecessors() || !isa<scf::ForOp>(b->getParentOp()))
+        break;
+      b = b->getParentOp()->getBlock();
+      continue;
+    }
+    Operation *br = pred->getTerminator();
+    if (br->getName().getStringRef() == "cf.cond_br" &&
+        br->getSuccessor(0) != br->getSuccessor(1)) {
+      auto test = br->getOperand(0).getDefiningOp<arith::CmpIOp>();
+      if (test) {
+        bool yes = br->getSuccessor(0) == b;
+        using P = arith::CmpIPredicate;
+        P p = test.getPredicate();
+        if (p == (yes ? P::slt : P::sge))
+          less.emplace_back(test.getLhs(), test.getRhs());
+        if (p == (yes ? P::sgt : P::sle))
+          less.emplace_back(test.getRhs(), test.getLhs());
+      }
+    }
+    b = pred;
+  }
+  auto unextend = [](Value v) {
+    Value x = inputOf(v, "arith.extsi");
+    return x ? x : v;
+  };
+  // Canonical index round trips in the pointer and mask expressions.
+  if (auto x = inputOf(start, "arith.trunci"))
+    start = x;
+  else if (auto x =
+               inputOf(inputOf(start, "arith.index_cast"), "arith.index_cast"))
+    start = x;
+  // For valid non-wrapping buffer indices i<j and base+j*n<end
+  // imply base+i*n+[0,n) is in range.
+  auto tile = [&](Value v) -> Relation {
+    if (auto *sum = producer(v, "arith.addi"))
+      for (unsigned i : {0u, 1u})
+        if (auto *mul = producer(unextend(sum->getOperand(i)), "arith.muli"))
+          for (unsigned j : {0u, 1u})
+            if (getConstantInteger(mul->getOperand(j)) == n)
+              return {sum->getOperand(1 - i), mul->getOperand(1 - j)};
+    return {};
+  };
+  auto [base, index] = tile(start);
+  if (!base)
+    return false;
+  for (auto [lhs, rhs] : less) {
+    if (unextend(rhs) != limit)
+      continue;
+    auto [other, next] = tile(lhs);
+    if (base == other && llvm::is_contained(less, Relation{index, next}))
+      return true;
+  }
+  return false;
+}
+
+static bool fullMask(Value mask, Operation *load, RankedTensorType input,
+                     int64_t &inner) {
+  if (auto *both = producer(mask, "arith.andi")) {
+    bool x = fullMask(both->getOperand(0), load, input, inner);
+    bool y = fullMask(both->getOperand(1), load, input, inner);
+    return x && y;
+  }
+  if (auto c = mask.getDefiningOp<arith::ConstantOp>()) {
+    auto splat = dyn_cast<DenseIntElementsAttr>(c.getValue());
+    return splat && splat.isSplat() && splat.getSplatValue<APInt>().isOne();
+  }
+  Value expanded = inputOf(mask, "tt.broadcast");
+  if (!expanded)
+    expanded = mask;
+  for (unsigned i : {0u, 1u}) {
+    auto *op = producer(expandedAxis(expanded, 1 - i), "arith.cmpi");
+    if (!op ||
+        cast<arith::CmpIOp>(op).getPredicate() != arith::CmpIPredicate::slt)
+      continue;
+    int64_t width = input.getDimSize(i);
+    if (auto *c = producer(op->getOperand(1), "arith.constant")) {
+      auto attr = c->getAttrOfType<DenseIntElementsAttr>("value");
+      if (!attr || !attr.isSplat() ||
+          attr.getElementType().getIntOrFloatBitWidth() > 64)
+        return false;
+      int64_t extent = lastInnerExtent(
+          load, op, width, attr.getSplatValue<APInt>().getSExtValue());
+      if (i == 1)
+        inner = std::min(inner, extent);
+      return extent == width;
+    }
+    return fullRowTile(load, op, width);
+  }
+  return false;
+}
+
+static bool pointwise(Operation *op) {
+  return op && op->getNumResults() == 1 && !op->getNumRegions() &&
+         op->hasTrait<OpTrait::Elementwise>();
+}
+
+// The view itself has no SIMT instructions. All its downstream users
+// and the other inputs of each operation must accept the same layout.
+static bool flexibleInput(Value v, Operation *root,
+                          llvm::DenseSet<Value> &seen) {
+  if (!seen.insert(v).second)
+    return true;
+  if (producer(v, "tt.splat"))
+    return true;
+  if (auto c = v.getDefiningOp<arith::ConstantOp>()) {
+    auto a = dyn_cast<DenseElementsAttr>(c.getValue());
+    return a && a.isSplat();
+  }
+  if (Value axis = inputOf(v, "tt.broadcast")) {
+    auto ty = dyn_cast<RankedTensorType>(axis.getType());
+    return ty && ty.getRank() == 2 &&
+           (ty.getDimSize(0) == 1 || ty.getDimSize(1) == 1);
+  }
+  auto *op = v.getDefiningOp();
+  if (!op || op->getBlock() != root->getBlock())
+    return false;
+  if (op == root)
+    return true;
+  if (producer(v, "tt.trans"))
+    return v.hasOneUse() && op->getOperand(0).hasOneUse() &&
+           producer(op->getOperand(0), "tt.load") &&
+           op->getAttr("order") == root->getAttr("order") &&
+           cast<RankedTensorType>(op->getOperand(0).getType()).getShape() ==
+               cast<RankedTensorType>(root->getOperand(0).getType()).getShape();
+  return pointwise(op) && v.hasOneUse() &&
+         llvm::all_of(op->getOperands(),
+                      [&](Value in) { return flexibleInput(in, root, seen); });
+}
+
+static bool layoutFlowsToDot(Value v, Operation *root,
+                             llvm::DenseSet<Value> &seen) {
+  if (v.use_empty())
+    return false;
+  if (!seen.insert(v).second)
+    return true;
+  for (auto &edge : v.getUses()) {
+    auto *op = edge.getOwner();
+    if (op->getBlock() != root->getBlock())
+      return false;
+    if (op->getName().getStringRef() == "tt.dot") {
+      if (edge.getOperandNumber() > 1 || v == root->getResult(0))
+        return false;
+      continue;
+    }
+    if (!pointwise(op))
+      return false;
+    llvm::DenseSet<Value> peers;
+    for (auto input : op->getOperands())
+      if (input != v && !flexibleInput(input, root, peers))
+        return false;
+    if (!layoutFlowsToDot(op->getResult(0), root, seen))
+      return false;
+  }
+  return true;
+}
+
+// The deferred vectorization pipeline needs both a Cube and a vector
+// region. A plain AIV store is not evidence for this pipeline. A reused
+// pointwise value may feed several dots, but must not escape to another
+// consumer layout or a synchronization region.
+static Value vectorInput(Value v, bool &rhs) {
+  Block *block = v.getParentBlock();
+  Value start = v;
+  while (v.hasOneUse() && pointwise(*v.getUsers().begin())) {
+    auto *op = *v.getUsers().begin();
+    if (op->getBlock() != block)
+      return {};
+    v = op->getResult(0);
+  }
+  if (v == start || v.use_empty())
+    return {};
+  if (auto *store = onlyUser(v, "tt.store")) {
+    if (store->getBlock() != block || store->getNumOperands() != 2 ||
+        store->getOperand(1) != v || !llvm::any_of(*block, [](Operation &op) {
+          return op.getName().getStringRef() == "tt.dot";
+        }))
+      return {};
+  } else {
+    for (auto &edge : v.getUses()) {
+      auto *op = edge.getOwner();
+      if (op->getBlock() != block || op->getName().getStringRef() != "tt.dot" ||
+          edge.getOperandNumber() >= 2)
+        return {};
+      rhs = v.hasOneUse() && edge.getOperandNumber() == 1;
+    }
+  }
+  return v;
+}
+
+static bool uninterrupted(Operation *load, Value end) {
+  if (load->getBlock() != end.getParentBlock())
+    return false;
+  for (auto *op = load->getNextNode(); op; op = op->getNextNode()) {
+    if (op == end.getDefiningOp())
+      return true;
+    auto name = op->getName().getStringRef();
+    if (op->getNumRegions() || name.contains("wait") ||
+        name.contains("barrier") || name.contains("sync") ||
+        name.contains("fence") || name.contains("atomic") ||
+        name == "tt.store" || name == "tt.dot" ||
+        name == "tt.inline_asm_elementwise" || name == "tt.call")
+      return false;
+  }
+  return false;
+}
+
+static bool vectorEpilogue(Value v) {
+  auto ty = cast<RankedTensorType>(v.getType());
+  Block *block = v.getParentBlock();
+  bool work = false;
+  while (v.hasOneUse()) {
+    auto *op = *v.getUsers().begin();
+    if (op->getBlock() != block)
+      return false;
+    if (op->getName().getStringRef() == "tt.store")
+      return work && op->getNumOperands() == 2 && op->getOperand(1) == v;
+    if (!pointwise(op) || op->getResult(0).getType() != ty)
+      return false;
+    work = true;
+    v = op->getResult(0);
+  }
+  return false;
+}
+
+static void describeHostCandidates(Operation *trans, RankedTensorType input,
+                                   const StageMemoryPatternAnalysis *patterns,
+                                   TransposeWorkload &t) {
+  if (input.getRank() != 2 || input.getEncoding() ||
+      !(input.getElementType().isF32() || input.getElementType().isF16() ||
+        input.getElementType().isBF16()) ||
+      t.order != std::vector<int32_t>{1, 0} ||
+      !trans->getOperand(0).hasOneUse())
+    return;
+  Value source = trans->getOperand(0), result = trans->getResult(0);
+  if (auto *dot = producer(source, "tt.dot")) {
+    if (!input.getElementType().isF32() ||
+        dot->getBlock() != trans->getBlock() || !vectorEpilogue(result))
+      return;
+    auto init = dot->getOperand(2).getDefiningOp<arith::ConstantOp>();
+    auto acc = init ? dyn_cast<DenseFPElementsAttr>(init.getValue())
+                    : DenseFPElementsAttr();
+    auto elem =
+        cast<RankedTensorType>(dot->getOperand(0).getType()).getElementType();
+    if (acc && acc.isSplat() && acc.getSplatValue<APFloat>().isPosZero() &&
+        (elem.isF16() || elem.isBF16()))
+      t.simdCandidate = SimdHostCandidate::FixpipeUB;
+    return;
+  }
+  auto *load = producer(source, "tt.load");
+  if (!load || load->getBlock() != trans->getBlock() || !patterns)
+    return;
+  const auto *facts = patterns->lookupSummary(load);
+  if (!facts || facts->ttirLoadOrdinal < 0)
+    return;
+  t.loadOrdinal = facts->ttirLoadOrdinal;
+  t.implicitRead = trans->hasAttr("implicit_load_permute") &&
+                   load->hasAttr("ImplicitPermuteHandled");
+  int64_t inner = input.getDimSize(1);
+  if (load->getNumOperands() != 1 &&
+      ((load->getNumOperands() == 3 && !isZeroConstant(load->getOperand(2))) ||
+       !fullMask(load->getOperand(1), load, input, inner))) {
+    if (inner < input.getDimSize(1))
+      t.lastInnerExtent = inner;
+    return;
+  }
+  t.lastInnerExtent = inner;
+  llvm::DenseSet<Value> visited;
+  if (layoutFlowsToDot(result, trans, visited))
+    t.simtCandidate = SimtHostCandidate::PointwiseDot;
+
+  if (facts->dependsOnLoadedValue || facts->axes.size() != 2 ||
+      facts->axes[1].knownStride != 1 ||
+      facts->axes[0].knownStride.value_or(0) < inner ||
+      load->hasAttr("left_padding_num") || load->hasAttr("right_padding_num"))
+    return;
+  t.simdCandidate = SimdHostCandidate::TransposeRead;
+  Value sink = vectorInput(result, t.soleDotRhs);
+  t.mixedVectorUse = bool(sink);
+  if (!sink)
+    return;
+  t.groupOrdinal = t.loadOrdinal;
+  // A straight-line BF16 expression widened after arithmetic can be
+  // outlined in a separate vector function with its own MTE2 event.
+  // Do not infer one completion from a common final use in that case.
+  const auto loop = load->getParentOfType<scf::ForOp>();
+  const bool straight = !loop || loop->hasAttr("ta.auto_blockify_v1.loop");
+  bool separateVector = false;
+  // A peer needs the same notification only if it feeds this expression.
+  for (Operation &op : *trans->getBlock()) {
+    if (op.getName().getStringRef() != "tt.trans")
+      continue;
+    bool rhs = false;
+    if (vectorInput(op.getResult(0), rhs) != sink)
+      continue;
+    auto *src = producer(op.getOperand(0), "tt.load");
+    if (!src)
+      continue; // e.g. a separate materialized transpose in the same expression
+    if (straight && input.getElementType().isBF16()) {
+      Value v = op.getResult(0);
+      while (v != sink && v.hasOneUse()) {
+        Operation *consumer = *v.getUsers().begin();
+        if (consumer->getName().getStringRef() == "arith.extf") {
+          separateVector |= v != op.getResult(0);
+          break;
+        }
+        v = consumer->getResult(0);
+      }
+    }
+    if (!uninterrupted(src, sink)) {
+      t.groupOrdinal = -1;
+      return;
+    }
+    auto *f = patterns->lookupSummary(src);
+    if (!f || f->ttirLoadOrdinal < 0 || !op.getOperand(0).hasOneUse()) {
+      t.groupOrdinal = -1;
+      return;
+    }
+    ++t.groupSize;
+    t.groupOrdinal = std::min(t.groupOrdinal, f->ttirLoadOrdinal);
+  }
+  if (t.groupSize > 1 && separateVector)
+    t.groupOrdinal = -1;
+}
+
 static void accumulateOneOperation(
     Operation *operation, StageWorkload &work,
     RankedTensorType mappedTensor = {},
@@ -1175,6 +1687,9 @@ static void accumulateOneOperation(
     work.memoryAccesses.push_back(
         describeMemoryAccess(operation, operation->getOperand(0),
                              result.getType(), /*store=*/false, axisAnalyzer));
+    if (memoryPatterns && name == "tt.load" && onlyUser(result, "tt.trans"))
+      if (const auto *p = memoryPatterns->lookupSummary(operation))
+        work.memoryAccesses.back().transposeSourceOrdinal = p->ttirLoadOrdinal;
     // Credit a load only if all consumers use a supported dot operand path
     // in the same dynamic region. An escape or non-dot use retains GM cost.
     auto &paths = work.memoryAccesses.back().dotConsumerPaths;
@@ -1321,6 +1836,26 @@ static void accumulateOneOperation(
           identity &= (dim == static_cast<int32_t>(indexed.index()));
         }
       }
+      auto inversePair = [](Operation *a, Operation *b) {
+        if (!a || !b || !a->getResult(0).hasOneUse() ||
+            a->getBlock() != b->getBlock() ||
+            a->getOperand(0).getType() != b->getResult(0).getType())
+          return false;
+        auto x = a->getAttrOfType<DenseI32ArrayAttr>("order");
+        auto y = b->getAttrOfType<DenseI32ArrayAttr>("order");
+        if (!x || !y || x.size() != y.size())
+          return false;
+        for (int64_t i = 0; i < x.size(); ++i)
+          if (y[i] < 0 || y[i] >= x.size() || x[y[i]] != i)
+            return false;
+        return true;
+      };
+      if (validPermutation && !input.getEncoding() &&
+          (inversePair(operation,
+                       onlyUser(operation->getResult(0), "tt.trans")) ||
+           inversePair(producer(operation->getOperand(0), "tt.trans"),
+                       operation)))
+        return;
       // Identity permutations ([0], [0,1], [0,1,2], ...) perform no exchange.
       if (identity)
         return;
@@ -1347,6 +1882,16 @@ static void accumulateOneOperation(
              !disallowedCubeTransposes->contains(operation)))
           transpose.directSimdCubeDotRhsOnly = isDirectSimdCubeDotRhsTranspose(
               operation, input, transpose.order);
+        if (transpose.hasStaticGeometry &&
+            !transpose.directSimdCubeDotRhsOnly) {
+          transpose.loopFixpipeGM =
+              transpose.order == std::vector<int32_t>{1, 0} &&
+              (!disallowedCubeTransposes ||
+               !disallowedCubeTransposes->contains(operation)) &&
+              isDirectFixpipeStore(operation, input);
+          if (!transpose.loopFixpipeGM)
+            describeHostCandidates(operation, input, memoryPatterns, transpose);
+        }
       } else {
         // Dynamic shapes or unrecognized permutations retain logical element
         // fallback counts without inflating by an unknown innermost extent.
@@ -5445,10 +5990,10 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
   // `reductionExternalWorkload`, and `reductionContributions` synchronized.
   auto hasAbsorbedTranspose = [](const LogicalStage &stage) {
     auto anyIn = [](const StageWorkload &work) {
-      return llvm::any_of(work.transposeWorkloads,
-                          [](const TransposeWorkload &tw) {
-                            return tw.directSimdCubeDotRhsOnly;
-                          });
+      return llvm::any_of(
+          work.transposeWorkloads, [](const TransposeWorkload &tw) {
+            return tw.directSimdCubeDotRhsOnly || tw.loopFixpipeGM;
+          });
     };
     return anyIn(stage.workload) ||
            (stage.reductionExternalWorkload &&
@@ -5483,6 +6028,20 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
             return;
           auto input = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
           auto orderAttr = op->getAttrOfType<DenseI32ArrayAttr>("order");
+          if (input && orderAttr && input.hasStaticShape() &&
+              input.getRank() == 2 &&
+              orderAttr.asArrayRef() == llvm::ArrayRef<int32_t>({1, 0}) &&
+              isDirectFixpipeStore(op, input)) {
+            for (auto *partner : {op->getOperand(0).getDefiningOp(),
+                                  *op->getResult(0).getUsers().begin()}) {
+              auto *other = lookupStage(partner);
+              if (!other ||
+                  (other != &stage &&
+                   (!other->simdLegal || other->localSimtMaterializable)))
+                disallowedCubeTransposes.insert(op);
+            }
+            return;
+          }
           if (!input || !orderAttr ||
               !isDirectSimdCubeDotRhsTranspose(op, input,
                                                orderAttr.asArrayRef()))

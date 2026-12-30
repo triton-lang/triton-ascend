@@ -35,6 +35,7 @@ from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple, Union
+from . import device_object
 from .debug_line_rewriter import rewrite_debug_line
 
 from triton import knobs
@@ -399,6 +400,7 @@ def make_tla_ttir(mod, metadata, opt):
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
+
     # the same optimize pass for triton-ir as all other backends
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
@@ -811,6 +813,8 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     # init the ub bits of triton kernel for inductor autotune using
     metadata["required_ub_bits"] = 0
 
+    # Each native custom call identifies the cached .o to pass to the device linker.
+    metadata["device_objects"] = re.findall(r'\bdevice_object\s*=\s*"([a-f0-9]{64})"', linalg)
     # Parse all bitcode paths
     bitcodes = re.findall(BITCODES_REGEX, linalg)
     metadata["bitcodes"] = [val for group in bitcodes for val in group if val]
@@ -995,10 +999,48 @@ def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: di
         return (False, str(e))
 
 
+def _split_bitcode_options(options):
+    """Extract module paths without rewriting unrelated BiSheng options."""
+    flag = "-cce-link-aicore-ll-module"
+    if not options or flag not in options:
+        return options, ()
+    lexer = shlex.shlex(options, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    flags, paths = [], []
+    while True:
+        start = lexer.instream.tell()
+        token = lexer.get_token()
+        if token is None:
+            break
+        if token == flag:
+            path = lexer.get_token()
+            if not path:
+                raise ValueError(f"{flag} requires a bitcode path")
+            paths.append(path)
+        else:
+            flags.append(options[start:lexer.instream.tell()])
+    return "".join(flags).strip(), tuple(paths)
+
+
 def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
+    export_symbol = metadata.get("export_symbol")
+    relocatable = export_symbol is not None
     linalg, metadata = _parse_linalg_metadata(linalg, metadata)
     _finalize_program_launch_policy(metadata, opt)
-    with tempfile.TemporaryDirectory() as tmpdir:
+    explicit = metadata.get("program_context") == "explicit"
+    if explicit:
+        mixed_aiv = metadata["mix_mode"] == "aiv" and metadata["parallel_mode"] == "mix_simd_simt"
+        if (not relocatable or (metadata["parallel_mode"] != "simd" and not mixed_aiv)
+                or metadata["program_grid_mapping_applied"] or metadata["row_coalescing_applied"]
+                or metadata.get("enable_sync_block_lock") or metadata.get("sync_block_lock_layout")
+                or metadata.get("workspace_size") or metadata.get("profile_scratch_size")
+                or re.search(r"\bsync_block_lock\b", linalg)):
+            raise ValueError("program exports require one logical program without launch-only state")
+        metadata["auto_blockify_enabled"] = False
+    objects = (*metadata.get("device_objects", ()), *metadata.get("extern_device_objects", ()))
+    temp_parent = "/tmp" if "," in tempfile.gettempdir() else None
+    with tempfile.TemporaryDirectory(dir=temp_parent) as tmpdir:
         tmp_file_name = "kernel.ttadapter.mlir"
         ttadapter_path = os.path.join(tmpdir, tmp_file_name)
         Path(ttadapter_path).write_text(linalg)
@@ -1009,7 +1051,11 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             bin_file_with_ext = "kernel_reloc.o"
         bin_path = os.path.join(tmpdir, bin_file_with_ext)
         callback_path = os.path.join(tmpdir, "libkernel.so")
-        _compile_option_list = get_common_bishengir_compile_options(metadata)
+        offline_object = ((relocatable or objects) and knobs.ascend.compile_only and opt.block_compile_context is None
+                          and not os.getenv("NPU_DEVICE_LIMIT"))
+        # The full SoC name supplies NPUIR's core counts when no live NPU is available.
+        _compile_option_list = ([f"--target={opt.target_arch}"]
+                                if offline_object else get_common_bishengir_compile_options(metadata))
         proton_metadata_path = None
         if metadata.get("proton_collection") == "perf_monitor":
             proton_metadata_path = Path(tmpdir) / "proton_metadata.json"
@@ -1055,24 +1101,20 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         _compile_option_list += [f"--enable-optimized-metaop={is_cann_version_at_least(9, 2, 0)}"]
 
-        has_limit, aic, aiv = _compile_device_limit(opt)
-        if _is_a5_target_arch(metadata["target"].arch) or has_limit:
-            _compile_option_list += [
-                f"--custom-aic-number={aic}",
-            ]
-            _compile_option_list += [
-                f"--custom-aiv-number={aiv}",
-            ]
+        if not offline_object:
+            has_limit, aic, aiv = _compile_device_limit(opt)
+            if _is_a5_target_arch(metadata["target"].arch) or has_limit:
+                _compile_option_list += [f"--custom-aic-number={aic}", f"--custom-aiv-number={aiv}"]
 
         if force_disable_ffts(opt.target_arch):
             _compile_option_list += ["--disable-ffts"]
-        if _is_ascend_sanitizer_enabled():
+        if opt.enable_sanitizer:
             _compile_option_list += ["--enable-sanitizer=true"]
         if not _is_debug_line_info_disabled():
             _compile_option_list += ["--enable-debug-info=true"]
         if _enable_msdebug():
             _compile_option_list += ["--enable-debug-variables=true"]
-        if _enable_print_ub_bits():
+        if opt.print_ub_bits:
             _compile_option_list += ["--enable-print-memory-allocated-size"]
 
         enable_hivm_auto_cv_balance = metadata["enable_hivm_auto_cv_balance"]
@@ -1154,11 +1196,19 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += \
                 [f"--disable-auto-inject-block-sync={disable_auto_inject_block_sync}"]
 
-        bitcodes = metadata["bitcodes"]
-        if bitcodes is not None:
-            for bitcode in bitcodes:
-                _compile_option_list += \
-                    [f"--link-aicore-bitcode={bitcode}"]
+        bisheng_options = metadata["bisheng_options"]
+        option_bitcodes = ()
+        if relocatable:
+            bisheng_options, option_bitcodes = metadata["export_link_inputs"]
+        elif objects:
+            bisheng_options, option_bitcodes = _split_bitcode_options(bisheng_options)
+        # HIVMC links BiSheng option modules before the modules declared in IR.
+        for i, bitcode in enumerate((*option_bitcodes, *(metadata["bitcodes"] or ()))):
+            if "," in bitcode:
+                alias = Path(tmpdir) / f"aux-{i}.bc"
+                alias.symlink_to(Path(bitcode).absolute())
+                bitcode = alias
+            _compile_option_list.append(f"--link-aicore-bitcode={bitcode}")
 
         if metadata["auto_blockify_enabled"]:
             _compile_option_list += ["--enable-auto-blockify-loop"]
@@ -1181,8 +1231,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                         _compile_option_list.append(option)
             if metadata.get("enable_vf_stack_limit"):
                 _compile_option_list += ["--enable-vf-stack-limit"]
-        bisheng_options = metadata["bisheng_options"]
-        if bisheng_options is not None:
+        if bisheng_options:
             _compile_option_list += [f"--append-bisheng-options={bisheng_options}"]
         if opt.debug:
             _compile_option_list += ["--mlir-print-ir-after-failure"]
@@ -1202,9 +1251,19 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if plan_memory_strategy is not None:
             _compile_option_list += [f"--plan-memory-strategy={plan_memory_strategy}"]
 
-        if opt.debug:
-            save_temps = _get_save_temps_dir(metadata["hash"])
-            _compile_option_list += [f"--save-temps={save_temps}"]
+        save_temps = metadata.get("save_temps")
+        need_core_type = relocatable and metadata["mix_mode"] == "mix"
+        if save_temps is None and (opt.debug or need_core_type):
+            save_temps = _get_save_temps_dir(metadata["hash"]) if opt.debug else tmpdir
+        if save_temps is not None:
+            save_dir = Path(save_temps).resolve()
+            save_dir.mkdir(parents=True, exist_ok=True)
+            _compile_option_list += [f"--save-temps={save_dir}"]
+        if relocatable and opt.disable_hivm_auto_inject_sync:
+            _compile_option_list.append("--disable-hivm-auto-inject-sync=true")
+        if relocatable or objects:
+            _compile_option_list.append("--enable-bin-relocation=false")
+            bin_path = os.path.join(tmpdir, "kernel.o")
 
         masked_options = _masked_batch_compile_options(metadata)
         if isinstance(masked_options, BatchDecline):
@@ -1225,6 +1284,23 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         if proton_metadata_path is not None:
             metadata["proton_metadata"] = json.loads(proton_metadata_path.read_text(encoding="utf-8"))
+
+        if need_core_type:
+            module = (save_dir / "module.hivm.opt.mlir").read_text()
+            core = re.search(r"hivm\.module_core_type\s*=\s*#hivm\.module_core_type<(AIC|AIV|MIX)>", module)
+            if core is None:
+                raise RuntimeError("Missing core type in NPUIR's lowered device module")
+            metadata["mix_mode"] = core[1].lower()
+            if explicit and metadata["mix_mode"] == "mix" and metadata.get("disable_auto_inject_block_sync"):
+                raise ValueError("paired program exports require automatic Cube/Vector synchronization")
+        if objects:
+            linked = Path(tmpdir) / "linked.o"
+            device_object.device_link([bin_path, *device_object.get_objects(objects)], linked, relocatable=relocatable,
+                                      sanitizer=opt.enable_sanitizer and not relocatable)
+            bin_path = str(linked)
+        if relocatable:
+            device_object.localize_export(bin_path, export_symbol, metadata["mix_mode"])
+            return Path(bin_path).read_bytes()
 
         stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''
         match = re.search(r'UB\s+size\s*=\s*(\d+)\s*bits', stdout_str)
@@ -1309,12 +1385,12 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
 
         _compile_option_list += [f"--enable-optimized-metaop={is_cann_version_at_least(9, 2, 0)}"]
 
-        if _is_ascend_sanitizer_enabled():
+        if opt.enable_sanitizer:
             _compile_option_list += ["--enable-sanitizer=true"]
         if not _is_debug_line_info_disabled():
             _compile_option_list += ["--enable-debug-info=true"]
 
-        if _enable_print_ub_bits():
+        if opt.print_ub_bits:
             _compile_option_list += ["--enable-print-memory-allocated-size"]
 
         if _enable_dump_memory_info():
@@ -1534,8 +1610,18 @@ def _normalize_compile_mode(compile_mode, arch: str) -> str:
 
 @dataclass(frozen=True)
 class NPUOptions:
+    emit: Optional[str] = None
+    output_file: Optional[str] = None
+    export_symbol: Optional[str] = None
+    # Export one logical program with explicit (grid_x, grid_y, grid_z, pid_x, pid_y, pid_z).
+    program_context: Optional[str] = field(default=None, kw_only=True)
+    # Exported operators with handwritten pipe events manage their own intra-core sync.
+    disable_hivm_auto_inject_sync: bool = False
     debug: bool = False
     sanitize_overflow: bool = True
+    # Env variable must be read earlier than cache decision.
+    enable_sanitizer: bool = field(default_factory=_is_ascend_sanitizer_enabled, init=False)
+    print_ub_bits: bool = field(default_factory=_enable_print_ub_bits, init=False)
     # Backend-only construction input.  AscendBackend.parse_options injects
     # GPUTarget.arch and never forwards a user-supplied compile option.
     arch: InitVar[str] = ""
@@ -1707,6 +1793,28 @@ class NPUOptions:
     use_bytecode: bool = field(default=False, init=False)
 
     def __post_init__(self, arch, rule_mask):
+        if self.emit not in (None, "obj"):
+            raise ValueError(f"Unsupported Ascend output kind: {self.emit}")
+        if self.emit is None and (self.output_file is not None or self.export_symbol is not None):
+            raise ValueError("output_file and export_symbol require emit='obj'")
+        if self.program_context is not None:
+            if self.program_context != "explicit":
+                raise ValueError(f"Unsupported program_context: {self.program_context!r}")
+            if self.emit != "obj":
+                raise ValueError("program_context='explicit' requires emit='obj'")
+        if self.program_context == "explicit" or (self.emit == "obj" and self.compile_mode == "simt_only"):
+            if (not _is_a5_target_arch(arch) or self.block_batching_factor != 1 or self.superblock_factor != 1
+                    or self.enable_cube_block_merge or self.enable_auto_bind_sub_block):
+                raise ValueError("program exports require A5 without program regrouping")
+            if (self.debug or self.enable_dynamic_cv_pipeline or self.set_workspace_multibuffer or self.inject_block_all
+                    or self.disable_hivm_auto_inject_sync or self.enable_sanitizer or self.profile_scratch_size):
+                raise ValueError("program exports do not support additional launch state or manual synchronization")
+            # The caller owns the mapping and supplies no launch-time workspace.
+            object.__setattr__(self, "enable_graph_optimize", False)
+            object.__setattr__(self, "enable_auto_bind_sub_block", False)
+            object.__setattr__(self, "enable_dynamic_cv_pipeline", False)
+            if self.disable_auto_inject_block_sync is None:
+                object.__setattr__(self, "disable_auto_inject_block_sync", False)
         batching.validate(self.block_batching_factor, self.block_batching_axis, self.block_batching_layout)
         if self.block_batching_grid is not None:
             grid = tuple(self.block_batching_grid)
@@ -1729,7 +1837,7 @@ class NPUOptions:
             object.__setattr__(
                 self,
                 "bisheng_options",
-                "-cce-link-aicore-ll-module " + get_libdevice(arch),
+                shlex.join(["-cce-link-aicore-ll-module", get_libdevice(arch)]),
             )
         # Plain init=False defaults live on the class. Materialize them in
         # the instance because both Inductor and JIT inspect options.__dict__.
@@ -1796,7 +1904,9 @@ class NPUOptions:
             object.__setattr__(self, "block_compile_context", (arch, cores, limit, stack))
 
     def hash(self):
-        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
+        key = "_".join(f"{name}-{val}" for name, val in self.__dict__.items() if name != "output_file")
+        if self.compile_on_910_95:
+            key += f"_NPU_DEVICE_LIMIT-{os.getenv('NPU_DEVICE_LIMIT', '')}_compile_only-{knobs.ascend.compile_only}"
         key = "_".join([key, get_cann_version_file_hash()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -1857,6 +1967,7 @@ def _normalize_bishengir_simt_optimization_for_context(options: NPUOptions, raw_
 
 
 def ttir_to_npubin(mod, metadata, opt):
+    export_symbol = metadata.get("export_symbol")
     _export_program_grid_metadata(mod, metadata, require_row_contract=True)
     ttir_code = _serialize_module(mod, opt)
     metadata = _parse_ttir_metadata(ttir_code, metadata)
@@ -1870,7 +1981,10 @@ def ttir_to_npubin(mod, metadata, opt):
         bin_file = os.path.join(tmpdir, "kernel")
         bin_path = os.path.join(tmpdir, "kernel.o")
         # build compile options
-        _compile_option_list = get_common_bishengir_compile_options(metadata)
+        context = getattr(opt, "block_compile_context", None)
+        offline_object = export_symbol is not None and context is not None and context[2] is None
+        _compile_option_list = ([f"--target={opt.target_arch}"]
+                                if offline_object else get_common_bishengir_compile_options(metadata))
         if opt.is_pure_simt:
             if _is_ascend_sanitizer_enabled():
                 _compile_option_list += ["--enable-sanitizer=true"]
@@ -1885,14 +1999,13 @@ def ttir_to_npubin(mod, metadata, opt):
             _compile_option_list += [f"--threads-per-warp={opt.warp_size}"]
             if opt.simt_optimization_mode != 0000000:
                 _compile_option_list += [f"--simt-optimization-mode={opt.simt_optimization_mode}"]
-            context = getattr(opt, "block_compile_context", None)
             stack = context[3] if context is not None else get_simt_stack_limit()
             _compile_option_list += [f"--simt-stack-limit={stack}"]
             if opt.shared_mem_dynamic_size is not None:
                 _compile_option_list += [f"--shared-mem-dynamic-size={opt.shared_mem_dynamic_size}"]
             if opt.disable_fma or not opt.enable_fp_fusion:
                 _compile_option_list += [f"--disable-fma"]
-            if opt.compile_on_910_95:
+            if opt.compile_on_910_95 and not offline_object:
                 has_limit, aic, aiv = _compile_device_limit(opt)
                 if _is_a5_target_arch(metadata["target"].arch) or has_limit:
                     _compile_option_list += [
@@ -1900,8 +2013,15 @@ def ttir_to_npubin(mod, metadata, opt):
                         f"--custom-aiv-number={aiv}",
                     ]
 
-            bisheng_options = metadata["bisheng_options"]
-            if bisheng_options is not None:
+            if export_symbol is not None:
+                if metadata["program_grid_mapping_applied"] or metadata["row_coalescing_applied"]:
+                    raise ValueError("SIMT device exports require one logical program per call")
+                _compile_option_list.append("--enable-bin-relocation=false")
+                bisheng_options, bitcodes = metadata["export_link_inputs"]
+                _compile_option_list.extend(f"--link-aicore-bitcode={path}" for path in bitcodes)
+            else:
+                bisheng_options = metadata["bisheng_options"]
+            if bisheng_options:
                 _compile_option_list += [f"--append-bisheng-options={bisheng_options}"]
 
             if _is_auto_map_parallel_blocks_enabled() and not metadata.get("row_coalescing_applied", False):
@@ -1917,6 +2037,8 @@ def ttir_to_npubin(mod, metadata, opt):
             print(f"[DEBUG] {bin_path} is not found")
             print(f"[DEBUG] Stderr:\n{error_msg}")
             raise subprocess.CalledProcessError(ret.returncode, cmd_list, ret.stdout, ret.stderr)
+        if export_symbol is not None:
+            device_object.localize_export(bin_path, export_symbol, "aiv")
         return Path(bin_path).read_bytes()
 
 
@@ -1943,6 +2065,26 @@ def get_simt_stack_limit():
 
 
 class AscendBackend(BaseBackend):
+    libraries_current = staticmethod(device_object.libraries_current)
+
+    def prepare_device_libraries(self, src, options):
+        dependencies = set()
+        context = ir.context()
+        ir.load_dialects(context)
+        self.load_dialects(context)
+        codegen = self.get_codegen_implementation(options)
+        codegen["record_device_library"] = dependencies.add
+        module = src.make_ir(self.target, options, codegen, self.get_module_map(), context)
+        dependencies = sorted(dependencies)
+        digest = ""
+        if dependencies:
+            digest = hashlib.sha256((repr(dependencies) + module.str_nodebug()).encode()).hexdigest()
+        return device_object.PreparedDeviceLibraries(module, dependencies, digest)
+
+    def compile_device_library(self, src, options, env_vars):
+        from .device_export import compile_device_library
+        return compile_device_library(self, src, options, env_vars)
+
     # Set by proton's InstrumentationHook; mirrors CUDABackend.instrumentation.
     instrumentation = None
 
@@ -2060,7 +2202,11 @@ class AscendBackend(BaseBackend):
         return nullcontext(cache)
 
     prepare_block_candidate = batching.prepare
-    compile_bundle = batching.compile_bundle
+
+    def compile_bundle(self, src, options, compile_variant, *, env_vars=None):
+        if options.get("emit") == "obj":
+            raise ValueError("Block batching requires a launch grid and cannot export device functions")
+        return batching.compile_bundle(self, src, options, compile_variant, env_vars=env_vars)
 
     def prepare_block_compile_options(self, values, *, cache=None):
         """Resolve hardware inputs in the caller, before any candidate/cache lookup."""

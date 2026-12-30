@@ -1,4 +1,5 @@
 """Scalar reads and writes through single-element GM and UB buffers."""
+import re
 import sys
 from pathlib import Path
 
@@ -74,6 +75,40 @@ def _convert_ir(tmp_path, body):
     assert mod.verify()
     check_ttadapter(mod)
     return str(mod)
+
+
+@pytest.mark.parametrize("exported", [False, True])
+def test_tla_entry_signature(tmp_path, exported):
+    attrs = "attributes {export_device}" if exported else ""
+    text = _convert_ir(
+        tmp_path, f"""
+module {{
+  tt.func public @child(%ios: i64, %args: i64, %tile: i32, %count: i32) {attrs} {{
+    tt.return
+  }}
+}}
+""")
+    header = next(line for line in text.splitlines() if "func.func @child(" in line)
+    signature, _, attributes = header.partition(" attributes ")
+    assert signature.count("%arg") == (4 if exported else 12)
+    if exported:
+        assert re.findall(r"%arg\d+: (i\d+)", signature) == ["i64", "i64", "i32", "i32"]
+    assert ("SyncBlockLockArgIdx" in attributes) == (not exported)
+    assert ("WorkspaceArgIdx" in attributes) == (not exported)
+
+
+@pytest.mark.parametrize("op", ["tt.get_program_id", "tt.get_num_programs"])
+def test_exported_function_has_no_launch_grid(tmp_path, op):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        _convert_ir(
+            tmp_path, f"""
+module {{
+  tt.func public @child() attributes {{export_device}} {{
+    %n = {op} x : i32
+    tt.return
+  }}
+}}
+""")
 
 
 @pytest.mark.parametrize("dtype", ["i1", "i8", "i32", "i64", "f16", "bf16", "f32"])

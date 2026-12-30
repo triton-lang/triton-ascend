@@ -8,7 +8,8 @@ Coverage
     four-way merge (run size 32) that leaves two sorted 128-pair runs;
   * N=64: one ``vbs32`` plus one two-way merge (run size 32), and the same
     ``vbs32`` without any merge, which leaves two sorted 32-pair blocks;
-  * N=96: ``vbs32`` alone, proving the primitive accepts non-power-of-two score counts;
+  * N=96: ``vbs32`` alone, proving the primitive accepts non-power-of-two score
+    counts that ``sort_pairs`` rejects;
   * frontend validation errors: score/index/destination dtypes, rank,
     destination size, score-count range and modulus, merge buffer length,
     the 8192-word limit, run-size type, range, modulus and divisibility, and

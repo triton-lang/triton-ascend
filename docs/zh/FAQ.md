@@ -107,6 +107,22 @@ A: 用例请参考[精度比对示例](./examples/07_accuracy_comparison_example
 
 A: 请参考[编译错误调试方法](./debug_guide/debugging.md#debug-compilation-error)。
 
+**Q: 编译时出现`[Errno 39] Directory not empty`，如何排查？**
+
+A: 如果`ConvertLinalgIRToBinary`的异常栈指向`tempfile.TemporaryDirectory`退出时的清理操作，请检查报错路径所在的文件系统。若临时目录位于NFS上，仍被打开的文件可能导致目录无法立即删除。编译临时目录由Python的`tempfile`选择，单独修改`TRITON_CACHE_DIR`不会改变该目录。
+
+确认`/tmp`位于本地磁盘且空间充足后，在启动Python前设置独立的临时目录。将`your_script.py`替换为原来的入口脚本。打印的路径应与`$scratch`相同。
+
+```bash
+(
+    scratch=$(mktemp -d /tmp/triton-ascend.XXXXXXXX) || exit 1
+    trap 'rmdir "$scratch"' EXIT
+    export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
+    python3 -c 'import tempfile; print(tempfile.gettempdir())'
+    python3 your_script.py
+)
+```
+
 <a id="faq-aclnn-kernel-not-found"></a>
 
 **Q: 运行算子时报错“aclnnAdd_5_AddAiCore cannot be found”（或类似aclnnXxx_*_*AiCore cannot be found），如何排查？**

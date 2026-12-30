@@ -110,6 +110,22 @@ For details about the debugging method, see [Debugging in Interpreter Mode](./de
 
 A: For details, see [Compilation Error Debugging](./debug_guide/debugging.md#debug-compilation-error).
 
+**Q: How do I troubleshoot `[Errno 39] Directory not empty` during compilation?**
+
+A: If the `ConvertLinalgIRToBinary` traceback points to cleanup on exit from `tempfile.TemporaryDirectory`, check the file system of the reported path. On NFS, files that are still open can delay directory removal. Python's `tempfile` selects the compiler's temporary directory independently of `TRITON_CACHE_DIR`.
+
+If `/tmp` is on a local file system with enough free space, set a private temporary directory before starting Python. Replace `your_script.py` with the original entry point. The printed path should match `$scratch`.
+
+```bash
+(
+    scratch=$(mktemp -d /tmp/triton-ascend.XXXXXXXX) || exit 1
+    trap 'rmdir "$scratch"' EXIT
+    export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
+    python3 -c 'import tempfile; print(tempfile.gettempdir())'
+    python3 your_script.py
+)
+```
+
 <a id="faq-aclnn-kernel-not-found"></a>
 
 **Q: How to troubleshoot the error "aclnnAdd_5_AddAiCore cannot be found" (or a similar aclnnXxx_*_*AiCore cannot be found) when running operators?**

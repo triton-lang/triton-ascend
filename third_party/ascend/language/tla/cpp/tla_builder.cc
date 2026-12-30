@@ -1094,6 +1094,11 @@ void init_tla_builder(py::module &&m) {
             } else if (kind == "sqrt") {
               result =
                   self.create<hivmave::VFSqrtOp>(resTy, src, mask).getResult();
+            } else if (kind == "trc") {
+              auto rnd = hivm::RoundModeAttr::get(
+                  resTy.getContext(), *hivm::symbolizeRoundMode("rint"));
+              result = self.create<hivmave::VFVtrcOp>(resTy, src, rnd, mask)
+                           .getResult();
             } else if (kind == "rsqrt") {
               result =
                   self.create<hivmave::VFRsqrtOp>(resTy, src, mask).getResult();

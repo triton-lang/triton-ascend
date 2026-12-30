@@ -63,6 +63,16 @@ struct ProfileTensor {
   int kind;
 };
 
+#ifndef MSPROF_GE_TASK_TYPE_AIV
+#define MSPROF_GE_TASK_TYPE_AIV 2
+#endif
+#ifndef MSPROF_GE_TASK_TYPE_MIX_AIC
+#define MSPROF_GE_TASK_TYPE_MIX_AIC 4
+#endif
+#ifndef MSPROF_GE_TASK_TYPE_MIX_AIV
+#define MSPROF_GE_TASK_TYPE_MIX_AIV 5
+#endif
+
 inline uint32_t profileTaskType(uint32_t type) {
   switch (type) {
   case 1:

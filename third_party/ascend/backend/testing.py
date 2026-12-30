@@ -218,11 +218,15 @@ def _collect_prof_result(
         mul = actual_rows // expected_rows
         num_warmup = num_warmup * mul
         num_active = num_active * mul
-    else:
-        if actual_rows != expected_rows:
-            print(
-                "[WARNING] Passing a list of functions where a function may contain multiple kernels or launch no kernel is not supported and may lead to incorrect results."
-            )
+    elif actual_rows != expected_rows:
+        # A batch needs one row per call to identify each function's warmup and active iterations.
+        if target_kernel_name is not None and _raise_on_mismatch:
+            raise ProfilerResultMismatchError(target_kernel_name, expected_rows, actual_rows)
+        if actual_rows < expected_rows:
+            return _error(f"Expected {expected_rows} profiler rows for {num_funcs} functions, got {actual_rows}.")
+        print(
+            "[WARNING] Passing a list of functions where a function may contain multiple kernels or launch no kernel is not supported and may lead to incorrect results."
+        )
 
     time_cost = [0] * num_funcs
     for func_idx in np.arange(0, num_funcs):

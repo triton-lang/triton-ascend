@@ -532,6 +532,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     auto createScalarLoad = [&]() -> Value {
       auto load = rewriter.create<memref::LoadOp>(loc, resTy, scalarMemref,
                                                   idxZero.getResult());
+      auto cache = op.getCache();
+      if (cache == CacheModifier::CA || cache == CacheModifier::CG ||
+          cache == CacheModifier::CV)
+        load->setAttr("cache_modifier",
+                      rewriter.getStringAttr(stringifyCacheModifier(cache)));
+      if (op.getIsVolatile())
+        load->setAttr("isVolatile", rewriter.getBoolAttr(true));
       propagateWasBoolToInt8Attr(op.getOperation(), load.getOperation(),
                                  rewriter);
       return load.getResult();
@@ -679,6 +686,21 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   // insert_slice. Ordinary loads only need their tensor result.
   Value writebackDest = hasValidDiscreteLoop ? allocOp : Value{};
   auto tensorType = RankedTensorType::get(memRefShape, memRefElementType);
+  auto createLoadCopy = [&](Value src, Value dst) {
+    auto copy = rewriter.create<memref::CopyOp>(loc, src, dst);
+    propagateWasBoolToInt8Attr(op.getOperation(), copy.getOperation(),
+                               rewriter);
+    // Keep the hint on the individual transfer. The backend selects the DMA
+    // instruction and decides whether cache maintenance is required.
+    auto cache = op.getCache();
+    if (cache == CacheModifier::CA || cache == CacheModifier::CG ||
+        cache == CacheModifier::CV)
+      copy->setAttr("cache_modifier",
+                    rewriter.getStringAttr(stringifyCacheModifier(cache)));
+    if (op.getIsVolatile())
+      copy->setAttr("isVolatile", rewriter.getBoolAttr(true));
+  };
+
   // boundary check
   auto boundaryCheck = op.getBoundaryCheck();
   if (!boundaryCheck.empty()) {
@@ -715,9 +737,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         ptr, srcOffsets, boundarySizes, loc, rewriter);
     auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
         allocOp, dstOffsets, boundarySizes, loc, rewriter);
-    auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, dstSubview);
-    propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                               rewriter);
+    createLoadCopy(srcSubView, dstSubview);
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
@@ -746,9 +766,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               .succeeded()) {
         return success();
       }
-      auto copyOp = rewriter.create<memref::CopyOp>(loc, ptr, allocOp);
-      propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                                 rewriter);
+      createLoadCopy(ptr, allocOp);
       if (mayImplicitTransposeWithLastAxis &&
           allocOp.getDefiningOp<memref::AllocOp>()) {
         auto markOp = rewriter.create<annotation::MarkOp>(loc, allocOp);
@@ -829,9 +847,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           makeStridedLinearLayoutMap(srcStrides, srcOffset,
                                      rewriter.getContext()));
       auto castOp = rewriter.create<memref::CastOp>(loc, castType, dstSubView);
-      auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
-      propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                                 rewriter);
+      createLoadCopy(srcSubView, castOp);
     }
 
     if (mayImplicitTransposeWithLastAxis &&
@@ -1458,7 +1474,8 @@ static LogicalResult
 storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
                            ArrayRef<OpFoldResult> offsets,
                            ArrayRef<OpFoldResult> sizes,
-                           ConversionPatternRewriter &rewriter) {
+                           ConversionPatternRewriter &rewriter,
+                           std::function<void(Value, Value)> createStore) {
   if (!hacc::utils::isAscend910_95(op->getParentOfType<ModuleOp>()))
     return failure();
   auto type = dyn_cast<RankedTensorType>(value.getType());
@@ -1492,9 +1509,7 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
   {
     OpBuilder::InsertionGuard insertionGuard(rewriter);
     rewriter.setInsertionPointToStart(guard.thenBlock());
-    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, value, pointer);
-    store.setWritable(true);
+    createStore(value, pointer);
   }
   rewriter.eraseOp(op);
   return success();
@@ -1511,6 +1526,21 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
   auto ptr = adaptor.getPtr();
   auto val = adaptor.getValue();
 
+  // Propagate cache modifier hints from the original store to each individual
+  // materialize operation. The backend selects the DMA write strategy.
+  auto createStore = [&](Value src, Value dst) {
+    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
+        loc, src, dst);
+    store.setWritable(true);
+    // Keep the hint on the individual transfer. The backend selects the DMA
+    // instruction and decides whether cache maintenance is required.
+    auto cache = op.getCache();
+    if (cache == CacheModifier::WB || cache == CacheModifier::CG ||
+        cache == CacheModifier::CS || cache == CacheModifier::WT)
+      store->setAttr("cache_modifier",
+                     rewriter.getStringAttr(stringifyCacheModifier(cache)));
+  };
+
   auto boundaryCheck = op.getBoundaryCheck();
   auto resolved = materializeBoundaryCheckedMemoryPointer(
       op.getPtr(), ptr, boundaryCheck, pointerInfos, rewriter);
@@ -1526,24 +1556,21 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
     if (failed(boundary))
       return rewriter.notifyMatchFailure(op, "missing block boundary facts");
     if (succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
-                                             boundary->sizes, rewriter)))
+                                             boundary->sizes, rewriter,
+                                             createStore)))
       return success();
     auto srcSlice = mlir::ConverterUtils::makeExtractSliceOp(
         val, boundary->tileStarts, boundary->sizes, loc, rewriter);
     auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
         ptr, boundary->gmStarts, boundary->sizes, loc, rewriter);
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, srcSlice, dstSubview);
-    storeOp.setWritable(true);
+    createStore(srcSlice, dstSubview);
     rewriter.eraseOp(op);
     return success();
   }
 
   // 2. Simple load with no mask
   if (!mask) {
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, val, ptr);
-    storeOp.setWritable(true);
+    createStore(val, ptr);
     rewriter.eraseOp(op);
     return success();
   }
@@ -1560,9 +1587,7 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
   LLVM_DEBUG({ llvm::dbgs() << *getModuleOpFromOperation(op) << "\n"; });
   auto srcSlice = mstate.getExtractSlice(val, loc, rewriter);
   auto dstSubview = mstate.getSubview(ptr, loc, rewriter);
-  auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-      loc, srcSlice, dstSubview);
-  storeOp.setWritable(true);
+  createStore(srcSlice, dstSubview);
   rewriter.eraseOp(op);
   return success();
 }

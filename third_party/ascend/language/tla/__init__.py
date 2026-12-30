@@ -76,12 +76,14 @@ from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from . import simt
-from .alloc import alloc
+from .alloc import alloc, reinterpret
+from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
 from .fill import fill
 from .sort import vbs32, merge_sort, sort_pairs
 from .dma import (
     LoadL2CachePolicy,
     StoreL2CachePolicy,
+    PadMode,
     AtomicKind,
     UnitFlagMode,
     FixpipeDMAMode,
@@ -113,6 +115,7 @@ from .dma import (
     copy_l0c_to_ub,
     copy_l0c_to_l1,
     set_ctrl,
+    dcci,
     set_atomic,
 )
 
@@ -156,6 +159,11 @@ def jit(fn=None, **kwargs):
 
 
 __all__ = [
+    "atomic_cas",
+    "atomic_xchg",
+    "atomic_add",
+    "atomic_max",
+    "atomic_min",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",
@@ -177,6 +185,7 @@ __all__ = [
     "AddressSpace",
     "LoadL2CachePolicy",
     "StoreL2CachePolicy",
+    "PadMode",
     "AtomicKind",
     "UnitFlagMode",
     "FixpipeDMAMode",
@@ -208,6 +217,7 @@ __all__ = [
     "copy_l0c_to_ub",
     "copy_l0c_to_l1",
     "set_ctrl",
+    "dcci",
     "set_atomic",
     "buffer",
     "buffer_type",
@@ -216,6 +226,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "reinterpret",
     "fill",
     "vbs32",
     "merge_sort",

@@ -362,7 +362,7 @@ def tanh(arg0, high_precision=False, _semantic=None):
     if _is_a3_target(_semantic) and original_dtype == core.dtype("fp32"):
         res = _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_tanh_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
+        }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic, max_workspace_row_size=6144)
     else:
         if _is_a5_target(_semantic) and original_dtype == core.dtype("fp32"):
             symbol = "__hmf_tanh_fp32" if high_precision else "__hmf_fast_tanh_fp32"

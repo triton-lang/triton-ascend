@@ -1476,6 +1476,8 @@ class CcuPipelinedMailbox:
         _split_tile_peers: int = _SPLIT_TILE_PEERS,
     ):
         import torch
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
 
         import inspect
         import torch.distributed as dist

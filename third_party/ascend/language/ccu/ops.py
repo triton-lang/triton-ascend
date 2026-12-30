@@ -512,11 +512,15 @@ def dual_stream_overlap(
     except Exception:
         if work is not None and hasattr(work, "wait"):
             try:
+                if not hasattr(torch, "npu"):
+                    import torch_npu  # noqa: F401
                 work.wait(torch.npu.current_stream())
             except Exception:
                 pass
         raise
     if work is not None and hasattr(work, "wait"):
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
         work.wait(torch.npu.current_stream())
     return comp_out
 
@@ -598,6 +602,8 @@ def _allgather_matmul_impl(
             if isinstance(overlap_threshold, bool):
                 raise TypeError("overlap_threshold must be an integer, not bool")
             thresh_i = int(overlap_threshold)
+            if not hasattr(torch, "npu"):
+                import torch_npu  # noqa: F401
             caller_stream = torch.npu.current_stream()
             m_local_p, k_p = int(x.shape[0]), int(x.shape[1])
             n_p = int(weight.shape[1])
@@ -839,6 +845,8 @@ def _matmul_reduce_scatter_impl(
     caller_stream: object = None
     if local_err is None:
         try:
+            if not hasattr(torch, "npu"):
+                import torch_npu  # noqa: F401
             caller_stream = torch.npu.current_stream()
             if callable(wr_fn_mm):
                 wr_fn_mm(x_c.dtype)

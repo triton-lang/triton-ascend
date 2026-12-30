@@ -49,10 +49,54 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 
 namespace {
+
+// Assign slots after inlining. Each helper invocation has its own allocations,
+// while whole-buffer reinterprets share the address of their source.
+static LogicalResult lowerTlaSsbuf(triton::FuncOp kernel) {
+  constexpr int64_t maxBytes = 3 * 1024;
+  int64_t offset = 0;
+  DenseMap<Value, Value> addresses;
+  auto lowerOp = [&](Operation *op) -> WalkResult {
+    if (!isa<memref::AllocOp, UnrealizedConversionCastOp>(op) ||
+        op->getNumResults() != 1)
+      return WalkResult::advance();
+
+    auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
+    if (!type ||
+        hivm::getOptionalHIVMAddressSpace(type) != hivm::AddressSpace::SSBUF)
+      return WalkResult::advance();
+
+    OpBuilder builder(op);
+    Value address;
+    if (isa<memref::AllocOp>(op)) {
+      int64_t bytes = type.getElementTypeBitWidth() / 8;
+      for (int64_t dim : type.getShape()) {
+        if (dim <= 0 || bytes > (maxBytes - offset) / dim)
+          return op->emitError("SSBUF allocation exceeds capacity");
+        bytes *= dim;
+      }
+      address = builder.create<arith::ConstantIntOp>(op->getLoc(), offset, 64);
+      offset += llvm::alignTo(bytes, 32);
+    } else {
+      if (op->getNumOperands() != 1)
+        return WalkResult::advance();
+      address = addresses.lookup(op->getOperand(0));
+      if (!address)
+        return op->emitError("reinterpret requires a whole SSBUF allocation");
+    }
+    auto ptr = builder.create<hivm::PointerCastOp>(op->getLoc(), type, address);
+    addresses[ptr.getResult()] = address;
+    op->getResult(0).replaceAllUsesWith(ptr.getResult());
+    op->erase();
+    return WalkResult::skip();
+  };
+  return failure(kernel.walk<WalkOrder::PreOrder>(lowerOp).wasInterrupted());
+}
 
 static MemRefType getPointerMemRef(triton::PointerType pointer,
                                    ArrayRef<int64_t> shape) {
@@ -546,9 +590,9 @@ public:
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<annotation::AnnotationDialect, func::FuncDialect,
-                    hivm::HIVMDialect, memref::MemRefDialect, scf::SCFDialect,
-                    scope::ScopeDialect>();
+    registry.insert<annotation::AnnotationDialect, arith::ArithDialect,
+                    func::FuncDialect, hivm::HIVMDialect, memref::MemRefDialect,
+                    scf::SCFDialect, scope::ScopeDialect>();
   }
 
   void runOnOperation() override {
@@ -565,6 +609,11 @@ public:
     if (source.getFunctionType().getNumResults() != 0 ||
         !source.getBody().hasOneBlock()) {
       source.emitError("TLA adapter requires a single-block void kernel");
+      signalPassFailure();
+      return;
+    }
+
+    if (failed(lowerTlaSsbuf(source))) {
       signalPassFailure();
       return;
     }

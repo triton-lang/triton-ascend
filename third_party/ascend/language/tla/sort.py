@@ -23,8 +23,7 @@ def _check_scores(scores, indices, dst):
     """Validate the ``tla.vbs32`` operand shapes and return the score count.
 
     ``scores`` holds N FP32 scores, ``indices`` N uint32 payloads and ``dst``
-    2*N interleaved FP32 slots.  N is a multiple of 32 in [32, 4096]; unlike
-    ``sort_pairs`` it does not have to be a power of two.
+    2*N interleaved FP32 slots.  N is a multiple of 32 in [32, 4096].
     """
     width = _ub_vector(scores, "fp32")
     if not 32 <= width <= 4096 or width % 32:
@@ -39,8 +38,8 @@ def _check_sort_pairs(scores, indices, dst, scratch):
 
     Builds on :func:`_ub_vector` so buffer, address-space, rank, stride and
     dtype checks live in one place.  On top of that this adds the contract
-    unique to ``sort_pairs``: a power-of-two score count, 32-byte-aligned
-    static offsets and non-overlapping storage.
+    unique to ``sort_pairs``: scratch capacity, 32-byte-aligned static offsets
+    and non-overlapping storage.
     """
     width = _ub_vector(scores, "fp32")
     for name, value, dtype, size in (
@@ -50,8 +49,8 @@ def _check_sort_pairs(scores, indices, dst, scratch):
     ):
         if _ub_vector(value, dtype) != size:
             raise ValueError(f"tla.sort_pairs {name} requires {size} {dtype} words")
-    if width < 32 or width > 4096 or width & (width - 1):
-        raise ValueError("tla.sort_pairs requires power-of-two N in [32, 4096]")
+    if not 32 <= width <= 4096 or width % 32:
+        raise ValueError("tla.sort_pairs requires N to be a multiple of 32 in [32, 4096]")
     values = (scores, indices, dst, scratch)
     for name, value in zip(("scores", "indices", "dst", "scratch"), values):
         if type(value.offset) is not int or value.offset < 0 or value.offset % 8:
@@ -115,7 +114,7 @@ def merge_sort(src, dst, run_size, _semantic=None):
 def sort_pairs(scores, indices, dst, scratch, _semantic=None):
     """Sort FP32 scores descending and preserve each opaque uint32 index payload.
 
-    ``scores`` and ``indices`` contain N elements, where N is a power of two in
+    ``scores`` and ``indices`` contain N elements, where N is a multiple of 32 in
     [32, 4096]. ``dst`` holds 2*N FP32 slots alternating scores and raw uint32
     payload bits. Read indices with a bitcast to uint32. ``scratch`` holds
     2*N uint32 words. All buffers must be contiguous UB buffers with a

@@ -100,3 +100,30 @@ def test_tanh_high_precision():
     y_cal = torch.empty_like(x0)
     triton_tanh_high_precision[(1, )](x0, y_cal, N=x0.numel())
     torch.testing.assert_close(y_cal.cpu(), y_ref.cpu(), rtol=0, atol=0)
+
+
+@triton.jit
+def triton_tanh_large_block(in_ptr0, out_ptr0, N: tl.constexpr):
+    offsets = tl.arange(0, N)
+    x0 = tl.load(in_ptr0 + offsets)
+    tmp = libdevice.tanh(x0)
+    tl.store(out_ptr0 + offsets, tmp)
+
+
+@pytest.mark.skipif(
+    not target.arch.startswith(("Ascend910B", "Ascend910_93")),
+    reason="A3 large-block tanh workspace regression",
+)
+def test_tanh_fp32_large_block_a3():
+    n = 16384
+    x0 = test_common.generate_tensor((n, ), "float32").npu()
+    y_ref = torch_tanh(x0)
+    y_cal = torch.empty_like(x0)
+
+    compiled = triton_tanh_large_block.warmup(x0, y_cal, N=n, grid=(1, ))
+    ttir = compiled.asm.get("ttir", "")
+    assert "__hmf_tanh_fp32" in ttir
+    assert "extra_buffers_sizes = [6144]" in ttir
+
+    triton_tanh_large_block[(1, )](x0, y_cal, N=n)
+    test_common.validate_cmp("float32", y_cal, y_ref)

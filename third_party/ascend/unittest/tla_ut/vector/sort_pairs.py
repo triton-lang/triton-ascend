@@ -12,7 +12,7 @@ import triton.language.extra.tla as tla
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utils.tla_test_utils import compile_offline, lower_offline, get_stages, check_kernel_binary
 
-SIZES = (32, 64, 128, 256, 512, 1024, 2048, 4096)
+SIZES = (32, 64, 96, 128, 160, 256, 512, 1024, 1152, 1280, 2048, 4064, 4096)
 PATTERNS = ('random', 'ascending', 'descending', 'equal', 'duplicates', 'negative', 'extremes', 'infinity',
             'signed_zero')
 
@@ -207,7 +207,14 @@ def test_ir():
         assert 'hivm.hir.vsort_pairs' in text
         assert 'hivm.vector_function' not in text
         lower_offline(mod, ctx)
-    print('IR PASS: sort_pairs 8 sizes at offset 0')
+    for n in (16, 48, 4128):
+        try:
+            compile_offline(sort_kernel, signature, {'N': n})
+        except Exception as error:
+            assert 'multiple of 32 in [32, 4096]' in str(error), str(error)
+        else:
+            raise AssertionError(f'sort_pairs accepted N={n}')
+    print(f'IR PASS: sort_pairs {len(SIZES)} sizes at offset 0')
 
 
 def main():

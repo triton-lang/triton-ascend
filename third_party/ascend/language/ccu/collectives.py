@@ -175,6 +175,12 @@ def _prestage_and_agree_gm_peer_args(
     return staged_ptr
 
 
+def _get_current_npu_stream() -> object:
+    if not hasattr(torch, "npu"):
+        import torch_npu  # noqa: F401
+    return torch.npu.current_stream()
+
+
 def _maybe_ccu_stream_ctx(ctx: object, on_ccu_stream: bool):
     if on_ccu_stream:
         return nullcontext()
@@ -620,7 +626,7 @@ def ccu_all_to_all_single(
                 did_src_clone = True
             src_handle = ctx.tensor_ptr_and_token(src_tensor_a2a)
             ctx.tensor_ptr_and_token(output)
-            caller_stream = torch.npu.current_stream()
+            caller_stream = _get_current_npu_stream()
             sync_fn_a2a = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_a2a):
                 sync_fn_a2a(caller_stream)
@@ -703,7 +709,7 @@ def ccu_all_to_all_single(
     in_ptr, in_tok = src_handle
 
     if caller_stream is None:
-        caller_stream = torch.npu.current_stream()
+        caller_stream = _get_current_npu_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
 
     peer_set_a2a = set(ctx.ordered_peers)
@@ -874,7 +880,7 @@ def ccu_all_to_all_v_gm(
                 desc_flat = _detach_tensor(desc_tensor).view(-1)
             src_handle_gm = ctx.tensor_ptr_and_token(src_tensor)
             desc_ptr, _ = ctx.tensor_ptr_and_token(desc_tensor)
-            caller_stream = torch.npu.current_stream()
+            caller_stream = _get_current_npu_stream()
             sync_fn_gm = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_gm):
                 sync_fn_gm(caller_stream)
@@ -906,7 +912,7 @@ def ccu_all_to_all_v_gm(
     in_ptr, in_tok = src_handle_gm
 
     if caller_stream is None:
-        caller_stream = torch.npu.current_stream()
+        caller_stream = _get_current_npu_stream()
     on_ccu_stream_gm = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
     ov_gm = _record_overlapping_versions(output, input, gm_descriptor)
     peer_pairs: list[int] = []
@@ -1037,7 +1043,7 @@ def ccu_all_gather_into_tensor(
             _prewarm_cached_kernel(ctx, "_k_p2p_multi", "_build_p2p_multi_kernel", "launch_p2p_multi")
             src_handle_ag = ctx.tensor_ptr_and_token(input)
             ctx.tensor_ptr_and_token(output)
-            caller_stream = torch.npu.current_stream()
+            caller_stream = _get_current_npu_stream()
             sync_fn_ag = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_ag):
                 sync_fn_ag(caller_stream)
@@ -1098,7 +1104,7 @@ def ccu_all_gather_into_tensor(
         raise RuntimeError("ccu_all_gather_into_tensor missing prepared source handle")
     in_ptr, in_tok = src_handle_ag
     if caller_stream is None:
-        caller_stream = torch.npu.current_stream()
+        caller_stream = _get_current_npu_stream()
 
     dst_off = rank * shard_bytes
     peer_quads: list[int] = []
@@ -1196,7 +1202,7 @@ def ccu_reduce_scatter_tensor(
         try:
             src_handle_rs = ctx.tensor_ptr_and_token(input)
             ctx.tensor_ptr_and_token(output)
-            caller_stream = torch.npu.current_stream()
+            caller_stream = _get_current_npu_stream()
             sync_fn_rs = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_rs):
                 sync_fn_rs(caller_stream)
@@ -1242,7 +1248,7 @@ def ccu_reduce_scatter_tensor(
         raise RuntimeError("ccu_reduce_scatter_tensor missing prepared source handle")
     in_ptr, in_tok = src_handle_rs
     if caller_stream is None:
-        caller_stream = torch.npu.current_stream()
+        caller_stream = _get_current_npu_stream()
 
     peer_triples: list[int] = []
     for peer in ctx.ordered_peers:
@@ -1342,7 +1348,7 @@ def ccu_all_to_all_reduce(
         try:
             src_handle_ar = ctx.tensor_ptr_and_token(peer_inputs)
             ctx.tensor_ptr_and_token(output)
-            caller_stream = torch.npu.current_stream()
+            caller_stream = _get_current_npu_stream()
             sync_fn_a2ar = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_a2ar):
                 sync_fn_a2ar(caller_stream)
@@ -1380,7 +1386,7 @@ def ccu_all_to_all_reduce(
         raise RuntimeError("ccu_all_to_all_reduce missing prepared source handle")
     in_ptr, in_tok = src_handle_ar
     if caller_stream is None:
-        caller_stream = torch.npu.current_stream()
+        caller_stream = _get_current_npu_stream()
 
     peer_triples: list[int] = []
     for peer in ctx.ordered_peers:
@@ -1511,7 +1517,7 @@ def ccu_all_reduce(
         return None
 
     try:
-        caller_stream = torch.npu.current_stream()
+        caller_stream = _get_current_npu_stream()
         ov_ar = _record_overlapping_versions(output, input)
         in_det = _detach_tensor(input)
     except Exception as exc:

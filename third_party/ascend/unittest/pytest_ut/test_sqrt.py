@@ -22,6 +22,8 @@ import pytest
 
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
+from triton.language.extra.cann import libdevice
 import test_common
 
 import torch
@@ -92,3 +94,27 @@ def test_elementwsie_common(dtype, sigtype, N, NUMEL):
     print(out)
 
     test_common.validate_cmp(sigtype, out, ans)
+
+
+@triton.jit
+def _sqrt_rounding_kernel(x_ptr, out_ptr, mode: tl.constexpr):
+    i = tl.arange(0, 1)
+    x = tl.load(x_ptr + i)
+    if mode == "rd":
+        result = libdevice.sqrt_rd(x)
+    else:
+        result = libdevice.sqrt_rn(x)
+    tl.store(out_ptr + i, result)
+
+
+# Issue #3962. Check the exact FP32 encoding for each rounding mode.
+@pytest.mark.skipif(arch_generation() != AscendArchGen.GEN5, reason="Requires the A5 libdevice bitcode")
+@pytest.mark.parametrize("mode, value, bits", [
+    ("rd", 5, 0x400F1BBC),
+    ("rn", 7, 0x402953FD),
+])
+def test_libdevice_sqrt_rounding(mode, value, bits):
+    x = torch.tensor([value], dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    _sqrt_rounding_kernel[(1, )](x, out, mode)
+    assert out.cpu().view(torch.int32).item() == bits

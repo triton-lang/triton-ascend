@@ -51,8 +51,8 @@ def test_ir(masked, output_dir=None):
 
 
 @pytest.mark.parametrize("operand,error,match", [
-    (tl.tensor(None, tl.pointer_type(tl.int32)), TypeError, "expects a GM or UB tla.buffer"),
-    (tla.buffer(None, tla.buffer_type((1, ), tl.int32, "l1")), TypeError, "expects a GM or UB tla.buffer"),
+    (tl.tensor(None, tl.pointer_type(tl.int32)), TypeError, "expects a GM, UB or SSBUF tla.buffer"),
+    (tla.buffer(None, tla.buffer_type((1, ), tl.int32, "l1")), TypeError, "expects a GM, UB or SSBUF tla.buffer"),
     (tla.buffer(None, tla.buffer_type((2, 1), tl.int32)), ValueError, "single-element"),
     (tla.buffer(None, tla.buffer_type((None, ), tl.int32)), ValueError, "single-element"),
     (tla.buffer(None, tla.buffer_type((1, ), tl.int1)), TypeError, "byte-addressable"),

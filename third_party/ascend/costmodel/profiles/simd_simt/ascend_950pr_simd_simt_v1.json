@@ -273,6 +273,320 @@
           "unknown_contention_multiplier": 1
         },
         "operations": {
+          "add.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "fadd.f32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "fadd.f16.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: controlled SIMD contiguous f16 atomic_add used minus unused on Ascend950PR (P=56, B=512..4096, delta 71.3..76.5us, matches f32 software spinlock delta within 2%).",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "fadd.bf16.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: controlled SIMD contiguous bf16 atomic_add used minus unused on Ascend950PR (P=56, B=512..4096, delta 62.1..74.8us, matches f32 software spinlock delta).",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "max.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "min.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "and.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.35216924,
+            "operation_startup_system_cycles": 790000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "and.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.16154655,
+            "operation_startup_system_cycles": 180000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "or.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.32290344,
+            "operation_startup_system_cycles": 260000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "or.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.16621656,
+            "operation_startup_system_cycles": 180000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "xor.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.3982535,
+            "operation_startup_system_cycles": 260000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "xor.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.18127428,
+            "operation_startup_system_cycles": 180000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "fadd.f32.contiguous": {
+            "logical_elements_per_system_cycle": 88.1964,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "fadd.f16.contiguous": {
+            "logical_elements_per_system_cycle": 38.8626,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "fadd.bf16.contiguous": {
+            "logical_elements_per_system_cycle": 38.8626,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address bf16 atomic_add sweep on Ascend950PR (P=56, B=512..4096, 1.68..1.80us, matches fadd.f16.contiguous MTE3 write).",
+            "confidence": "high"
+          },
+          "umax.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.3097,
+            "operation_startup_system_cycles": 52566.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address u32 atomic_max sweep on Ascend950PR (P=56, B=512..4096, 51.2..65.1us); SIMD lowers umax to software spinlock regardless of result_used.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "umin.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.3097,
+            "operation_startup_system_cycles": 52566.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address u32 atomic_min sweep on Ascend950PR (P=56, B=1024..2048, 58.6..60.8us); SIMD lowers umin to software spinlock regardless of result_used.",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "add.i32.contiguous": {
+            "logical_elements_per_system_cycle": 400.0,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "add.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.1998,
+            "operation_startup_system_cycles": 50752,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "max.f32.contiguous": {
+            "logical_elements_per_system_cycle": 88.1964,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Controlled SIMD contiguous f32 atomic_max vs atomic_add sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program (identical within 2% to fadd.f32.contiguous).",
+            "confidence": "high"
+          },
+          "max.f32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: controlled SIMD contiguous f32 atomic_max used minus unused on Ascend950PR (matches fadd.f32.contiguous.result_used within 2%).",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "max.i32.contiguous": {
+            "logical_elements_per_system_cycle": 61.9495,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "max.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.1639,
+            "operation_startup_system_cycles": 49850,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "min.f32.contiguous": {
+            "logical_elements_per_system_cycle": 88.1964,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Controlled SIMD contiguous f32 atomic_min vs atomic_add sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program (identical within 2% to fadd.f32.contiguous).",
+            "confidence": "high"
+          },
+          "min.f32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.63716,
+            "operation_startup_system_cycles": 71125.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: controlled SIMD contiguous f32 atomic_min used minus unused on Ascend950PR (matches fadd.f32.contiguous.result_used within 2%).",
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
+          },
+          "min.i32.contiguous": {
+            "logical_elements_per_system_cycle": 400.0,
+            "operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "min.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.1594,
+            "operation_startup_system_cycles": 48947,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "exch.f32.contiguous": {
+            "logical_elements_per_system_cycle": 0.5372,
+            "operation_startup_system_cycles": 48271,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "exch.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.798,
+            "operation_startup_system_cycles": 49850,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "exch.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.1888,
+            "operation_startup_system_cycles": 47594,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "cas.f32.contiguous": {
+            "logical_elements_per_system_cycle": 0.4225,
+            "operation_startup_system_cycles": 49850,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "cas.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.4664,
+            "operation_startup_system_cycles": 820000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 100.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "cas.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.1571,
+            "operation_startup_system_cycles": 320000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
           "loaded_index": {
             "logical_elements_per_system_cycle": 0.0076,
             "single_physical_program_logical_elements_per_system_cycle": 0.0086464095358345,
@@ -780,6 +1094,290 @@
           "unknown_contention_multiplier": 1
         },
         "operations": {
+          "add.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium"
+          },
+          "fadd.f32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium"
+          },
+          "max.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium"
+          },
+          "max.f32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium"
+          },
+          "min.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium"
+          },
+          "min.f32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
+            "confidence": "medium"
+          },
+          "umax.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: controlled SIMT contiguous u32 atomic_max used minus unused on Ascend950PR (P=56, B=512..4096, delta 11.93..116.55us, slope 29.6 cyc/elem vs 31.3 cyc/elem).",
+            "confidence": "medium"
+          },
+          "umin.i32.contiguous.result_used": {
+            "logical_elements_per_system_cycle": 0.03194,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Used-result delta: controlled SIMT contiguous u32 atomic_min used minus unused on Ascend950PR (P=56, B=1024..2048, delta 27.16..60.40us, matches umax.i32).",
+            "confidence": "medium"
+          },
+          "and.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.0151,
+            "per_physical_program_element_system_cycles": 0.00010,
+            "operation_startup_system_cycles": 0.0,
+            "body_system_cycles_by_logical_elements": {
+              "64": 11000.0,
+              "256": 16950.0,
+              "512": 33900.0,
+              "1024": 67800.0,
+              "2048": 135600.0
+            },
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium"
+          },
+          "and.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.0138,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium"
+          },
+          "or.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.0151,
+            "per_physical_program_element_system_cycles": 0.00010,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium"
+          },
+          "or.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.0138,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium"
+          },
+          "xor.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.0151,
+            "per_physical_program_element_system_cycles": 0.00010,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium"
+          },
+          "xor.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.0138,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
+            "confidence": "medium"
+          },
+          "fadd.f32.contiguous": {
+            "logical_elements_per_system_cycle": 97.3659,
+            "operation_startup_system_cycles": 2707,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program, fitted as startup plus rate.",
+            "confidence": "high"
+          },
+          "add.i32.contiguous": {
+            "logical_elements_per_system_cycle": 43.5135,
+            "operation_startup_system_cycles": 2481,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program, fitted as startup plus rate.",
+            "confidence": "high"
+          },
+          "max.f32.contiguous": {
+            "logical_elements_per_system_cycle": 18.9047,
+            "operation_startup_system_cycles": 2256,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program, fitted as startup plus rate.",
+            "confidence": "high"
+          },
+          "max.i32.contiguous": {
+            "logical_elements_per_system_cycle": 129.1628,
+            "operation_startup_system_cycles": 2707,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program, fitted as startup plus rate.",
+            "confidence": "high"
+          },
+          "min.f32.contiguous": {
+            "logical_elements_per_system_cycle": 400.0,
+            "operation_startup_system_cycles": 2481,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program, fitted as startup plus rate.",
+            "confidence": "high"
+          },
+          "min.i32.contiguous": {
+            "logical_elements_per_system_cycle": 400.0,
+            "operation_startup_system_cycles": 2707,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program, fitted as startup plus rate.",
+            "confidence": "high"
+          },
+          "umax.i32.contiguous": {
+            "logical_elements_per_system_cycle": 129.1628,
+            "operation_startup_system_cycles": 200.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address u32 atomic_max sweep on Ascend950PR (P=56, B=512..4096, 2.42..4.00us, native RED.G.MAX matching max.i32.contiguous).",
+            "confidence": "high"
+          },
+          "umin.i32.contiguous": {
+            "logical_elements_per_system_cycle": 400.0,
+            "operation_startup_system_cycles": 200.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address u32 atomic_min sweep on Ascend950PR (P=56, B=1024..2048, 2.52..2.91us, native RED.G.MIN matching min.i32.contiguous).",
+            "confidence": "high"
+          },
+          "exch.f32.contiguous": {
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "exch.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.0230,
+            "per_physical_program_element_system_cycles": 0.00015,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "cas.f32.contiguous": {
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "cas.i32.contiguous": {
+            "logical_elements_per_system_cycle": 0.0230,
+            "per_physical_program_element_system_cycles": 0.00015,
+            "operation_startup_system_cycles": 0.0,
+            "body_system_cycles_by_logical_elements": {
+              "64": 20500.0,
+              "256": 11130.0,
+              "512": 22260.0,
+              "1024": 44520.0,
+              "2048": 89040.0,
+              "4096": 178080.0
+            },
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "add.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.0213,
+            "operation_startup_system_cycles": 3158,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "max.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.0342,
+            "operation_startup_system_cycles": 2481,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "min.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.022,
+            "operation_startup_system_cycles": 2932,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "exch.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "cas.i64.contiguous": {
+            "logical_elements_per_system_cycle": 0.0205,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high"
+          },
+          "fadd.f16.contiguous": {
+            "logical_elements_per_system_cycle": 0.0203,
+            "operation_startup_system_cycles": 9474,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. Already lowers to 32-bit packed ATOM.G.CAS so result_used adds zero extra delta.",
+            "confidence": "high"
+          },
+          "fadd.bf16.contiguous": {
+            "logical_elements_per_system_cycle": 0.0205,
+            "operation_startup_system_cycles": 10150,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. Already lowers to 32-bit packed ATOM.G.CAS so result_used adds zero extra delta.",
+            "confidence": "high"
+          },
           "fadd.f32": {
             "logical_elements_per_system_cycle": 4096,
             "operation_startup_system_cycles": 0,

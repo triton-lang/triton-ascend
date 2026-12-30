@@ -304,6 +304,11 @@ struct StageMemoryAccess {
   /// used to pair EVEN (`2*i`) and ODD (`2*i+1`) S=2 stores for Interleave.
   std::optional<int64_t> constantBaseOffsetMod2;
 
+  /// Warp loads already excluded by the row mask, per occurrence.
+  int64_t inactiveRowWarpInstructions = 0;
+  /// The generic service bound jointly prices both sides of this pair.
+  bool hasComplementaryRowMask = false;
+
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
   int64_t rowBytes() const;
@@ -338,6 +343,8 @@ struct ContiguousOpDesc {
   uint64_t basePointerId = 0;
   bool isStride2D = false;
   bool depOnLoad = true;
+  /// Both loads share one tile, but their runtime split is unknown.
+  bool splitComplementaryRows = false;
   double count = 1.0;
   int64_t simtPtrVecBytes = 16;
   int64_t simtMaskVecBytes = 16;
@@ -709,6 +716,8 @@ struct StageResourceCycles {
   /// Unified contiguous load/store completion for all K iterations of one
   /// physical superblock wave (not multiplied by K or F again).
   double contiguousMemoryTotal = 0.0;
+  /// True when the contiguous model owns the stage schedule. A partial
+  /// transfer cost inside a row reduction keeps the reduction schedule.
   bool contiguousMemoryClaimed = false;
   int64_t contiguousMemoryClaimedOps = 0;
   /// Unified strided load/store completion for all K iterations of one
@@ -751,6 +760,8 @@ struct StageImplementationCost {
   /// Per-AIV work before SuperBlock replication. LogicalStageCost::workload
   /// remains the original, mode-independent logical-program workload.
   std::optional<StageWorkload> perAivWorkload;
+  /// Exposed fill latency saved after the first SIMD program on each core.
+  double simdScalarLoadRepeatCredit = 0.0;
   /// Predicated body cycles, indexed by active programs minus one.
   /// Empty when no predicated-tail formula is available.
   std::vector<double> predicatedTailBodyCycles;

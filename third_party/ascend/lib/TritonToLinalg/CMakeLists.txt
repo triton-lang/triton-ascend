@@ -12,6 +12,7 @@ add_triton_library(TritonToLinalg
         HoistBroadcast.cpp
         BlockPtrAnalysis.cpp
         DescriptorConverter.cpp
+        MarkRedundantReduceIndexPass.cpp
         MarkTensorKindPass.cpp
         DevicePrintRewrite.cpp
         DeduplicateDebugNopsPass.cpp

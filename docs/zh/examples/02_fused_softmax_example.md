@@ -1,10 +1,6 @@
 # 融合Softmax（Fused Softmax）
 
-在本节中，我们将使用Triton编写一个融合的softmax操作的程序。
-在此过程中，你会学习到：
-
-- 内核融合对于带宽受限操作的优势
-- Triton中的缩减操作
+本示例将逐行Softmax的最大值与求和规约（沿列合并为每行一个值）、取指数和归一化合成一次内核调用，减少中间结果在全局内存中的往返。下面先用PyTorch写出参考实现，再比较融合内核的输出。
 
 ## 原生PyTorch逐行进行Softmax计算
 
@@ -17,19 +13,19 @@ import triton.language as tl
 
 def naive_softmax(x):
     """
-    我们减去最大元素以避免溢出。Softmax对于这种偏移是不变的。
+    Subtract the maximum to avoid overflow. This shift leaves softmax unchanged.
     """
-    # 读取MN个元素；写入M个元素
+    # Read M*N elements and write M elements.
     x_max = x.max(dim=1)[0]
-    # 读取MN + M个元素；写入MN个元素
+    # Read M*N + M elements and write M*N elements.
     z = x - x_max[:, None]
-    # 读取MN个元素；写入MN个元素
+    # Read M*N elements and write M*N elements.
     numerator = torch.exp(z)
-    # 读取MN个元素；写入M个元素
+    # Read M*N elements and write M elements.
     denominator = numerator.sum(dim=1)
-    # 读取MN + M个元素；写入MN个元素
+    # Read M*N + M elements and write M*N elements.
     ret = numerator / denominator[:, None]
-    # 总计：读取5MN + 2M个元素；写入3MN + 2M个元素
+    # Total: read 5*M*N + 2*M elements and write 3*M*N + 2*M elements.
     return ret
 ```
 
@@ -42,38 +38,40 @@ def naive_softmax(x):
 
 ## 计算内核
 
-softmax内核工作原理如下：每个计算单元（program）以程序数量为步长加载输入矩阵X的一组行数据，执行归一化处理后，将结果写入输出矩阵Y。
-注意：Triton的一个重要限制是每个块必须包含2的幂个元素，因此，如果我们要处理任意可能的输入形状，需要在内部「填充」每一行，并确保内存操作正确性。
+softmax内核工作原理如下：每个内核程序实例（program）以程序数量为步长加载输入矩阵X的一组行数据，执行归一化处理后，将结果写入输出矩阵Y。
+注意：Triton的一个重要限制是每个块必须包含2的幂个元素，因此，如果我们要处理任意可能的输入形状，需要在内部“填充”每一行，并确保内存操作正确性。
 
 ```python
 @triton.jit
 def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride, n_rows, n_cols, BLOCK_SIZE: tl.constexpr):
-    # 程序起始行
+    # Input and output are row-major matrices. Both row strides are measured in elements.
+    # BLOCK_SIZE covers a full row. Fill unused lanes with negative infinity so they do not affect the reductions.
+    # First row assigned to this program.
     row_start = tl.program_id(0)
     row_step = tl.num_programs(0)
     for row_idx in tl.range(row_start, n_rows, row_step):
-        # 步长表示我们需要对指针增加多少以推进1行
+        # The row stride is the number of elements to advance to the next row.
         row_start_ptr = input_ptr + row_idx * input_row_stride
-        # 块大小是大于n_cols的下一个二的幂，因此我们可以适配
-        # 单个块中的行
+        # Choose a power-of-two block large enough
+        # to hold the entire row.
         col_offsets = tl.arange(0, BLOCK_SIZE)
         input_ptrs = row_start_ptr + col_offsets
-        # 将行加载到SRAM中，使用掩码，因为BLOCK_SIZE可能大于n_cols
+        # Load the row into SRAM, masking any lanes beyond n_cols.
         mask = col_offsets < n_cols
         row = tl.load(input_ptrs, mask=mask, other=-float('inf'))
-        # 为了数值稳定性而减去最大值
+        # Subtract the maximum for numerical stability.
         row_minus_max = row - tl.max(row, axis=0)
-        # 请注意，Triton中的指数运算速度很快，但是是近似的。
+        # Triton's exponential is fast and approximate.
         numerator = tl.exp(row_minus_max)
         denominator = tl.sum(numerator, axis=0)
         softmax_output = numerator / denominator
-        # 将输出写回DRAM
+        # Write the result back to DRAM.
         output_row_start_ptr = output_ptr + row_idx * output_row_stride
         output_ptrs = output_row_start_ptr + col_offsets
         tl.store(output_ptrs, softmax_output, mask=mask)
 ```
 
-我们可以创建一个辅助函数，该函数能够将内核及其元参数加入执行队列，以处理任意给定的输入张量。
+可创建一个辅助函数，该函数能够将内核及其元参数加入执行队列，以处理任意给定的输入张量。
 
 ```python
 kernels = {}
@@ -81,15 +79,15 @@ kernels = {}
 def softmax(x):
     n_rows, n_cols = x.shape
 
-    # 每次循环迭代的块大小是大于或等于`x`列数的最小二的幂
+    # Use the smallest power of two that can hold all columns of x.
     BLOCK_SIZE = triton.next_power_of_2(n_cols)
-    # 分配输出空间
+    # Allocate the output tensor.
     y = torch.empty_like(x)
 
-    # 以BLOCK_SIZE为键缓存内核和程序数，避免同一块大小重复编译。
+    # Cache the kernel and program count by BLOCK_SIZE to avoid recompiling for the same block size.
     kernel, num_programs = kernels.get(BLOCK_SIZE, (None, 0))
     if kernel is None:
-        num_programs = 32  # 每个内核固定启动32个程序并行处理，随后按行数n_rows截断
+        num_programs = 32  # Start with 32 programs and limit the launch to the number of rows.
         kernel = softmax_kernel
         kernels[BLOCK_SIZE] = (kernel, num_programs)
 
@@ -112,7 +110,7 @@ def softmax(x):
 需要在一个具有不规则行和列数的矩阵上测试处理好的内核，此举可以验证Padding机制是否起作用。
 
 ```python
-torch.manual_seed(0)    # 固定随机种子，保证结果可复现
+torch.manual_seed(0)    # Set the random seed for reproducible inputs.
 x = torch.randn(1823, 781, device='npu')
 y_triton = softmax(x)
 y_torch = torch.softmax(x, axis=1)

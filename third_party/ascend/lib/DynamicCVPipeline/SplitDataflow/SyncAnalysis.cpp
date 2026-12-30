@@ -64,18 +64,18 @@ void mlir::triton::analyzeDepLoopInfo(ModuleOp module, DependencyInfo &dep) {
 
 namespace {
 
-// Assign flag IDs by reusing those from the dominant loop region:
-// dependencies are grouped by loop depth and loop region, then regions other
-// than the one with the most dependencies reuse its unique IDs round-robin.
-// Dependencies in the dominant region retain their IDs and do not need
-// start/end synchronization; reused dependencies do.
-void assignDepFlagIds(llvm::SmallVector<DependencyInfo> &deps) {
+// Reuse flag IDs within a single dependency class. Dependencies are grouped by
+// loop depth and loop region, then regions other than the one with the most
+// dependencies reuse its unique IDs round-robin. Dependencies in the dominant
+// region retain their IDs and do not need start/end synchronization; reused
+// dependencies do.
+void reuseFlagsWithinClass(llvm::SmallVector<DependencyInfo *> &classDeps) {
   llvm::DenseMap<int, llvm::SmallVector<DependencyInfo *>> loopDepthGroups;
-  for (auto &dep : deps) {
-    if (!dep.loopRegion || dep.loopDepth == 0 || dep.flagId < 0) {
+  for (auto *dep : classDeps) {
+    if (!dep->loopRegion || dep->loopDepth == 0 || dep->flagId < 0) {
       continue;
     }
-    loopDepthGroups[dep.loopDepth].push_back(&dep);
+    loopDepthGroups[dep->loopDepth].push_back(dep);
   }
 
   for (auto &[loopDepth, depList] : loopDepthGroups) {
@@ -132,6 +132,16 @@ void assignDepFlagIds(llvm::SmallVector<DependencyInfo> &deps) {
   }
 }
 
+// Convenience overload for a dependency list that forms a single class.
+void reuseFlagsWithinClass(llvm::SmallVector<DependencyInfo> &deps) {
+  llvm::SmallVector<DependencyInfo *> classDeps;
+  classDeps.reserve(deps.size());
+  for (auto &dep : deps) {
+    classDeps.push_back(&dep);
+  }
+  reuseFlagsWithinClass(classDeps);
+}
+
 // Remap all distinct IDs to a contiguous range starting at zero, preserving
 // the relationship between dependencies that share an ID.
 void remapFlagIdsToContinuous(
@@ -158,7 +168,7 @@ void remapFlagIdsToContinuous(
 
 } // namespace
 
-void mlir::triton::analyzeSyncReuse(DataDependencyInfo &info, ModuleOp module) {
+void mlir::triton::analyzeSyncReuse(DataDependencyInfo &info) {
   int flag_id = 0;
   auto initFlagIds = [&](llvm::SmallVector<DependencyInfo> &deps) {
     for (auto &dep : deps) {
@@ -171,13 +181,35 @@ void mlir::triton::analyzeSyncReuse(DataDependencyInfo &info, ModuleOp module) {
   initFlagIds(info.getC2VDependencies());
   initFlagIds(info.getMemoryDependencies());
 
-  if (isOutlineReuseBlacklistKernel(module)) {
-    return;
-  }
+  // Reuses flags only within one pipe direction:
+  //   * V2C: single direction, reused in place.
+  //   * C2V: regular class plus the isVFReuseAndStore class
+  //   * memory: mixes CUBE->VECTOR and VECTOR->CUBE dependencies
+  reuseFlagsWithinClass(info.getV2CDependencies());
 
-  assignDepFlagIds(info.getV2CDependencies());
-  assignDepFlagIds(info.getC2VDependencies());
-  assignDepFlagIds(info.getMemoryDependencies());
+  llvm::SmallVector<DependencyInfo *> c2vDeps;
+  llvm::SmallVector<DependencyInfo *> vfReuseDeps;
+  for (auto &dep : info.getC2VDependencies()) {
+    if (dep.isVFReuseAndStore) {
+      vfReuseDeps.push_back(&dep);
+    } else {
+      c2vDeps.push_back(&dep);
+    }
+  }
+  reuseFlagsWithinClass(c2vDeps);
+  reuseFlagsWithinClass(vfReuseDeps);
+
+  llvm::SmallVector<DependencyInfo *> memC2VDeps;
+  llvm::SmallVector<DependencyInfo *> memV2CDeps;
+  for (auto &dep : info.getMemoryDependencies()) {
+    if (dep.type == DependencyType::CubeToVector) {
+      memC2VDeps.push_back(&dep);
+    } else {
+      memV2CDeps.push_back(&dep);
+    }
+  }
+  reuseFlagsWithinClass(memC2VDeps);
+  reuseFlagsWithinClass(memV2CDeps);
 
   llvm::SmallVector<llvm::SmallVector<DependencyInfo> *> depLists;
   depLists.push_back(&info.getV2CDependencies());

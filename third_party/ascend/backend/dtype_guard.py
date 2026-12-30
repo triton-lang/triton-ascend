@@ -113,8 +113,9 @@ DTYPE_DISPLAY_NAMES = {
     "fp64": "float64",
     "fp8e4m3": "float8e4m3",
     "fp8e5m2": "float8e5m2",
+    "hif8": "hifloat8",
     "bool": "bool",
-    "int1": "int1",
+    "int1": "bool",
     "fp8e4nv": "float8e4m3fn",
     "fp8e4b8": "float8e4m3fnuz",
     "fp8e4b15": "float8e4m3b11us",
@@ -134,6 +135,8 @@ def _canonical_token(name):
     """
     if name == "int1":
         return "bool"
+    if name == "hifloat8":
+        return "hif8"
     if name in FP8E4_DTYPES:
         return "fp8e4m3"
     if name in FP8E5_DTYPES:

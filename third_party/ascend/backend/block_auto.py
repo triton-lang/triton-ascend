@@ -5,6 +5,19 @@ import hashlib
 from pathlib import Path
 import tempfile
 
+from .block_batching_worker import (_CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS, _cacheable_decline,
+                                    _plan_decline_payload)
+
+# These proofs can depend on the requested grid, axis or layout. Only the
+# full selection key captures that context. Keep the launch fast path stricter.
+_SELECTION_DECLINES = _CACHEABLE_DECLINES | frozenset("""
+CV_BATCH_REDUCTION_MASK_NOT_PROVEN CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN
+LOOP_POINTWISE_MEMORY_VIEW_REQUIRED UNPROVEN_MEMORY_NONINTERFERENCE UNPROVEN_POSITIVE_LOOP_STEP
+UNSUPPORTED_EFFECT UNSUPPORTED_EXTERNAL_FUNCTION UNSUPPORTED_OPERATION_ATTRIBUTE UNSUPPORTED_REDUCTION_TYPE
+VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED VV_POINTWISE_MEMORY_VIEW_REQUIRED VV_SCAN_DOMAIN_NOT_SUPPORTED
+VV_SYMBOLIC_LAYOUT_NOT_PROVEN
+""".split())
+
 
 class _NotApplicable(ValueError):
     """A modeled compiler decline, not an unexpected frontend error."""
@@ -16,34 +29,30 @@ class _SelectionMiss(Exception):
 
 def _cacheable_candidate(row):
     """Whether this candidate reaches the same outcome on the same inputs."""
-    from .block_batching_worker import _CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS
     status = row.get("status")
-    if status == "TTIR_COST_ESTIMATED":
+    if status in ("TTIR_COST_ESTIMATED", "AUTO_POLICY_EXCLUDED"):
         return True
     # _NotApplicable carries a modeled decline reason, never a frontend crash.
     if status == "COMPILE_REJECTED":
-        return row.get("error") in _CACHEABLE_DECLINES
+        return row.get("error") in _SELECTION_DECLINES
     # A limit of the cost model is a property of the TTIR, and the request
     # identity already covers the backend revision that model ships with.
     if status == "TTIR_MODEL_UNSUPPORTED":
-        return row.get("error") in _DETERMINISTIC_MODEL_LIMITS
+        return (row.get("model_limit") == "UNSUPPORTED_OPERATION" or row.get("error") in _DETERMINISTIC_MODEL_LIMITS)
     return False
 
 
 def _cacheable_selection(report):
-    from .block_batching_worker import _cacheable_decline
+    """Check the ranked candidates and any probes discarded during planning."""
     selection = report["selection"]
-    # A decision persists when every outcome behind it reproduces, not only
-    # when the model priced everything. A kernel the model cannot price is a
-    # stable fact about that kernel, so each process rediscovering it buys
-    # nothing. Resource limits and abnormal exits still arrive as a
-    # failure_kind and stay retryable.
-    return (not selection.get("failure_kind")
-            and all(_cacheable_candidate(row) for row in selection["candidates"].values()) and all(
-                _cacheable_decline({k: v
-                                    for k, v in decline.items()
-                                    if k not in ("factor", "axis")})
-                for decline in report["plan"].get("declines", ())))
+    if selection.get("failure_kind") or selection.get("compile_rejections"):
+        return False
+    candidates = selection["candidates"]
+    if selection.get("selected_key") not in candidates:
+        return False
+    return all(_cacheable_candidate(row) for row in candidates.values()) and all(
+        _cacheable_decline(_plan_decline_payload(decline), reasons=_SELECTION_DECLINES)
+        for decline in report["plan"].get("declines", ()))
 
 
 class _SelectionCache:
@@ -117,6 +126,19 @@ def candidate_plan(contract, *, probe, axis=-1):
     return _native("plan", contract, axis=axis, reports=reports)
 
 
+def _has_grouped_scalar_stores(report):
+    if report.get("vv_lowering") != "vector_lanes_v1" or report["operations"].get("tt.store", 0) < 2:
+        return False
+    # jointScalarStoreEffects gives adjacent scalar fields one non-scalar write
+    # domain. If the layout kept the stores separate, each lane writes a different record.
+    effects = report["guard"]["accesses"]
+    for layout in report["layout"]["accesses"]:
+        effect = effects[layout["access_id"]]
+        if effect["write"] and effect["shape"] and not layout["original_shape"] and not layout["rewritten"]:
+            return True
+    return False
+
+
 def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments, output):
     """Child-only frontend work. Retain the winner's exact TTIR for compilation."""
     from triton import knobs
@@ -180,6 +202,11 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
             continue
         module, metadata, _ = frontends[requested_axis, factor]
         selected_axis = report.get("selected_axis", -1)
+        if _has_grouped_scalar_stores(report):
+            rows.append(
+                dict(factor=factor, axis=selected_axis, requested_axis=requested_axis, status="AUTO_POLICY_EXCLUDED",
+                     reason="VV_GROUPED_SCALAR_STORES"))
+            continue
         merge_kind = spec.get("merge_kind", "unmerged" if factor == 1 else "vv")
         config = dict(contract=contract, scalar_arguments=scalar_arguments, factor=factor, axis=selected_axis, cv=cv,
                       arch=arch, cores=cores, merge_kind=merge_kind,
@@ -188,7 +215,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
         rows.append(row)
         prepared["unmerged" if factor == 1 else f"a{selected_axis}_f{factor}"] = module, metadata
-    selection = _native("rank_ttir", contract, candidates=rows)
+    selection = _native("rank_ttir", contract, candidates=rows, arch=arch)
     chosen = selection["selected_key"]
     snapshot = _pack_ttir(*prepared[chosen], output) if chosen != "unmerged" else None
     plan["declines"] = [dict(axis=a, factor=f, **decline) for (a, f), decline in declines.items()]
@@ -268,13 +295,13 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                                         _remember_decline)
     selection, plan, prepared = report["selection"], report["plan"], report["prepared"]
     for decline in plan.get("declines", ()):
+        # A selection-only refusal has no per-variant cache entry.
+        if decline.get("reason") not in _CACHEABLE_DECLINES:
+            continue
         values = dict(common, block_batching_factor=decline["factor"], block_batching_axis=decline["axis"],
                       block_batching_grid=tuple(contract["grid"]))
         identity = _variant_key(frozen, backend, backend.parse_options(values), env_vars)
-        _remember_decline(_candidate_cache(identity), identity,
-                          {k: v
-                           for k, v in decline.items()
-                           if k not in ("axis", "factor")})
+        _remember_decline(_candidate_cache(identity), identity, _plan_decline_payload(decline))
     factor, axis = selection["factor"], selection["selected_axis"]
     if type(factor) is not int or factor not in (1, 2, 4) or (factor > 1 and axis not in (0, 1, 2)):
         raise BatchCompileError("invalid TTIR selection", kind="ProtocolError", stage="select")

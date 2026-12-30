@@ -527,6 +527,18 @@ static void cleanupSide(Block *block, const MemoryDependenceGraph &memGraph) {
   }
 }
 
+// A cloned region may contain a matmul even when only its root is tagged.
+static bool hasClonedMatmul(Block &block) {
+  return llvm::any_of(block, [](Operation &op) {
+    if (!op.hasAttr(CVPipeline::kClone)) {
+      return false;
+    }
+    WalkResult result =
+        op.walk([](linalg::MatmulOp) { return WalkResult::interrupt(); });
+    return result.wasInterrupted();
+  });
+}
+
 static LogicalResult processCandidate(CandidateIf &cand, AliasAnalysis &aa) {
   if (cand.thenNeedsSplit) {
     if (failed(processSide(cand.ifOp.thenBlock(), cand.thenCubes))) {
@@ -549,6 +561,11 @@ static LogicalResult processCandidate(CandidateIf &cand, AliasAnalysis &aa) {
   }
   if (cand.elseNeedsSplit) {
     cleanupSide(cand.ifOp.elseBlock(), memGraph);
+  }
+  if ((cand.thenNeedsSplit && hasClonedMatmul(*cand.ifOp.thenBlock())) ||
+      (cand.elseNeedsSplit && hasClonedMatmul(*cand.ifOp.elseBlock()))) {
+    LDBG("cloned matmul remains after cleanup");
+    return failure();
   }
   return success();
 }

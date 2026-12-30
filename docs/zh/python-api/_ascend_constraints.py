@@ -548,6 +548,7 @@ CONSTRAINTS = {
     "triton.language.cdiv": {
         "constraints": [
             "Input Range: 0~16777216",
+            "Divisor 0: undefined; no specific value is guaranteed.",
         ],
         "dtype_support": """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
@@ -719,8 +720,11 @@ CONSTRAINTS = {
         ],
     },
     "triton.language.div": {
-        "constraints": [],
-        "dtype_support": """
+        "constraints": [
+            "Divisor 0: IEEE 754 special values: ``x / 0`` is ``inf`` with the sign of ``x``, and ``0 / 0`` is ``NaN``.",
+        ],
+        "dtype_support":
+        """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | bool |
             +=====================================+=======+======+========+=======+========+=======+========+=======+======+======+======+======+============+=============+======+
@@ -729,7 +733,8 @@ CONSTRAINTS = {
             | Ascend 950PR&950DT products         | √     | √    | √      | √     | √      | √     | √      | √     | √    | √    | ×    | √    | √          | √           | √    |
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             """,
-        "example": "triton.language.div",
+        "example":
+        "triton.language.div",
     },
     "triton.language.div_rn": {
         "constraints": [],
@@ -1111,7 +1116,9 @@ CONSTRAINTS = {
         "example": "triton.language.fma",
     },
     "triton.language.floordiv": {
-        "constraints": [],
+        "constraints": [
+            "Divisor 0: undefined; no specific value is guaranteed.",
+        ],
         "dtype_support": """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | bool |
@@ -1473,6 +1480,26 @@ CONSTRAINTS = {
             """,
         "example":
         "triton.language.max",
+        "replace_docstring": [
+            "Returns the maximum of all elements in the `input` tensor along the provided `axis`",
+            "",
+            ":param input: the input values",
+            ":type input: Tensor",
+            ":param axis: the dimension along which the reduction should be done. If None, reduce all dimensions",
+            ":type axis: int",
+            ":param keep_dims: if true, keep the reduced dimensions with length 1",
+            ":type keep_dims: bool",
+            ":param return_indices: if true, return index corresponding to the maximum value",
+            ":type return_indices: bool",
+            ":param return_indices_tie_break_left: if true, in case of a tie (i.e., multiple elements have the same maximum value), return the left-most index for values that aren't NaN",
+            ":type return_indices_tie_break_left: bool",
+            ":param propagate_nan: whether to propagate NaN values;defaults to tl.PropagateNan.NONE;",
+            "    With `propagate_nan=PropagateNan.NONE`, if every element along the reduction axis is NaN, the result may return the reduction's neutral element (`-inf`) instead of NaN.",
+            "    It is more recommended use `propagate_nan=PropagateNan.ALL` to guarantee NaN propagation.",
+            ":type propagate_nan: tl.PropagateNan",
+            "",
+            "This function can also be called as a member function on :py:class:`tensor`, as `x.max(...)` instead of `max(x, ...)`.",
+        ],
     },
     "triton.language.max_constancy": {
         "constraints": [
@@ -1572,7 +1599,9 @@ CONSTRAINTS = {
         "example": "triton.language.minimum",
     },
     "triton.language.mod": {
-        "constraints": [],
+        "constraints": [
+            "Divisor 0: undefined for integers (floating-point ``%`` yields ``NaN``).",
+        ],
         "dtype_support": """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | bool |
@@ -1967,11 +1996,13 @@ CONSTRAINTS = {
     "triton.language.extra.cann.extension.dot": {
         "constraints": [
             "DataType: Ascend supports f16, bf16, f32, int8. A and B must have the same dtype.",
-            "format_a/b/c: must be ``\"fractal\"`` (zN 4D), ``\"nd\"`` (2D), or ``\"\"`` (default ND).",
+            "format_a/b/c/d: must be ``\"fractal\"`` (zN 4D), ``\"nd\"`` (2D), or ``\"\"`` (default ND).",
+            "``format_d`` defaults to ``format_c`` when omitted, matching the pre-accumulator API.",
             "Fractal operand must be 4D (zN); ND operand must be 2D.",
             "Fractal block_col must be 32/elem_bytes (f16/bf16→16, f32→8, int8→32).",
             "Fractal block_row must be 16; for int8 the right operand requires 32 (zN[N/32, K/32, 32, 32]).",
             "Output dtype: f32 for float inputs, i32 for int8 (cube L0C accumulator dtype).",
+            "Optional accumulator ``c``: ``d = a * b + c``, where ``c`` is the ``ascend.dot`` accumulator (matmul init value) and accumulates inside the cube; its layout is given by ``format_c``: ND ``[M, N]`` or zN ``[N1, M1, 16, 16]``; dtype must be f32 for float inputs or i32 for int8.",
         ],
         "example":
         "triton.language.extra.cann.extension.dot",

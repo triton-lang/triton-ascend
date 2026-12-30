@@ -1,6 +1,6 @@
 # Contributors
 
-Every release of Triton Ascend would not have been possible without the following contributors:
+This table lists contributors to Triton Ascend releases, their first contribution date and the corresponding pull request.
 
 Updated on 2026-05-06:
 
@@ -111,7 +111,6 @@ Updated on 2026-05-06:
 | 47 | [chnjz233](https://gitcode.com/chnjz233) | 2025-09-18 | [#379](https://gitcode.com/Ascend/triton-ascend/merge_requests/379) |
 | 46 | [KanuaK](https://gitee.com/KanuaK) | 2025-09-18 | [#380](https://gitee.com/ascend/triton-ascend/pulls/380) |
 | 45 | [elstainniles](https://gitee.com/elstainniles) | 2025-09-18 | [#331](https://gitee.com/ascend/triton-ascend/pulls/331) |
-| 44 | [s00504327](https://gitee.com/s00504327) | 2025-09-15 | [#366](https://gitee.com/ascend/triton-ascend/pulls/366) |
 | 43 | [SL25](https://gitcode.com/SL25) | 2025-09-15 | [#366](https://gitcode.com/Ascend/triton-ascend/merge_requests/366) |
 | 42 | [kang-ingu](https://gitee.com/kang-ingu) | 2025-09-10 | [#355](https://gitee.com/ascend/triton-ascend/pulls/355) |
 | 41 | [zhuxuejie](https://gitee.com/zhuxuejie) | 2025-08-22 | [#284](https://gitee.com/ascend/triton-ascend/pulls/284) |
@@ -140,7 +139,6 @@ Updated on 2026-05-06:
 | 18 | [kpxing](https://gitee.com/kpxing) | 2025-06-21 | [#85](https://gitee.com/ascend/triton-ascend/pulls/85) |
 | 17 | [wszh-01](https://gitee.com/wszh-01) | 2025-06-17 | [#62](https://gitee.com/ascend/triton-ascend/pulls/62) |
 | 16 | [zhucehw](https://gitee.com/zhucehw) | 2025-06-16 | [#45](https://gitee.com/ascend/triton-ascend/pulls/45) |
-| 15 | [w00504335](https://gitee.com/w00504335) | 2025-06-11 | [#55](https://gitee.com/ascend/triton-ascend/pulls/55) |
 | 14 | [hin-peng](https://gitee.com/hin-peng) | 2025-06-11 | [#48](https://gitee.com/ascend/triton-ascend/pulls/48) |
 | 13 | [meloliu12327](https://gitee.com/meloliu12327) | 2025-06-04 | [#30](https://gitee.com/ascend/triton-ascend/pulls/30) |
 | 12 | [qhrusty](https://gitee.com/qhrusty) | 2025-06-03 | [#27](https://gitee.com/ascend/triton-ascend/pulls/27) |

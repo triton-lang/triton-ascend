@@ -24,6 +24,7 @@
 #define TRITON_ADAPTER_ARGMINMAXCONVERTER_H
 
 #include "ConversionPatterns.h"
+#include "MarkRedundantReduceIndexPass.h"
 #include "ascend/include/Utils/Utils.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -302,6 +303,9 @@ public:
         reduceWithIndexParams->tieBreakType != TieBreakType::None) {
       addReduceWithIndexAttr(*reduceWithIndexParams, rewriter, linalgOp);
     }
+
+    if (auto attr = op->getAttr(kRedundantReduceIndexAttr))
+      linalgOp->setAttr(kRedundantReduceIndexAttr, attr);
 
     if (isScalarReduce) {
       SmallVector<Value> reduceResults{

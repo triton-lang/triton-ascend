@@ -17,10 +17,11 @@ Example structure:
 # Inside a matmul kernel, the fp32 accumulator is produced after the K loop.
 acc = tl.dot(a, b, acc)  # Usually inside the K loop; shown here only as structure.
 
-# Fuse lightweight Vector post-processing before the store.
+# Apply leaky ReLU with slope 0.01 to negative accumulator values.
 acc = tl.where(acc >= 0, acc, 0.01 * acc)
 c = acc.to(tl.float16)
 
+# Locate this program’s output tile in the M-by-N matrix.
 offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
 c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
@@ -41,8 +42,8 @@ Organize complex CV fusion by data flow:
 
 1. **Main compute layer**: identify the steps that must use Cube, such as QK, PV, GEMM, or batched matmul.
 2. **Vector post-processing layer**: identify softmax, activation, mask, scale, normalization, cat/slice, and layout transforms that can finish within the same tile.
-3. **Memory reorganization layer**: for discrete KV cache, MoE token reordering, or short tail-axis tensors, use `extension.insert_slice`, `extension.extract_slice`, transpose, or axis borrowing in UB to form hardware-friendly continuous access.
-4. **Pipeline and synchronization layer**: explore Cube/Vector overlap with options such as `multibuffer`, `set_workspace_multibuffer`, `tile_mix_vector_loop`, and `tile_mix_cube_loop`.
+3. **Memory reorganization layer**: for discrete KV cache, MoE token reordering, or short tail-axis tensors, use `extension.insert_slice`, `extension.extract_slice`, transpose, or reorganize axes in UB so adjacent lanes access contiguous elements.
+4. **Pipeline and synchronization layer**: explore Cube/Vector overlap with options such as `multibuffer`, `set_workspace_multibuffer`, `tile_mix_vector_loop`, and `tile_mix_cube_loop`. See the [compiler options reference](../environment_variable_and_compiler_options_reference.md) for their meanings and supported values.
 5. **Core allocation layer**: CV fusion operators usually launch by Cube Core count, while Vector Cores cooperate at roughly a 1:2 ratio. Do not directly reuse large GPU grids.
 
 For attention-style CV fusion, start with non-causal, short-sequence, and small-head-dimension cases, then gradually add the following:

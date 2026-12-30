@@ -43,7 +43,6 @@ Compilation mode restrictions are defined before the [compiler option table](#co
 | Compilation | `TRITON_F32_DEFAULT` | Sets the default F32 input precision for `tl.dot`; Ascend uses `ieee` or `hf32`, and maps compatibility input `tf32` to `hf32`. | Unset; backend uses `ieee` | Yes | Yes |
 | Compilation | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | Allows non-`constexpr` globals in the JIT frontend. | Off | Yes | Yes |
 | Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the Atlas A2 products/Atlas A3 products compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
-| Compilation | `TRITON_ENABLE_LIBDEVICE_SIMT` | Selects SIMT libdevice extern symbols on Ascend 950PR&950DT products. Any nonempty value, including `"0"`, enables it. | Unset | — | Yes |
 | Cache and autotuning | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | Controls automatic reuse of kernels across changes to eligible `constexpr` parameters: `0` disables reuse, `1` enables dynamic reuse, and `2` also enables tile reuse and background compilation. | `0` | Yes | Yes; tile reuse excludes `simt_only` |
 | Cache and autotuning | `TRITON_HOME` | Sets the base for cache, dump, and override directories. | User home | Yes | Yes |
 | Cache and autotuning | `TRITON_CACHE_DIR` | Sets the compilation cache directory. | `$TRITON_HOME/.triton/cache` | Yes | Yes |
@@ -160,7 +159,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 | `always_compile` | `TRITON_ALWAYS_COMPILE` | `False` | `True` / `False` | Ignores compilation cache hits and recompiles kernels. |
 | `use_ir_loc` | `USE_IR_LOC` | `None` | `None` or `"ttir"` | Rebuilds locations from TTIR file line numbers. Compiling directly from a text IR file can also create an input-file location snapshot. The values `ttadapter` and `npubin` are unsupported. |
 | `enable_asan` | `TRITON_ENABLE_ASAN` | `False` | `True` / `False` | Not supported on Ascend. |
-| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `False` | `True` / `False` | Omits line information from the BiSheng request. The Ascend backend reads this variable directly and treats it as `True` when unset. |
+| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `True` | `True` / `False` | Omits line information from the BiSheng request. The Ascend backend reads this variable directly and treats it as `True` when unset. |
 | `front_end_debugging` | `TRITON_FRONT_END_DEBUGGING` | `False` | `True` / `False` | Preserves the original Python traceback for frontend errors. |
 | `allow_non_constexpr_globals` | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | `False` | `True` / `False` | Allows non-`constexpr` globals in the JIT frontend. |
 | `instrumentation_mode` | `TRITON_INSTRUMENTATION_MODE` | `""` | `""` (off), `"consan"` | Not supported on Ascend. |
@@ -212,7 +211,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 | Field | Environment variable | Default | Value range | Description |
 |-------|----------------------|---------|-------------|-------------|
 | `fp32_default` | `TRITON_F32_DEFAULT` | `None` | `None`, `"ieee"`, `"hf32"`, `"tf32"` (mapped to `hf32`) | Default FP32 input precision for `tl.dot`; `None` uses the backend default `ieee`. |
-| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | Only the NVIDIA and AMD backends read this setting as the default for `enable_fp_fusion`. Ascend accepts `enable_fp_fusion` as a compatibility field with no effect on floating-point fusion. For pure-SIMT FMA control on Ascend 950, see `disable_fma`. |
+| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | Only the NVIDIA and AMD backends read this setting as the default for `enable_fp_fusion`. Ascend accepts `enable_fp_fusion` as a compatibility field with no effect on floating-point fusion. For pure-SIMT FMA control on Ascend 950PR&950DT products, see `disable_fma`. |
 
 <a id="knobs-build"></a>
 
@@ -275,9 +274,9 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Shared Triton | `ir_override` | Replaces a compilation-stage artifact with a file of the same extension. | `None`; file path | Yes | Yes |
 | Compilation mode and graph optimization | `compile_mode` | `simd` uses SIMD; `simd_simt_template` uses SIMD on Atlas A2 products/Atlas A3 products and enables template-SIMT subpaths on Ascend 950PR&950DT products; `simt_only` uses pure SIMT. | `"simd_simt_template"`; also `"simd"`, `"simt_only"` | First two | All three |
 | Compilation mode and graph optimization | `enable_graph_optimize` | Controls TTIR Graph Optimization. | `True`; boolean | Yes | Yes |
-| Multibuffering | `multibuffer` | Controls the automatic multi-buffering master switch; `num_stages=1` also turns it off. | `True`; boolean | Yes | Normal path |
-| Multibuffering | `multibuffer_mode` | Sets multi-buffer slot counts for `gm`, `l1`, `l0c`, and `ub`; `1` disables multi-buffering at that level, and values greater than `1` specify the slot count. Controlled by `multibuffer`; cannot be explicitly combined with `num_stages`. | `None`; a dictionary containing all four levels, with positive signed 32-bit integer values | Yes | Normal path |
-| Multibuffering | `set_workspace_multibuffer` | Sets workspace multi-buffering level. With explicit `multibuffer_mode` and `gm>1`, NPU IR overrides this value with the GM slot count. | `None`; compiler-defined integer | Yes | Normal path |
+| Multi-buffering | `multibuffer` | Controls the automatic multi-buffering master switch; `num_stages=1` also turns it off. | `True`; boolean | Yes | Normal path |
+| Multi-buffering | `multibuffer_mode` | Sets multi-buffer slot counts for `gm`, `l1`, `l0c`, and `ub`; `1` disables multi-buffering at that level, and values greater than `1` specify the slot count. Controlled by `multibuffer`; cannot be explicitly combined with `num_stages`. | `None`; a dictionary containing all four levels, with positive signed 32-bit integer values | Yes | Normal path |
+| Multi-buffering | `set_workspace_multibuffer` | Sets workspace multi-buffering level. With explicit `multibuffer_mode` and `gm>1`, NPU IR overrides this value with the GM slot count. | `None`; compiler-defined integer | Yes | Normal path |
 | Synchronization | `unit_flag` | Controls HIVM unit-flag synchronization. | `None`; boolean | Yes | Normal path |
 | Synchronization | `inject_barrier_all` | Controls automatic barrier injection. | `None`; boolean | Yes | Normal path |
 | Synchronization | `inject_block_all` | Controls automatic block synchronization injection. | `None`; boolean | Yes | Normal path |
@@ -298,7 +297,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Operator optimization | `enable_preload` | Controls NPU compiler preload optimization. | `None`; boolean | Yes | Normal path |
 | Operator optimization | `enable_flatten` | Controls the NPU compiler flatten pass. | `None`; boolean | Yes | Normal path |
 | Operator optimization | `enable_auto_vectorize_v2` | Controls NPU compiler AutoVectorizeV2. | `None`; boolean | Yes | Normal path |
-| Operator optimization | `vf_fusion_mode` | Selects the VF fusion strategy. | `None`, switch omitted; `"max-parallel"`, `"all-op"`, `"ub-aware-op"` | — | Normal path |
+| Operator optimization | `vf_fusion_mode` | Selects the VF fusion strategy. `"all-op"` is currently skipped by the pass (equivalent to disabling VF fusion); the effective strategies are `"max-parallel"` and `"ub-aware-op"`. | `None`, switch omitted; `"max-parallel"`, `"ub-aware-op"` | — | Normal path |
 | Operator optimization | `enable_vf_stack_limit` | Limits fusion based on vector function (VF) stack-usage estimates during BiShengIR compilation to reduce the risk of stack overflow. | `False`; boolean | — | Normal path |
 | Operator optimization | `hfusion_enable_multiple_consumer_fusion` | Controls multiple-consumer HFusion. | `None`; boolean | — | Normal path |
 | Operator optimization | `enable_hivm_batch_matmul` | Enables batch matmul in BiShengIR compilation. | `False`; boolean | — | Normal path |
@@ -307,7 +306,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Pure SIMT | `simt_optimization_mode` | Sets the pure-SIMT multi-digit optimization mode. Explicit values on Atlas A2 products/Atlas A3 products or the Ascend 950PR&950DT products normal path emit a `UserWarning` and are ignored. | `0`; toolchain-defined integer | — | Pure SIMT only |
 | Pure SIMT | `shared_mem_dynamic_size` | Sets pure-SIMT dynamic shared memory size. | Uses `122880` bytes when omitted or set to `None`. Explicit values must be integers from `122880` to `221184` bytes, inclusive. | — | Pure SIMT only |
 | Pure SIMT | `disable_fma` | Disables FMA optimization on the pure-SIMT path. | `False`; boolean | — | Pure SIMT only |
-| Pure SIMT | `superblock_factor` | Sets the pure-SIMT superblock factor. The backend forwards values greater than `1` when automatic block mapping is active and row coalescing has not applied. | A power of two greater than or equal to `1`. The default `1` disables superblocking. | — | Pure SIMT only |
+| Pure SIMT | `superblock_factor` | Sets how many blocks are grouped into one superblock for pure-SIMT compilation. The backend forwards values greater than `1` when automatic block mapping is active and row coalescing has not applied. | A power of two greater than or equal to `1`. The default `1` disables superblocking. | — | Pure SIMT only |
 
 <a id="compiler-option-cleanup-and-compatibility"></a>
 
@@ -348,7 +347,7 @@ The compatibility value `compile_mode="unstructured_in_simt"` is equivalent to `
 
 ### Deprecated Compiler Options
 
-Remove the following options from kernel launch arguments and `triton.Config`; the compiler ignores their values.
+Remove the following options from kernel launch arguments and `triton.Config`; the compiler ignores their values:
 
 | Deprecated option | Replacement or current behavior |
 |-------------------|----------------------------------------|
@@ -368,6 +367,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `enable_drop_unit_dims` | Use `enable_flatten` instead when flattening is intended. |
 | `enable_linearize` | No replacement. |
 | `enable_simt_reorder_instruction` | Use `simt_optimization_mode`. |
+| `simt_reorder_instruction` | Folded into the first digit of `simt_optimization_mode`. |
 | `enable_vf_fusion` | This switch is no longer forwarded to the NPU compiler. |
 | `enable_mask_fallback_conversion` | The backend fixes mask fallback conversion to disabled. |
 | `enable_nd2nz_on_vector` | The backend fixes Vector ND2NZ conversion to disabled. |
@@ -376,7 +376,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `enable_ub_refine_opt` | The backend fixes UB refine optimization to disabled. |
 | `graph_optimize_emit_remarks` | Graph Optimization remarks are fixed to disabled by the backend. |
 | `graph_optimize_max_rewrites_per_function` | The maximum rewrites per function is fixed to 64 by the backend. |
-| `graph_optimize_rule_mask` | The old field is ignored. |
+| `graph_optimize_rule_mask` | The old field is ignored; use `rule_mask` to select Graph Optimization rules. |
 | `graph_optimize_ub_capacity_bytes` | The Graph Optimization UB budget is derived from the target product. |
 | `grid_num_tiles` | The backend injects this value automatically from a static grid. |
 | `has_auto_blockify_blacklist_op` | The compiler derives the safety marker by scanning TTIR. |
@@ -397,7 +397,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 
 ### Deprecated Environment Variables
 
-Remove the following variables from launch scripts or the runtime environment; the compiler ignores their values.
+Remove the following variables from launch scripts or the runtime environment; the compiler ignores their values:
 
 | Deprecated environment variable | Replacement or current behavior |
 |---------------------------------|----------------------------------------|

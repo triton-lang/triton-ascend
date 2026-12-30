@@ -1,6 +1,8 @@
 Compiler Hint Ops
 =================
 
+Communicate assumptions about values, contiguity and alignment to the compiler, or insert a debugging barrier.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

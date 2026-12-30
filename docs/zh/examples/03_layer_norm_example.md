@@ -1,6 +1,6 @@
-# 层标准化（Layer Normalization）
+# 层归一化（Layer Normalization）
 
-本文档介绍基于Triton实现的高性能层标准化（Layer Normalization）内核，适用于需要在昇腾NPU上开发自定义归一化算子的开发者。通过将均值、方差计算和归一化融合到单个Kernel中，减少了全局内存的读写次数，相比PyTorch的逐操作实现可以获得更好的性能。
+本文档介绍基于Triton实现的层归一化（Layer Normalization）内核，按输入的最后一维求均值与方差，再应用逐元素权重和偏置，适用于需要在昇腾NPU上开发自定义归一化算子的开发者。通过将均值、方差计算和归一化融合到单个Kernel中，减少了全局内存的读写次数，相比PyTorch的逐操作实现可以获得更好的性能。
 
 ## 计算内核
 
@@ -13,22 +13,22 @@ import torch_npu
 
 @triton.jit
 def _layer_norm_fwd_fused(
-    X,  # 输入指针
-    Y,  # 输出指针
-    W,  # 权重指针
-    B,  # 偏置指针
-    Mean,  # 均值指针
-    Rstd,  # 1/std指针
-    stride,  # 指针每前进一行应增加的元素数
-    N,  # X的列数
-    eps,  # 用于避免除以0的epsilon
+    X,  # Pointer to the input.
+    Y,  # Pointer to the output.
+    W,  # Pointer to the weights.
+    B,  # Pointer to the bias.
+    Mean,  # Pointer to the per-row means.
+    Rstd,  # Pointer to the per-row reciprocal standard deviations.
+    stride,  # Row stride in elements.
+    N,  # Number of columns in X.
+    eps,  # Epsilon to avoid division by zero.
     BLOCK_SIZE: tl.constexpr,
 ):
-    # 映射程序id到对应计算的X和Y的行
+    # Map each program ID to a row of X and Y.
     row = tl.program_id(0)
     Y += row * stride
     X += row * stride
-    # 计算均值
+    # Compute the row mean.
     mean = 0
     _mean = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for off in range(0, N, BLOCK_SIZE):
@@ -36,7 +36,7 @@ def _layer_norm_fwd_fused(
         a = tl.load(X + cols, mask=cols < N, other=0.).to(tl.float32)
         _mean += a
     mean = tl.sum(_mean, axis=0) / N
-    # 计算方差
+    # Compute the row variance.
     _var = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for off in range(0, N, BLOCK_SIZE):
         cols = off + tl.arange(0, BLOCK_SIZE)
@@ -45,10 +45,10 @@ def _layer_norm_fwd_fused(
         _var += x * x
     var = tl.sum(_var, axis=0) / N
     rstd = 1 / tl.sqrt(var + eps)
-    # 写入mean / rstd
+    # Store the mean and reciprocal standard deviation.
     tl.store(Mean + row, mean)
     tl.store(Rstd + row, rstd)
-    # 归一化并应用线性变换
+    # Normalize the row, then apply the weights and bias.
     for off in range(0, N, BLOCK_SIZE):
         cols = off + tl.arange(0, BLOCK_SIZE)
         mask = cols < N
@@ -57,19 +57,19 @@ def _layer_norm_fwd_fused(
         x = tl.load(X + cols, mask=mask, other=0.).to(tl.float32)
         x_hat = (x - mean) * rstd
         y = x_hat * w + b
-        # 写入输出
+        # Store the output.
         tl.store(Y + cols, y, mask=mask)
 ```
 
-## 自定义LayerNorm实现方式
+## 自定义层归一化（LayerNorm）
 
 ```python
 @torch.inference_mode()
 def layer_norm(x, weight, bias, eps=1e-5):
-    # 分配与输入相同形状和数据类型的输出张量
+    # Allocate the output with the same shape and dtype as the input.
     y = torch.empty_like(x)
 
-    # 将输入x展平成二维形状 [-1, feature_dim] 以便处理最后一个维度
+    # Reshape x into rows while keeping the last dimension intact.
     x_arg = x.reshape(-1, x.shape[-1])
     M, N = x_arg.shape
 
@@ -79,16 +79,16 @@ def layer_norm(x, weight, bias, eps=1e-5):
     BLOCK_SIZE = 1024
 
     # enqueue kernel
-    kernel = _layer_norm_fwd_fused[(M, )](  # M表示block数目，launch grid=(M,)
-        x_arg, y, weight, bias, mean, rstd,  # 输入输出及中间量
+    kernel = _layer_norm_fwd_fused[(M, )](  # Launch one program per row.
+        x_arg, y, weight, bias, mean, rstd,  # Inputs, output, and per-row statistics.
         x_arg.stride(0), N, eps,
         BLOCK_SIZE=BLOCK_SIZE)
-    # 返回归一化后的输出结果
+    # Return the normalized output.
     return y
 
-# 前向传播时调用层归一化
+# Compare the fused LayerNorm forward pass with PyTorch.
 def _layer_norm(M, N, dtype, eps=1e-5, device='npu'):
-    # 构造数据
+    # Create the test tensors.
     x_shape = (M, N)
     w_shape = (x_shape[-1], )
     weight = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
@@ -96,16 +96,16 @@ def _layer_norm(M, N, dtype, eps=1e-5, device='npu'):
     x = -2.3 + 0.5 * torch.randn(x_shape, dtype=dtype, device=device)
     dy = .1 * torch.randn_like(x)
     x.requires_grad_(True)
-    # 前向传播
+    # Run the forward pass.
     y_tri = layer_norm(x, weight, bias, eps)
     y_ref = torch.nn.functional.layer_norm(x, w_shape, weight, bias, eps).to(dtype)
-    # 判断是否近似
+    # Check that the outputs agree within tolerance.
     assert torch.allclose(y_tri, y_ref, atol=1e-2, rtol=0)
     print(f"y_tri: {y_tri}")
     print(f"y_ref: {y_ref}")
     print(f"Layer Normalization {M},{N} {dtype} PASSED!")
 
-# 执行测试
+# Run the test.
 if __name__ == '__main__':
     _layer_norm(128, 128, torch.float16)
     _layer_norm(128, 128, torch.bfloat16)
@@ -170,4 +170,4 @@ Layer Normalization 128,128 torch.float32 PASSED!
 
 “Layer Normalization 128,128 torch.float16 PASSED!”、\
 “Layer Normalization 128,128 torch.bfloat16 PASSED!”、\
-“Layer Normalization 128,128 torch.float32 PASSED!” 表明Triton和PyTorch上float16、bfloat16、float32数据类型的输出结果在误差允许范围内一致（atol=1e-2）。
+“Layer Normalization 128,128 torch.float32 PASSED!”表明Triton和PyTorch上float16、bfloat16、float32数据类型的输出结果在误差允许范围内一致（atol=1e-2）。

@@ -1,11 +1,7 @@
-ARG CANN_BASE_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:8.5.0-a3-ubuntu22.04-py3.10
+ARG CANN_BASE_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-a3-ubuntu22.04-py3.10
 FROM ${CANN_BASE_IMAGE}
 
-# torch-npu is pinned per CANN release: the CANN 8.5.0 line (a3/910b) uses
-# 2.7.1.post8, while CANN 9.1.0 (a5/Ascend 950) uses 2.10.0.post4. requirements.txt
-# is shared by every chip, so the version lives here instead — override at
-# build time with --build-arg TORCH_NPU_VERSION=2.10.0.post4 for the a5 image.
-ARG TORCH_NPU_VERSION=2.7.1.post8
+ARG TORCH_NPU_VERSION=2.13.0
 
 ARG APTMIRROR=http://mirrors.huaweicloud.com
 ARG PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple
@@ -54,13 +50,11 @@ RUN mkdir -p /root/.config/pip && \
 
 COPY requirements.txt requirements_dev.txt ./
 
-# torch==2.7.1+cpu is a transitive dep of torch-npu but only available from
-# the PyTorch CPU index, not the standard PyPI mirror.  Install it first so
-# the subsequent pip install doesn't need to scan the extra index.
+# A torch-npu post-release uses the same PyTorch base version.
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install --timeout 600 \
       --find-links ${TORCH_INDEX_URL}/torch/ \
-      torch==2.7.1+cpu
+      "torch==${TORCH_NPU_VERSION%%.post*}+cpu"
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install --timeout 300 -r requirements_dev.txt && \

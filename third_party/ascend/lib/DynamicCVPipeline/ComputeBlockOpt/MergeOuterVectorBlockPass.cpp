@@ -6,6 +6,7 @@
 #include "ascend/include/DynamicCVPipeline/Common/DependencyHelper.h"
 #include "ascend/include/DynamicCVPipeline/Common/LoopScheduleAttrs.h"
 #include "ascend/include/DynamicCVPipeline/Common/SSBufferManager.h"
+#include "ascend/include/DynamicCVPipeline/Common/ScopeOpUtils.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Passes.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/ComputeBlockIdManager.h"
@@ -188,12 +189,30 @@ static void sinkEventRecurrenceSeeds(scf::ForOp loop) {
 // only the GM load form emitted here: optional zero padding, one copy into
 // a private allocation, and its tensor view. Memory spaces have not yet been
 // assigned, so only unannotated function arguments establish a GM source.
-static bool isTaskLocalGMLoad(scf::IfOp entry,
-                              bufferization::ToTensorOp source) {
-  Block *thenBlock = &entry.getThenRegion().front();
+static bool isTaskLocalGMLoad(scf::IfOp entry, Value yielded) {
+  Block *loadBlock = &entry.getThenRegion().front();
+  Operation *producer = yielded.getDefiningOp();
+  if (!producer || producer->getBlock() != loadBlock)
+    return false;
+
+  // Load scopes are unpacked after this pass. Validate their contents in
+  // place, but keep the scope result as the value visible to the guard.
+  Operation *loadScope = nullptr;
+  Value tensor = yielded;
+  if (!usesLegacyLoadPipeline(entry) && isLoadScope(producer)) {
+    auto packed = cast<scope::ScopeOp>(producer);
+    if (packed->getNumResults() != 1)
+      return false;
+    loadScope = producer;
+    loadBlock = packed.getBody();
+    tensor = loadBlock->getTerminator()->getOperand(0);
+  }
+  auto source = tensor.getDefiningOp<bufferization::ToTensorOp>();
+  if (!source || source->getBlock() != loadBlock)
+    return false;
   auto alloc = source.getBuffer().getDefiningOp<memref::AllocOp>();
-  if (!alloc || alloc->getBlock() != thenBlock ||
-      source->getBlock() != thenBlock || alloc.getType().getMemorySpace())
+  if (!alloc || alloc->getBlock() != loadBlock ||
+      alloc.getType().getMemorySpace())
     return false;
 
   auto base = [](Value value) {
@@ -214,11 +233,13 @@ static bool isTaskLocalGMLoad(scf::IfOp entry,
   linalg::FillOp padding;
   auto result =
       entry.getThenRegion().walk<WalkOrder::PreOrder>([&](Operation *op) {
-        if (op == alloc.getOperation() || op == source.getOperation() ||
-            isa<scf::YieldOp>(op))
+        if (op == loadScope)
+          return WalkResult::advance();
+        if (op == loadBlock->getTerminator() || op == alloc.getOperation() ||
+            op == source.getOperation() || isa<scf::YieldOp>(op))
           return WalkResult::skip();
         if (auto load = dyn_cast<memref::CopyOp>(op)) {
-          if (copy || load->getBlock() != thenBlock ||
+          if (copy || load->getBlock() != loadBlock ||
               base(load.getTarget()) != alloc.getResult() ||
               !fromGM(load.getSource()))
             return WalkResult::interrupt();
@@ -272,7 +293,7 @@ static bool isTaskLocalGMLoad(scf::IfOp entry,
   if (result.wasInterrupted() || !copy || !copy->isBeforeInBlock(source))
     return false;
   return !padding ||
-         thenBlock->findAncestorOpInBlock(*padding)->isBeforeInBlock(copy);
+         loadBlock->findAncestorOpInBlock(*padding)->isBeforeInBlock(copy);
 }
 
 // A task-local load with only one Cube matmul user can keep its carry on
@@ -308,13 +329,9 @@ static void keepTaskLoadWithMatmul(scf::ForOp loop) {
     unsigned resultIndex = cast<OpResult>(live).getResultNumber();
     auto old =
         dyn_cast<BlockArgument>(entry.elseYield().getOperand(resultIndex));
-    auto source = entry.thenYield()
-                      .getOperand(resultIndex)
-                      .getDefiningOp<bufferization::ToTensorOp>();
+    Value yielded = entry.thenYield().getOperand(resultIndex);
     if (!old || old.getOwner() != body || old.getArgNumber() == 0 ||
-        !old.hasOneUse() || !source ||
-        !entry->isProperAncestor(source.getOperation()) ||
-        !isTaskLocalGMLoad(entry, source))
+        !old.hasOneUse() || !isTaskLocalGMLoad(entry, yielded))
       continue;
     unsigned carryIndex = old.getArgNumber() - 1;
     if (loopYield.getOperand(carryIndex) != live)
@@ -372,8 +389,7 @@ static void keepTaskLoadWithMatmul(scf::ForOp loop) {
           tag(nested);
       });
     }
-    tag(thenBuilder.create<scf::YieldOp>(entry.getLoc(),
-                                         map.lookup(source.getResult())));
+    tag(thenBuilder.create<scf::YieldOp>(entry.getLoc(), map.lookup(yielded)));
     tag(local.getElseBodyBuilder().create<scf::YieldOp>(entry.getLoc(), old));
     live.replaceAllUsesWith(local.getResult(0));
     coreTypes[carryIndex] = kCoreTypeCube;

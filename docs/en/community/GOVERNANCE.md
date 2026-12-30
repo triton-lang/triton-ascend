@@ -1,5 +1,7 @@
 # Governance Mechanism
 
+This guide describes contributor and maintainer responsibilities, how nominations are decided, and how maintainers can return to active status.
+
 ## Mission
 
 As an important component of the Triton ecosystem, the Triton Ascend project is committed to providing an efficient and user-friendly Triton compilation framework for all Ascend NPU users, enabling Triton code to run efficiently on Ascend hardware and actively contributing to enriching the Triton and Ascend ecosystems.
@@ -65,7 +67,7 @@ Promotion is collectively reviewed by existing `Maintainers`, considering contri
 
 - Membership is based on individual capability, demonstrated through contributions, reviews, and discussions
 - Candidates must agree with Triton Ascend's principles and maintain consistent behavior
-- `Maintainers` who have not contributed to the project for **6 consecutive months** may be transitioned to Emeritus status
+- `Maintainers` who have not contributed to the project for **6 consecutive months** may be transitioned to Emeritus status (recognition for former active maintainers)
 - Membership is granted to individuals, not tied to employers
 
 ### Nomination Process

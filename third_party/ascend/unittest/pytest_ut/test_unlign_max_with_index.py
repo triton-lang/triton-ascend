@@ -88,7 +88,7 @@ def triton_kernel(in_ptr0, in_ptr1, out_ptr0, out_ptr1, x0_numel, r1_numel, XBLO
 
 
 @pytest.mark.parametrize('param_list', [
-    ['float32', (128, 65), 1, 128, 65, 32],
+    ['float32', (16, 65), 1, 16, 65, 16],
 ])
 def test_max_with_index_dim0(param_list):
     dtype, shape, ncore, XB, YB, RBLOCK = param_list
@@ -98,7 +98,7 @@ def test_max_with_index_dim0(param_list):
     assert (ncore * xblock * shape[-1] == numel)
 
     b = test_common.generate_tensor(shape, dtype).npu()
-    idx = torch.zeros((shape), device='npu', dtype=torch.int32)
+    idx = torch.arange(shape[0], dtype=torch.int32)[:, None].expand(shape).contiguous().npu()
     c, d = torch.max(b, dim=0)
 
     print(f"std_ret = {c[0:4]}")

@@ -5,9 +5,97 @@ from unittest.mock import patch, mock_open
 import unittest
 import pytest
 from triton.backends.ascend.utils import (
+    _get_or_build_npu_artifact,
     get_cann_version_file_hash,
     get_machine_arch,
 )
+
+
+def _file_cache_manager(tmp_path, key="npu-artifact"):
+    """A real FileCacheManager rooted in tmp_path, independent of TRITON_CACHE_DIR."""
+    from triton.runtime.cache import FileCacheManager
+
+    cache = FileCacheManager(key)
+    cache.cache_dir = str(tmp_path / key)
+    cache.lock_path = str(tmp_path / key / "lock")
+    os.makedirs(cache.cache_dir, exist_ok=True)
+    return cache
+
+
+def test_get_or_build_npu_artifact_valid_entry_is_reused(tmp_path):
+    cache = _file_cache_manager(tmp_path)
+    entry = os.path.join(cache.cache_dir, "compiler-version.json")
+    with open(entry, "wb") as fp:
+        fp.write(b"good")
+    before = os.stat(entry)
+    build = unittest.mock.Mock(return_value=b"rebuilt")
+
+    result = _get_or_build_npu_artifact(cache, "compiler-version.json", build, validate=lambda _: True)
+
+    assert result == entry
+    assert os.stat(entry).st_ino == before.st_ino
+    with open(entry, "rb") as fp:
+        assert fp.read() == b"good"
+    build.assert_not_called()
+    assert sorted(os.listdir(cache.cache_dir)) == ["compiler-version.json"]
+
+
+def test_get_or_build_npu_artifact_invalid_entry_is_retired_not_replaced(tmp_path):
+    cache = _file_cache_manager(tmp_path)
+    entry = os.path.join(cache.cache_dir, "compiler-version.json")
+    with open(entry, "wb") as fp:
+        fp.write(b"corrupted")
+    # A peer that already opened the entry must keep reading the old content.
+    with open(entry, "rb") as holder:
+        result = _get_or_build_npu_artifact(cache, "compiler-version.json", lambda: b"rebuilt",
+                                            validate=lambda _: False)
+
+        assert result == entry
+        with open(entry, "rb") as fp:
+            assert fp.read() == b"rebuilt"
+        assert os.pread(holder.fileno(), 32, 0) == b"corrupted"
+
+    retired = [name for name in os.listdir(cache.cache_dir) if name.startswith("compiler-version.json.old-")]
+    assert len(retired) == 1
+    with open(os.path.join(cache.cache_dir, retired[0]), "rb") as fp:
+        assert fp.read() == b"corrupted"
+
+
+def test_get_or_build_npu_artifact_missing_entry_is_built(tmp_path):
+    cache = _file_cache_manager(tmp_path)
+    entry = os.path.join(cache.cache_dir, "compiler-version.json")
+    build = unittest.mock.Mock(return_value=b"fresh")
+
+    result = _get_or_build_npu_artifact(cache, "compiler-version.json", build, validate=lambda _: False)
+
+    assert result == entry
+    with open(entry, "rb") as fp:
+        assert fp.read() == b"fresh"
+    build.assert_called_once_with()
+    assert sorted(os.listdir(cache.cache_dir)) == ["compiler-version.json", "lock"]
+
+
+def test_get_or_build_npu_artifact_custom_manager_keeps_put_contract():
+    from triton.runtime.cache import FileCacheManager
+
+    class RemoteManager(FileCacheManager):
+
+        def __init__(self):  # noqa: D107  pylint: disable=super-init-not-called
+            self.cache_dir = "/nonexistent-npu-artifact-cache"
+            self.lock_path = None
+            self.puts = []
+
+        def get_file(self, filename):
+            return None
+
+        def put(self, data, filename, binary=True):
+            self.puts.append((data, filename, binary))
+            return "/remote/" + filename
+
+    manager = RemoteManager()
+
+    assert _get_or_build_npu_artifact(manager, "npu_utils.so", lambda: b"so") == "/remote/npu_utils.so"
+    assert manager.puts == [(b"so", "npu_utils.so", True)]
 
 
 @patch.object(platform, "machine")

@@ -33,6 +33,7 @@ add_triton_library(TritonToUnstructure
   MLIRArithDialect
   MLIRDialectUtils
   MLIRIR
+  MLIRLinalgDialect
   MLIRPass
   MLIRTensorDialect
   MLIRTransforms

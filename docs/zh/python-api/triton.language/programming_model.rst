@@ -1,6 +1,8 @@
 Programming Model
 =================
 
+Identify the current program in a launch grid, query the grid size, and work with tensors and tensor descriptors.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

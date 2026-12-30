@@ -1,9 +1,11 @@
 :orphan:
 
-triton.language.extra.extension.buffer.language
+triton.extension.buffer.language
 ================================
 
-.. currentmodule:: triton.language.extra.extension.buffer.language
+Describe typed buffers and address spaces, allocate storage, and create tensors or views from buffers.
+
+.. currentmodule:: triton.extension.buffer.language
 
 Core Types
 ----------
@@ -17,7 +19,7 @@ Core Types
     address_space
 
 Memory Management
-----------------
+-----------------
 
 .. autosummary::
     :toctree: generated

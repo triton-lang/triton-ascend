@@ -23,6 +23,7 @@
 #include "runtime/runtime/rt.h"
 #include <acl/acl.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -281,35 +282,49 @@ struct npu_aot_plan_entry_t {
 
 // Launch through the generic C export, caching one plan per spec/types.
 // Each stub passes its own static spec/types, so the pointer tuple identifies
-// its plan.
+// its plan. Only the lazy dlopen/dlsym is synchronized: a caller must never
+// observe create_plan published without run_plan. The plan cache and the
+// launch keep the original unsynchronized behavior, so racing first callers
+// may create duplicate plans.
 static inline NPUresult
 npuAotLaunch(const char *name, void *function, void *stream, int gridX,
              int gridY, int gridZ, const npu_aot_launch_spec_t *spec,
              const npu_aot_arg_type_t *types, size_t num_types,
              void *const *args, const size_t *sizes, int num_args) {
+  static pthread_mutex_t load_mutex = PTHREAD_MUTEX_INITIALIZER;
   static void *lib_handle = NULL;
   static npu_aot_create_plan_t create_plan = NULL;
   static npu_aot_run_plan_t run_plan = NULL;
   static struct npu_aot_plan_entry_t *plans = NULL;
   struct npu_aot_plan_entry_t *entry = NULL;
+
+  pthread_mutex_lock(&load_mutex);
   if (create_plan == NULL) {
-    lib_handle = dlopen("launcher_export.so", RTLD_LAZY | RTLD_LOCAL);
-    if (lib_handle == NULL) {
+    void *handle = dlopen("launcher_export.so", RTLD_LAZY | RTLD_LOCAL);
+    if (handle == NULL) {
+      pthread_mutex_unlock(&load_mutex);
       fprintf(stderr,
               "Triton Error [NPU]: cannot dlopen launcher_export.so: %s\n",
               dlerror());
       return ASCEND_ERROR_UNKNOWN;
     }
-    create_plan =
-        (npu_aot_create_plan_t)dlsym(lib_handle, "triton_launch_kernel_create");
-    run_plan =
-        (npu_aot_run_plan_t)dlsym(lib_handle, "triton_launch_kernel_run");
-    if (create_plan == NULL || run_plan == NULL) {
+    npu_aot_create_plan_t create =
+        (npu_aot_create_plan_t)dlsym(handle, "triton_launch_kernel_create");
+    npu_aot_run_plan_t run =
+        (npu_aot_run_plan_t)dlsym(handle, "triton_launch_kernel_run");
+    if (create == NULL || run == NULL) {
+      dlclose(handle);
+      pthread_mutex_unlock(&load_mutex);
       fprintf(stderr,
               "Triton Error [NPU]: cannot resolve the generic C launcher\n");
       return ASCEND_ERROR_UNKNOWN;
     }
+    lib_handle = handle;
+    create_plan = create;
+    run_plan = run;
   }
+  pthread_mutex_unlock(&load_mutex);
+
   for (entry = plans; entry != NULL; entry = entry->next) {
     if (entry->spec == spec && entry->types == types &&
         entry->num_types == num_types)

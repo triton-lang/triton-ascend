@@ -278,6 +278,10 @@ class _BatchLaunchHandler:
                         binding["options"]["costmodel_device_limit"] = limit
                 # Automatic batching may already have resolved the callback.
                 # Pass the same grid to the launcher and both JIT cache paths.
+                # The grid is part of the compile identity on purpose: route
+                # selection and the SuperBlock factor depend on the program
+                # count, so launches with different grids must not share a
+                # cost-model decision.
                 if callable(grid) and not warmup:
                     grid = grid(fn.device_caches[device][4](*args, **kwargs)[0])
                 extents = _launch_extents(grid)

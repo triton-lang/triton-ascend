@@ -74,6 +74,9 @@ public:
   void bindWorkload(const StagePartitionerOptions &options) {
     gridTripCounts = options.gridTripCounts;
     grid = options.logicalProgramGrid;
+    // Split decisions are computed before workload binding and stay valid:
+    // they consult trip facts only through knownAtMostOne, which ignores
+    // grid-derived counts.
     tripCounts.clear();
   }
 

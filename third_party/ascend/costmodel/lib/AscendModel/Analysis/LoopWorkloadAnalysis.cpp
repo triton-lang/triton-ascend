@@ -449,6 +449,9 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(Operation *loop,
           tripCountFromBounds(*lowerConstant, *upperConstant, *stepConstant);
     if (!info.constantTripCount && !loop->hasAttr("ta.auto_blockify_v1.loop") &&
         !grid.empty()) {
+      // The busiest program's trip count. Consumers that multiply by the
+      // program count therefore see a conservative upper bound rather than
+      // the per-program mean.
       GridBounds bounds{grid};
       auto lb = bounds.evaluate(lower);
       auto ub = bounds.evaluate(upper);

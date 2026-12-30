@@ -190,6 +190,15 @@ RVECLD/RVECST resource envelope exactly once.
 `route.json` now labels the selected decomposition with `load_model` and
 `store_model` (`aggregate_warp_rate`, `source_fit`, or `layout_curve`).
 
+The SIMD/SIMT profile may also carry `physical_core_counts`, an object keyed by
+exact SoC version (for example `Ascend950PR_9579`) whose entries hold the `aic`
+and `aiv` counts.  It is consulted only when no NPU is available at compile
+time (offline TTIR reports): the backend takes the AIC/AIV pair from the
+matching SKU, or from `NPU_DEVICE_LIMIT` when that variable is set, instead of
+querying the device.  Device counts always take precedence, the lookup matches
+the exact SKU rather than the `compatible_targets` family, and
+`auto_simt_model_profile` replaces the table when a custom profile is given.
+
 This is the online boundary: assembly/CaModel/trace are used offline to fit
 the profile coefficients and canonical curves; the route model itself consumes
 only TTIR facts plus the versioned profile.  No dump file or simulator is

@@ -1387,7 +1387,7 @@ def _publish_route_transform_capability(metadata, opt) -> str:
         transformed_logical_program_count = math.prod(logical_grid)
     capability = {
         "schema_version":
-        2,
+        3,
         "layout_merge_applied":
         bool(metadata.get("ttir_layout_merge_applied", False)),
         "layout_coalescing_applied":
@@ -3016,7 +3016,10 @@ class NPUOptions:
     # analysis. Exposed primarily for controlled compiler ablation; normal
     # compilation should retain the default.
     enable_ttir_layout_merge: bool = True
-    # Source dimensions before layout transforms. Empty means unknown.
+    # Source dimensions before layout transforms. Empty means unknown. The JIT
+    # backend hook fills this from the launch grid. A callable grid cannot be
+    # evaluated for warmup, so warmup compiles without grid facts unless the
+    # caller passes this option explicitly.
     logical_program_grid: Tuple[int, ...] = ()
     costmodel_cores: Optional[Tuple[int, int]] = field(init=False, default=None, repr=False)
     costmodel_device_limit: str = field(init=False, default="", repr=False)

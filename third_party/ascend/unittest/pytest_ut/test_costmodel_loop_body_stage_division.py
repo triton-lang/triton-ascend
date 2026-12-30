@@ -45,14 +45,12 @@ def _vector_core_count():
     return int(properties["num_vectorcore"])
 
 
-def _launch_options(report_path, logical_programs):
+def _launch_options(report_path):
     return {
         "num_warps": 4,
         "compile_mode": "simd_simt",
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
-        "logical_program_count_hint": logical_programs,
-        "physical_vector_core_count_hint": _vector_core_count(),
     }
 
 
@@ -108,7 +106,7 @@ def test_costmodel_loop_body_stage_division(tmp_path, outside_indexed, indexed):
 
     loop_body_split_stage_kernel[(logical_programs, )](x, indices, output, BLOCK=block, LOOP_COUNT=loop_count,
                                                        OUTSIDE_INDEXED=outside_indexed, INDEXED=indexed,
-                                                       **_launch_options(report_path, logical_programs))
+                                                       **_launch_options(report_path))
 
     x_blocks = x.view(logical_programs, loop_count + 1, block)
     out_blocks = output.view(logical_programs, loop_count + 1, block)

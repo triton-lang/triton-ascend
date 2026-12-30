@@ -47,7 +47,7 @@ def trans_kernel(x_ptr, y_ptr, M: tl.constexpr, N: tl.constexpr, BM: tl.constexp
     tl.store(y_ptr + offs_n[:, None] * M + offs_m[None, :], y)
 
 
-def _opts(mode, programs, report=None):
+def _opts(mode, report=None):
     if mode == "simd":
         return {
             "num_warps": 1,
@@ -55,7 +55,6 @@ def _opts(mode, programs, report=None):
             "auto_simt_scope_mode": "off",
             "enable_auto_blockify": False,
             "superblock_factor": 1,
-            "logical_program_count_hint": programs,
         }
     if mode == "simt_only":
         return {
@@ -64,7 +63,6 @@ def _opts(mode, programs, report=None):
             "auto_simt_scope_mode": "off",
             "enable_auto_blockify": True,
             "superblock_factor": 1,
-            "logical_program_count_hint": programs,
         }
     if mode == "auto":
         if report.exists():
@@ -75,7 +73,6 @@ def _opts(mode, programs, report=None):
             "auto_simt_scope_mode": "auto",
             "auto_simt_scope_dump": str(report),
             "enable_auto_blockify": True,
-            "logical_program_count_hint": programs,
         }
     raise ValueError(mode)
 
@@ -122,26 +119,24 @@ def main():
         grid = (M // BM, N // BN)
         x = torch.rand(M, N, dtype=torch.float32, device="npu")
         y = torch.empty(N, M, dtype=torch.float32, device="npu")
-        programs = grid[0] * grid[1]
 
         def launch(mode):
-            trans_kernel[grid](x, y, M=M, N=N, BM=BM, BN=BN, **_opts(mode, programs))
+            trans_kernel[grid](x, y, M=M, N=N, BM=BM, BN=BN, **_opts(mode))
     else:
         N = 4096
         BLOCK = 1024
         grid = (N // BLOCK, )
         x = torch.rand(N, dtype=torch.float32, device="npu")
         y = torch.empty(N, dtype=torch.float32, device="npu")
-        programs = grid[0]
         opcode = {"add": 0, "sin": 1, "cos": 2}[args.op]
 
         def launch(mode):
-            unary_kernel[grid](x, y, N=N, BLOCK=BLOCK, OP=opcode, **_opts(mode, programs))
+            unary_kernel[grid](x, y, N=N, BLOCK=BLOCK, OP=opcode, **_opts(mode))
 
     simd_ms = _median_ms(lambda: launch("simd"))
     simt_ms = _median_ms(lambda: launch("simt_only"))
 
-    opts = _opts("auto", programs, report)
+    opts = _opts("auto", report)
     if args.op == "trans":
         trans_kernel[grid](x, y, M=M, N=N, BM=BM, BN=BN, **opts)
     else:

@@ -55,7 +55,6 @@ def _run_route(kernel, N, BLOCK, tmp_path, tag):
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
         "enable_auto_blockify": True,
-        "logical_program_count_hint": grid[0],
     }
     kernel[grid](x, y, N=N, BLOCK=BLOCK, **opts)
     torch.npu.synchronize()
@@ -75,7 +74,6 @@ def _run_trans_route(tmp_path):
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
         "enable_auto_blockify": True,
-        "logical_program_count_hint": grid[0] * grid[1],
     }
     trans_kernel[grid](x, y, M=M, N=N, BM=BM, BN=BN, **opts)
     torch.npu.synchronize()

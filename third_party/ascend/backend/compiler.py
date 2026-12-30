@@ -379,9 +379,59 @@ def _with_debug_line(npubin_stage, options, jit_fn=None):
     return stage
 
 
+def _resolve_costmodel_cores(opt):
+    """Resolve (AIC, AIV) once for route scoring and compilation."""
+    context = opt.block_compile_context
+    if context is not None and context[2] is not None:
+        return context[2][1:]
+    try:
+        import torch
+        available = hasattr(torch, "npu") and torch.npu.is_available()
+    except (ImportError, RuntimeError, OSError):
+        available = False
+    if available:
+        # Use the same effective, device-limited pair as the launcher.
+        props = NPUUtils().get_device_properties("npu")
+        return int(props["num_aicore"]), int(props["num_vectorcore"])
+
+    profile = (Path(opt.auto_simt_model_profile) if opt.auto_simt_model_profile else _costmodel_profiles_dir() /
+               _default_auto_simt_profile_name(opt.arch))
+    counts = json.loads(profile.read_bytes()).get("physical_core_counts", {})
+    if not isinstance(counts, dict):
+        raise ValueError("physical_core_counts must map target names to core counts")
+    nominal = None
+    for target, entry in counts.items():
+        if target.lower() == opt.arch.lower():
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid physical_core_counts for {target}")
+            pair = entry.get("aic"), entry.get("aiv")
+            if any(type(n) is not int or not 0 < n <= 2147483647 for n in pair):
+                raise ValueError(f"invalid physical_core_counts for {target}")
+            nominal = pair
+            break
+    # No device: an explicit limit still applies, as it will for the launcher.
+    # Same "cube,vector" format as NPUUtils._get_npu_device_limit_form_env; keep
+    # the check local because tests load this module with a stubbed driver.
+    limit = os.getenv("NPU_DEVICE_LIMIT", "").strip()
+    if limit:
+        parts = limit.split(",")
+        if len(parts) != 2 or not all(part.strip().isdecimal() for part in parts):
+            raise ValueError(f"invalid NPU_DEVICE_LIMIT={limit!r}; expected 'cube_core_num,vector_core_num'")
+        pair = tuple(int(part) for part in parts)
+        if any(not 0 < n <= 2147483647 for n in pair):
+            raise ValueError(f"invalid NPU_DEVICE_LIMIT={limit!r}; both counts must be positive")
+        if nominal and (pair[0] > nominal[0] or pair[1] > nominal[1]):
+            raise ValueError(f"invalid NPU_DEVICE_LIMIT={limit!r}; exceeds the profile core counts "
+                             f"({nominal[0]},{nominal[1]}) for {opt.arch}")
+        return pair
+    return nominal
+
+
 def _graph_optimize_core_num(opt):
     if getattr(opt, "block_compile_context", None) is not None:
         return opt.block_compile_context[1]
+    if getattr(opt, "costmodel_cores", None):
+        return opt.costmodel_cores[1 if opt.is_pure_simt else 0]
     # Physical AI-core blocks the launcher will schedule, so the row-count policy
     # can keep at least one full wave after R-way coalescing.  The launcher picks
     # AIV for pure-SIMT kernels (final mix_mode "aiv") and AIC otherwise, so the
@@ -399,6 +449,8 @@ def _graph_optimize_core_num(opt):
 def _compile_device_limit(opt):
     if getattr(opt, "block_compile_context", None) is not None:
         return opt.block_compile_context[2]
+    if getattr(opt, "costmodel_cores", None):
+        return bool(opt.costmodel_device_limit), *opt.costmodel_cores
     return NPUUtils().get_device_limit()
 
 
@@ -1321,28 +1373,21 @@ def _publish_route_transform_capability(metadata, opt) -> str:
     coalesce_axis = metadata.get("ttir_layout_coalesce_axis", -1)
     if not isinstance(coalesce_axis, int):
         coalesce_axis = -1
-    physical_vector_cores = max(0, int(getattr(opt, "physical_vector_core_count_hint", 0) or 0))
-    physical_aic_cores = max(0, int(getattr(opt, "physical_aicore_count_hint", 0) or 0))
-    if not physical_vector_cores or not physical_aic_cores:
-        try:
-            npu_utils = NPUUtils()
-            if not physical_vector_cores:
-                physical_vector_cores = int(npu_utils.get_aivector_core_num())
-            if not physical_aic_cores:
-                physical_aic_cores = int(npu_utils.get_aicore_num())
-        except Exception:
-            pass
-    if not physical_vector_cores:
-        try:
-            physical_vector_cores = int(NPUUtils().get_aivector_core_num())
-        except Exception:
-            physical_vector_cores = 0
-    source_logical_program_count = max(0, int(getattr(opt, "logical_program_count_hint", 0) or 0))
-    transformed_logical_program_count = ((source_logical_program_count + coalesce_factor - 1) //
-                                         coalesce_factor if source_logical_program_count else 0)
+    physical_aic_cores, physical_vector_cores = getattr(opt, "costmodel_cores", None) or (0, 0)
+    source_grid = getattr(opt, "logical_program_grid", ())
+    source_logical_program_count = math.prod(source_grid) if source_grid else 0
+    transformed_logical_program_count = source_logical_program_count
+    if source_grid:
+        # Match launcher_args.h: round the coalesced axis before multiplying.
+        logical_grid = list(source_grid)
+        if coalesce_factor > 1:
+            if coalesce_axis not in (0, 1, 2):
+                raise ValueError("coalesced program grid requires an axis")
+            logical_grid[coalesce_axis] = (logical_grid[coalesce_axis] + coalesce_factor - 1) // coalesce_factor
+        transformed_logical_program_count = math.prod(logical_grid)
     capability = {
         "schema_version":
-        2,
+        3,
         "layout_merge_applied":
         bool(metadata.get("ttir_layout_merge_applied", False)),
         "layout_coalescing_applied":
@@ -1370,6 +1415,11 @@ def _publish_route_transform_capability(metadata, opt) -> str:
         whole_kernel_superblock_factors,
         "scope_superblock_factors":
         superblock_factors,
+        "source_logical_program_count":
+        source_logical_program_count,
+        "logical_program_count":
+        transformed_logical_program_count,
+        # Compatibility aliases for existing report readers.
         "source_logical_program_count_hint":
         source_logical_program_count,
         "logical_program_count_hint":
@@ -1386,9 +1436,9 @@ def _publish_route_transform_capability(metadata, opt) -> str:
             }
             for factor in modeled_factors
         },
-        "physical_vector_core_count_hint":
+        "physical_vector_core_count":
         physical_vector_cores,
-        "physical_aicore_count_hint":
+        "physical_aicore_count":
         physical_aic_cores,
         "runtime_scalar_values": [{
             "argument_index": int(argument_index),
@@ -1398,6 +1448,9 @@ def _publish_route_transform_capability(metadata, opt) -> str:
                                   and getattr(opt, "enable_auto_bind_sub_block", None) is not False
                                   and getattr(opt, "auto_tile_and_bind_subblock", True) else 1),
     }
+    if source_grid:
+        capability["source_logical_program_grid"] = source_grid
+        capability["logical_program_grid"] = logical_grid
     capability["dynamic_cv_pipeline_requested"] = bool(getattr(opt, "enable_dynamic_cv_pipeline", False))
     forced_candidate = metadata.get("backend_forced_route_candidate")
     if forced_candidate in ("all_simd", "all_simt_only", "mixed_simd_simt"):
@@ -1452,7 +1505,6 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
             scope_superblock_materializable,
             max(whole_kernel_factors, default=1),
             max(scope_factors, default=1),
-            int(capability.get("logical_program_count_hint", 0)),
             analysis_path,
             capability_json,
             str(getattr(opt, "auto_simt_scope_dump", "")),
@@ -1542,7 +1594,15 @@ def _run_ta_auto_blockify_v1(mod, metadata, opt, *, super_block_factor=None) -> 
     NPUIR's copy of V1 is disabled later to prevent applying the same schedule
     twice.  AutoBlockify V2 remains a separate, disabled pass.
     """
-    physical_vector_cores = int(NPUUtils().get_aivector_core_num())
+    if getattr(opt, "costmodel_cores", None):
+        physical_vector_cores = opt.costmodel_cores[1]
+    elif getattr(opt, "compile_mode", None) == "simd_simt" and opt.auto_simt_scope_mode != "off":
+        profile = (getattr(opt, "auto_simt_model_profile", "")
+                   or _costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
+        raise ValueError(f"AutoBlockify V1 needs device or profile core counts for {opt.arch}: no NPU is available, "
+                         f"NPU_DEVICE_LIMIT is unset, and {profile} has no physical_core_counts entry for {opt.arch}")
+    else:
+        physical_vector_cores = int(NPUUtils().get_aivector_core_num())
     if super_block_factor is None:
         super_block_factor = getattr(opt, "superblock_factor", None)
     super_block_factor = max(1, int(super_block_factor))
@@ -2956,11 +3016,13 @@ class NPUOptions:
     # analysis. Exposed primarily for controlled compiler ablation; normal
     # compilation should retain the default.
     enable_ttir_layout_merge: bool = True
-    # Optional runtime launch facts used by SuperBlock costing. Zero means the
-    # frontend cannot provide a stable value for this compile.
-    logical_program_count_hint: int = 0
-    physical_vector_core_count_hint: int = 0
-    physical_aicore_count_hint: int = 0
+    # Source dimensions before layout transforms. Empty means unknown. The JIT
+    # backend hook fills this from the launch grid. A callable grid cannot be
+    # evaluated for warmup, so warmup compiles without grid facts unless the
+    # caller passes this option explicitly.
+    logical_program_grid: Tuple[int, ...] = ()
+    costmodel_cores: Optional[Tuple[int, int]] = field(init=False, default=None, repr=False)
+    costmodel_device_limit: str = field(init=False, default="", repr=False)
     # Concrete non-constexpr integer arguments used only by the native route
     # model.  The JIT backend hook populates (TTIR argument index, value)
     # pairs before cache lookup, so a different loop bound cannot reuse a
@@ -3101,6 +3163,11 @@ class NPUOptions:
         # Normalize the native Route Model options. The default empty mode
         # resolves to "off", so the route model is opt-in and the profile digest
         # stays out of the compile cache key until a profile is actually used.
+        if self.logical_program_grid:
+            grid = tuple(self.logical_program_grid)
+            if len(grid) != 3 or any(type(n) is not int or not 0 < n <= 2147483647 for n in grid):
+                raise ValueError("logical_program_grid requires three positive i32 extents")
+            object.__setattr__(self, "logical_program_grid", grid)
         mode = self.auto_simt_scope_mode or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE", "")
         object.__setattr__(self, "auto_simt_scope_mode", _normalize_auto_simt_scope_mode(mode))
         dump = self.auto_simt_scope_dump or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE_DUMP", "")
@@ -3130,6 +3197,9 @@ class NPUOptions:
             if self.is_pure_simt and stack is None:
                 raise ValueError("block compilation requires a SIMT stack size")
             object.__setattr__(self, "block_compile_context", (arch, cores, limit, stack))
+        if self.compile_mode == "simd_simt" and self.auto_simt_scope_mode != "off":
+            object.__setattr__(self, "costmodel_cores", _resolve_costmodel_cores(self))
+            object.__setattr__(self, "costmodel_device_limit", os.getenv("NPU_DEVICE_LIMIT", ""))
 
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])

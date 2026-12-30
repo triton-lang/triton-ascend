@@ -16,8 +16,9 @@ def run_pass(tmp_path, text, profile=PROFILE, dump=None):
     path.write_text(text)
     module = ir.parse_mlir_module(str(path), context)
     pm = ir.pass_manager(context)
-    ascend.passes.ttir.add_select_simd_simt_costmodel(pm, 'auto', str(profile), 'Ascend950PR_9579', 4, True, True, True,
-                                                      64, 4, 100, '', '{}', str(dump or ''))
+    ascend.passes.ttir.add_select_simd_simt_costmodel(pm, 'auto', str(profile), 'Ascend950PR_9579', 4, True, True,
+                                                      True, 64, 4, '', '{"logical_program_grid": [100, 1, 1]}',
+                                                      str(dump or ''))
     pm.run(module, 'profile_loading')
     return json.loads(ascend.ir.get_string_attr(module, 'ascend.simt_costmodel.report_json'))
 

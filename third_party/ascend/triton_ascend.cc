@@ -270,7 +270,7 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
          bool wholeKernelSuperblockMaterializable,
          bool scopeSuperblockMaterializable,
          int64_t maximumWholeKernelSuperblockFactor,
-         int64_t maximumScopeSuperblockFactor, int64_t logicalProgramCountHint,
+         int64_t maximumScopeSuperblockFactor,
          const std::string &analysisModulePath,
          const std::string &routeTransformCapabilityJSON,
          const std::string &reportFile) {
@@ -286,7 +286,6 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         opts.maximumWholeKernelSuperblockFactor =
             maximumWholeKernelSuperblockFactor;
         opts.maximumScopeSuperblockFactor = maximumScopeSuperblockFactor;
-        opts.logicalProgramCountHint = logicalProgramCountHint;
         opts.analysisModulePath = analysisModulePath;
         opts.routeTransformCapabilityJSON = routeTransformCapabilityJSON;
         opts.reportFile = reportFile;
@@ -299,7 +298,6 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       py::arg("scope_superblock_materializable") = false,
       py::arg("maximum_whole_kernel_superblock_factor") = 64,
       py::arg("maximum_scope_superblock_factor") = 4,
-      py::arg("logical_program_count_hint") = 0,
       py::arg("analysis_module_path") = "",
       py::arg("route_transform_capability_json") = "{}",
       py::arg("report_file") = "");

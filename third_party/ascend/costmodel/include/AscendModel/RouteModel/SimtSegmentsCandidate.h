@@ -471,8 +471,8 @@ inline bool usesCalibratedSegments(const StageRoutePlan &plan) {
 inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
                                     const SimdSimtCostModelOptions &options) {
   const int64_t programs = factor == 1 ? 1 : 4;
-  if (!plan.legal || options.logicalProgramCountHint != programs ||
-      options.sourceLogicalProgramCountHint != programs ||
+  if (!plan.legal || options.logicalProgramCount != programs ||
+      options.sourceLogicalProgramCount != programs ||
       plan.runtimePhysicalProgramCount != programs ||
       plan.runtimeSchedulingSlotCount != programs ||
       plan.runtimeLogicalProgramsPerSchedulingSlot != 1 ||
@@ -483,7 +483,7 @@ inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
     return plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0;
   return options.compileOn91095 &&
          options.wholeKernelSuperblockMaterializable &&
-         options.physicalVectorCoreCountHint == 56 &&
+         options.physicalVectorCoreCount == 56 &&
          plan.runtimeFullGroupCount == 0 && plan.runtimeTailProgramCount == 1;
 }
 
@@ -514,8 +514,8 @@ inline bool fullGroupSchedule(const StageRoutePlan &plan,
   const int64_t programs = factor * blocks;
   return plan.legal && options.compileOn91095 &&
          options.wholeKernelSuperblockMaterializable &&
-         options.logicalProgramCountHint == programs &&
-         options.sourceLogicalProgramCountHint == programs &&
+         options.logicalProgramCount == programs &&
+         options.sourceLogicalProgramCount == programs &&
          plan.runtimePhysicalProgramCount == blocks &&
          plan.runtimeSchedulingSlotCount == blocks &&
          plan.runtimeLogicalProgramsPerSchedulingSlot == factor &&

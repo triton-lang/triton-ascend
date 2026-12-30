@@ -10,16 +10,14 @@ namespace mlir::ascend::qualified_normal_segments {
 
 inline bool eligibleNormalSimdF1Entry(const StagePartition &partition,
                                       const HardwareProfile &hardware,
-                                      const StagePartitionerOptions &analysis,
                                       const SimdSimtCostModelOptions &options,
                                       double profileMHz, unsigned warps,
                                       const StageCostModelSummary &routes) {
   if (hardware.target != "Ascend950PR/dav-c310" ||
       options.actualTarget != "Ascend950PR_9579" ||
       !std::isfinite(profileMHz) || profileMHz != 1000 || warps != 4 ||
-      options.logicalProgramCountHint != 1 ||
-      analysis.logicalProgramCountHint != 1 ||
-      options.sourceLogicalProgramCountHint > 1 || !routes.allSimd.legal ||
+      options.logicalProgramCount != 1 ||
+      options.sourceLogicalProgramCount > 1 || !routes.allSimd.legal ||
       routes.allSimd.routeSuperblockFactor != 1 ||
       (hardware.cvAivSubblocks != 1 && hardware.cvAivSubblocks != 2))
     return false;
@@ -106,7 +104,7 @@ inline bool tryApplyStoreCandidate(ModuleOp module,
                                    unsigned actualWarps,
                                    StageCostModelSummary &routes) {
   if (partition.modeledOperationCount != 32 ||
-      !eligibleNormalSimdF1Entry(partition, hardware, analysis, options,
+      !eligibleNormalSimdF1Entry(partition, hardware, options,
                                  actualProfileSystemCounterMHz, actualWarps,
                                  routes))
     return false;

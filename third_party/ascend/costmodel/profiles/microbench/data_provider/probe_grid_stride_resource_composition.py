@@ -151,8 +151,6 @@ def main() -> None:
         compile_mode=args.compile_mode,
         superblock_factor=args.factor,
         enable_auto_blockify=True,
-        logical_program_count_hint=logical_programs,
-        physical_vector_core_count_hint=vector_cores,
         auto_simt_scope_mode="auto" if args.compile_mode == "simd_simt" else "off",
         auto_simt_scope_dump=str(route_report) if args.compile_mode == "simd_simt" else "",
     )

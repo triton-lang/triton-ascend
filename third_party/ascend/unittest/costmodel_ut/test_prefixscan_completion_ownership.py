@@ -5,15 +5,13 @@ import pytest
 
 from test_prefixscan_profile_migration import evaluate, local_profile, scan_costs, scan_module
 
-CAPABILITIES = {'physical_vector_core_count_hint': 56, 'physical_aicore_count_hint': 28}
-
 
 @pytest.mark.parametrize('stride,legacy_completion', [(7, 0), (9, 150)])
 def test_non_unit_simd_scan_keeps_one_completion_owner(tmp_path, stride, legacy_completion):
     profile, _, _ = local_profile(tmp_path)
     shape = (3, 5, stride)
     module = scan_module(shape, 1).replace('arith.addf', 'arith.minimumf')
-    report = evaluate(tmp_path, shape, axis=1, profile=profile, module_text=module, capabilities=CAPABILITIES)
+    report = evaluate(tmp_path, shape, axis=1, profile=profile, module_text=module)
     route = report['stage_model']['routes']['all_simd']
     assert route.get('non_unit_simd_scan_kernel_completion_system_cycles', 0) == legacy_completion
     if stride == 7:
@@ -45,8 +43,7 @@ def test_minmax_completion_ownership_is_per_implementation(tmp_path, fitted_mode
     asset_path.write_text(json.dumps(asset))
     shape = (16, 8, 32)
     module = scan_module(shape, 0).replace('arith.addf', 'arith.minsi').replace('f32', 'i32')
-    report = evaluate(tmp_path, shape, profile=profile_path, module_text=module, capabilities=CAPABILITIES,
-                      programs=programs)
+    report = evaluate(tmp_path, shape, profile=profile_path, module_text=module, programs=programs)
     for mode, route, flag, legacy, cycles in (
         ('simd', 'all_simd', 'simd_large_sequence_minmax_scan_completion_applied',
          'non_unit_simd_scan_kernel_completion_system_cycles', 150),

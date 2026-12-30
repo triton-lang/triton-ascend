@@ -48,7 +48,20 @@ using namespace triton;
 
 static constexpr unsigned kFuncNameCap = 128;
 
-// Preserve the requested precision on targets with high-precision division.
+/*
+Convert `tt.precise_div` operation to `arith.divf` operation.
+tensor_x / tensor_y
+
+```ttir
+  %11 = tt.precise_divf %7, %10 : tensor<100xf32>
+```
+
+converts to:
+
+```mlir
+  %11 = arith.divf %7, %10 : tensor<100xf32>
+```
+*/
 struct PreciseDivConverter : public OpConversionPattern<triton::PreciseDivFOp> {
 public:
   using OpConversionPattern<triton::PreciseDivFOp>::OpConversionPattern;

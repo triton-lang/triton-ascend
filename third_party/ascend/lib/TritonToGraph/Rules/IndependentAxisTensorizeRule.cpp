@@ -227,15 +227,19 @@ bool hasDisjointWriteReadRoots(
   return true;
 }
 
-bool hasTensorPointerInProgramAxisClosure(
+bool isShapeChangingReshape(Operation *operation) {
+  auto reshape = dyn_cast<triton::ReshapeOp>(operation);
+  return reshape &&
+         reshape.getSrc().getType().getShape() != reshape.getType().getShape();
+}
+
+bool hasUnsupportedProgramAxisOperation(
     const ProgramAxisDependence &dependence) {
-  // A tensor pointer requires a scalar base pointer. IAT turns the dependent
-  // program id into a vector of lanes, and the current materializer cannot
-  // reconstruct a legal tensor pointer from that vector. Reject this case
-  // while discovering candidates instead of scheduling a plan that fails in
-  // apply().
+  // Lifting the program ID cannot preserve a tensor pointer's scalar base
+  // or a reshape that changes the shape around the new lane axis.
   return llvm::any_of(dependence.dependenceClosure, [](Operation *operation) {
-    return isa<triton::MakeTensorPtrOp>(operation);
+    return isa<triton::MakeTensorPtrOp>(operation) ||
+           isShapeChangingReshape(operation);
   });
 }
 
@@ -490,9 +494,7 @@ bool rebuildTensorizedFunction(triton::FuncOp function,
     const bool isReshape = isa<triton::ReshapeOp>(operation);
     if (!operation->hasTrait<OpTrait::Elementwise>() && !isReshape)
       return false;
-    if (isReshape &&
-        (!originalTypesHaveSameShape(operation->getOperand(0).getType(),
-                                     operation->getResult(0).getType())))
+    if (isReshape && isShapeChangingReshape(operation))
       return false;
 
     int64_t laneAxis =
@@ -994,7 +996,7 @@ analyzeDynamicSingleMomentCandidate(GraphOptimizationContext &context) {
   const ProgramAxisDependence &dependence =
       context.getProgramAxisDependenceAnalysis().get(1);
   if (!dependence.isProgramMappingTransformCandidate() ||
-      hasTensorPointerInProgramAxisClosure(dependence) ||
+      hasUnsupportedProgramAxisOperation(dependence) ||
       !hasDisjointWriteReadRoots(dependence,
                                  context.getEntryArgPointerAliasAnalysis()))
     return std::nullopt;
@@ -1140,7 +1142,7 @@ analyzeDynamicMergeSplitCandidate(GraphOptimizationContext &context) {
   const ProgramAxisDependence &dependence =
       context.getProgramAxisDependenceAnalysis().get(1);
   if (!dependence.isProgramMappingTransformCandidate() ||
-      hasTensorPointerInProgramAxisClosure(dependence) ||
+      hasUnsupportedProgramAxisOperation(dependence) ||
       !hasDisjointWriteReadRoots(dependence,
                                  context.getEntryArgPointerAliasAnalysis()))
     return std::nullopt;

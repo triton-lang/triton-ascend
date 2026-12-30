@@ -826,7 +826,7 @@ class AscendInterpreterBuilder(InterpreterBuilder):
     def get_int32_attr(self, val):
         return int(val)
 
-    def get_str_attr(self, val):
+    def get_string_attr(self, val):
         return str(val)
 
     def get_i64_array_attr(self, val):

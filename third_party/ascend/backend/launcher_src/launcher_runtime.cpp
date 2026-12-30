@@ -47,6 +47,32 @@ struct Plan {
       : spec(s), layout(s, types, count) {}
 };
 
+// Pending kernels on the same stream can use the same scratch in stream
+// order. Resolve the address at execution so growing the buffer also serves
+// earlier queued calls, without retaining every intermediate allocation.
+struct QueuedWorkspace {
+  uint64_t capacity = 0; // Only accessed by the submitting thread.
+  std::mutex mutex;
+  Allocation buffer;
+
+  void reserve(uint64_t bytes, cann_stream stream) {
+    if (bytes <= capacity)
+      return;
+    // Allocate and release outside the mutex: the allocator may drain work.
+    auto next = allocate(bytes, stream);
+    std::lock_guard<std::mutex> guard(mutex);
+    if (bytes > capacity) {
+      std::swap(buffer, next);
+      capacity = bytes;
+    }
+  }
+
+  Allocation snapshot() {
+    std::lock_guard<std::mutex> guard(mutex);
+    return buffer;
+  }
+};
+
 struct Invocation {
   std::shared_ptr<Plan> plan;
   std::string name;
@@ -54,6 +80,7 @@ struct Invocation {
   cann_stream stream;
   LaunchGrid grid;
   Allocation workspace;
+  std::shared_ptr<QueuedWorkspace> queuedWorkspace;
   Allocation lock;
   std::vector<ProfileTensor> tensors;
   // Most launches fit without a second allocation. The object itself is owned
@@ -143,9 +170,11 @@ static cann_error initializeLocks(const TritonNpuLaunchSpecV1 &spec,
 }
 
 static cann_error execute(Invocation &call) {
-  // Framework queues can retain the handler after it runs. Release both
-  // allocations when this execution finishes submitting work to the stream.
+  // Queues may retain the handler. Drop this invocation's references as
+  // soon as the work is submitted, even if other launches share the scratch.
   auto workspace = std::exchange(call.workspace, Allocation{});
+  if (auto pending = std::move(call.queuedWorkspace))
+    workspace = pending->snapshot();
   auto lock = std::exchange(call.lock, Allocation{});
   const auto &spec = call.plan->spec;
   const auto &layout = call.plan->layout;
@@ -226,16 +255,50 @@ static cann_error execute(Invocation &call) {
   return ret;
 }
 
+static std::shared_ptr<QueuedWorkspace> pendingWorkspace(cann_stream stream) {
+#ifndef TRITON_LAUNCHER_MINDSPORE
+  int32_t device;
+  if (!cann_get_eager_device(stream, &device))
+    return {};
+
+  // Only queued invocations own the slot. Draining or discarding the queue
+  // releases its buffer even if the framework retains completed handlers.
+  using Key = std::pair<int32_t, cann_stream>;
+  static thread_local std::map<Key, std::weak_ptr<QueuedWorkspace>> pending;
+  auto [slot, inserted] = pending.try_emplace(Key{device, stream});
+  if (auto current = slot->second.lock())
+    return current;
+  if (inserted) {
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (it != slot && it->second.expired())
+        it = pending.erase(it);
+      else
+        ++it;
+    }
+  }
+  auto current = std::make_shared<QueuedWorkspace>();
+  slot->second = current;
+  return current;
+#else
+  return {};
+#endif
+}
+
 static int enqueue(std::shared_ptr<Invocation> call) {
   if (!call->grid.logicalBlocks)
     return 0;
   const auto &spec = call->plan->spec;
   bindDevice();
   // Allocate on the submitting thread while its graph capture pool is active.
-  if (spec.workspace_size)
-    call->workspace =
-        allocate(checkedMultiply(spec.workspace_size, call->grid.logicalBlocks),
-                 call->stream);
+  if (spec.workspace_size) {
+    auto bytes = checkedMultiply(spec.workspace_size, call->grid.logicalBlocks);
+    if (spec.flags & TRITON_NPU_TASKQUEUE)
+      call->queuedWorkspace = pendingWorkspace(call->stream);
+    if (call->queuedWorkspace)
+      call->queuedWorkspace->reserve(bytes, call->stream);
+    else
+      call->workspace = allocate(bytes, call->stream);
+  }
   if (spec.ordered_locks || spec.unordered_locks)
     call->lock = allocate(prepareLocks(spec, call->grid.physicalBlocks).bytes,
                           call->stream);

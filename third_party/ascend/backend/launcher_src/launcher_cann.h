@@ -145,6 +145,22 @@ cann_get_launch_kernel_cfg(uint32_t shared_mem_dynamic_size) {
 }
 #endif
 
+// Scratch sharing requires a known device and a confirmed non-capturing
+// stream. Older runtimes and failed queries must use private allocations.
+static inline bool cann_get_eager_device(cann_stream stream, int32_t *device) {
+#ifdef TRITON_CANN_910
+  aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  aclmdlRI model = nullptr;
+  return aclrtGetDevice(device) == ACL_SUCCESS &&
+         aclmdlRICaptureGetInfo(stream, &status, &model) == ACL_SUCCESS &&
+         status == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+#else
+  (void)stream;
+  (void)device;
+  return false;
+#endif
+}
+
 // Queue-disabled eager launches retain their synchronous contract. Capturing a
 // stream records the task instead: synchronizing it would invalidate the graph.
 static inline bool cann_stream_is_capturing(cann_stream stream) {

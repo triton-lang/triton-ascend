@@ -23,6 +23,9 @@
 #ifndef TRITON_ADAPTER_LOADSTORECONVERTER_H
 #define TRITON_ADAPTER_LOADSTORECONVERTER_H
 
+#include "TritonToLinalg/MemoryPointer.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
@@ -33,11 +36,6 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-
-#include "mlir/Dialect/Arith/Utils/Utils.h"
-#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
-
-#include "TritonToLinalg/MemoryPointer.h"
 
 namespace LoadStoreConverter {
 
@@ -63,6 +61,12 @@ private:
   void propagateWasBoolToInt8Attr(Operation *srcLoadOp, Operation *dstOp,
                                   PatternRewriter &rewriter) const;
 
+  // Fill the partial DMA block in tensor space after the aligned main tail.
+  LogicalResult toTensorAndReplaceWithHeadTensorFill(
+      triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
+      Value other, Value validClamped, Value notFull, int64_t alignK,
+      int64_t padded, bool mayImplicitTransposeWithLastAxis,
+      const Location &loc, ConversionPatternRewriter &rewriter) const;
   LogicalResult toTensorAndReplace(triton::LoadOp &op,
                                    RankedTensorType &tensorType, Value localMem,
                                    bool mayImplicitTransposeWithLastAxis,

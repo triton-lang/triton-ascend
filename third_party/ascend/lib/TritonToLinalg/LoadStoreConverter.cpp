@@ -29,21 +29,20 @@
 #include "ascend/include/Utils/DebugUtils.h"
 #include "ascend/include/Utils/InterleaveOptimization.h"
 #include "ascend/include/Utils/Utils.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
-
-#include "Utils/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Attributes.h"
@@ -55,9 +54,15 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Value.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
@@ -65,10 +70,8 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
-
-#include "llvm/Support/Debug.h"
-
 #include <cassert>
+#include <limits>
 #include <numeric>
 #include <type_traits>
 
@@ -312,6 +315,80 @@ void LoadConverter::propagateWasBoolToInt8Attr(
   }
 }
 
+// Only compute the narrow head's endpoint for a partial, unaligned block.
+LogicalResult LoadConverter::toTensorAndReplaceWithHeadTensorFill(
+    triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
+    Value other, Value validClamped, Value notFull, int64_t alignK,
+    int64_t padded, bool mayImplicitTransposeWithLastAxis, const Location &loc,
+    ConversionPatternRewriter &rewriter) const {
+  Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
+                                                       localMem, true, true);
+  auto outerIf = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, notFull,
+                                            /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&outerIf.getThenRegion().front());
+    Value kMinusOne = rewriter.create<arith::ConstantIndexOp>(loc, alignK - 1);
+    Value misalign =
+        rewriter.create<arith::AndIOp>(loc, validClamped, kMinusOne);
+    Value zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value needHead = rewriter.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ne, misalign, zeroIdx);
+    auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needHead,
+                                           /*withElseRegion=*/true);
+    {
+      OpBuilder::InsertionGuard guard2(rewriter);
+      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+      Value negKMask = rewriter.create<arith::ConstantIndexOp>(loc, -alignK);
+      Value headEnd = rewriter.create<arith::AndIOp>(
+          loc, rewriter.create<arith::AddIOp>(loc, validClamped, kMinusOne),
+          negKMask);
+      if (padded % alignK != 0) {
+        Value paddedIdx = rewriter.create<arith::ConstantIndexOp>(loc, padded);
+        headEnd = rewriter.create<arith::MinSIOp>(loc, headEnd, paddedIdx)
+                      .getResult();
+      }
+      Value headSize =
+          rewriter.create<arith::SubIOp>(loc, headEnd, validClamped);
+      SmallVector<OpFoldResult> offs{validClamped};
+      SmallVector<OpFoldResult> sizes{headSize};
+      SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+      auto sl =
+          rewriter.create<tensor::ExtractSliceOp>(loc, t, offs, sizes, strides);
+      auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                                    ValueRange{sl.getResult()});
+      auto ins = rewriter.create<tensor::InsertSliceOp>(
+          loc, filled.getResult(0), t, offs, sizes, strides);
+      rewriter.create<scf::YieldOp>(loc, ins.getResult());
+    }
+    {
+      OpBuilder::InsertionGuard guard2(rewriter);
+      rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+      rewriter.create<scf::YieldOp>(loc, t);
+    }
+    ifOp->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
+    rewriter.create<scf::YieldOp>(loc, ifOp.getResult(0));
+  }
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&outerIf.getElseRegion().front());
+    rewriter.create<scf::YieldOp>(loc, t);
+  }
+  outerIf->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
+
+  propagateWasBoolToInt8Attr(op.getOperation(), outerIf.getOperation(),
+                             rewriter);
+
+  if (mayImplicitTransposeWithLastAxis) {
+    auto markOp =
+        rewriter.create<annotation::MarkOp>(loc, outerIf.getResult(0));
+    markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
+                    UnitAttr::get(rewriter.getContext()));
+  }
+  rewriter.replaceOp(op, outerIf.getResult(0));
+  return success();
+}
+
 void LoadConverter::fillTensorWithOtherForMaskScenario(
     Value other, Value localMem, ArrayRef<OpFoldResult> maskDim,
     ConversionPatternRewriter &rewriter) const {
@@ -352,6 +429,365 @@ void LoadConverter::fillTensorWithOtherForMaskScenario(
   }
   ifOp->setAttr(rewriter.getStringAttr("hivm.unlikely_condition"),
                 UnitAttr::get(rewriter.getContext()));
+}
+
+// [TAIL-FILL] Emit static aligned rank-1 tail fill [valid, padded) after the
+// prefix copy [0, valid). Disjoint static slices allow MTE2(copy) || V(fill).
+static void fillStatic1DTailWithOther(Value other, Value localMem,
+                                      int64_t valid, int64_t padded,
+                                      ConversionPatternRewriter &rewriter) {
+  auto loc = localMem.getLoc();
+  auto memRefType = cast<MemRefType>(localMem.getType());
+  SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(valid)};
+  SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(padded - valid)};
+  SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+  auto stripType = cast<MemRefType>(
+      memref::SubViewOp::inferResultType(memRefType, offsets, sizes, strides));
+  auto strip = rewriter.create<memref::SubViewOp>(loc, stripType, localMem,
+                                                  offsets, sizes, strides);
+  rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                  ValueRange{strip.getResult()});
+}
+
+// The narrow head shares the last 32B block of the prefix copy. Fill it
+// after the copy and aligned tail using scalar stores to avoid a UB temporary.
+static void
+fillStatic1DScalarHeadWithOther(Value other, Value localMem, int64_t start,
+                                int64_t end,
+                                ConversionPatternRewriter &rewriter) {
+  if (start >= end)
+    return;
+  auto loc = localMem.getLoc();
+  Value lb = rewriter.create<arith::ConstantIndexOp>(loc, start);
+  Value ub = rewriter.create<arith::ConstantIndexOp>(loc, end);
+  Value step = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+  auto loop = rewriter.create<scf::ForOp>(loc, lb, ub, step);
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(loop.getBody());
+  rewriter.create<memref::StoreOp>(loc, other, localMem,
+                                   ValueRange{loop.getInductionVar()});
+}
+
+// V <= the last aligned offset below padded iff alignUp(V) < padded.
+// A distinct guard keeps CombineIfs from merging this fill with the narrow
+// head, which must wait for the prefix copy.
+static void
+fillDynamic1DMainTailWithOther(Value other, Value localMem, Value validClamped,
+                               int64_t alignK, int64_t padded,
+                               ConversionPatternRewriter &rewriter) {
+  auto loc = localMem.getLoc();
+  Value c1 = rewriter.create<arith::ConstantIndexOp>(
+      loc, alignK * ((padded - 1) / alignK));
+  Value needMainTail = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::sle, validClamped, c1);
+  auto tailIf = rewriter.create<scf::IfOp>(loc, needMainTail);
+  tailIf->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(&tailIf.getThenRegion().front());
+  Value kMinusOne = rewriter.create<arith::ConstantIndexOp>(loc, alignK - 1);
+  Value negKMask = rewriter.create<arith::ConstantIndexOp>(loc, -alignK);
+  Value alignRaw = rewriter.create<arith::AndIOp>(
+      loc, rewriter.create<arith::AddIOp>(loc, validClamped, kMinusOne),
+      negKMask);
+  Value paddedIdx = rewriter.create<arith::ConstantIndexOp>(loc, padded);
+  Value tailSize = rewriter.create<arith::SubIOp>(loc, paddedIdx, alignRaw);
+  auto tailSv = rewriter.create<memref::SubViewOp>(
+      loc, localMem, ArrayRef<OpFoldResult>{alignRaw},
+      ArrayRef<OpFoldResult>{tailSize},
+      ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+  rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                  ValueRange{tailSv.getResult()});
+}
+
+static bool isProvenSignedNonNeg(Value v, unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return false;
+  if (auto c = getConstantIntValue(v))
+    return *c >= 0;
+  if (auto mx = v.getDefiningOp<arith::MaxSIOp>())
+    return isProvenSignedNonNeg(mx.getLhs(), depth + 1) ||
+           isProvenSignedNonNeg(mx.getRhs(), depth + 1);
+  if (auto mn = v.getDefiningOp<arith::MinSIOp>())
+    return isProvenSignedNonNeg(mn.getLhs(), depth + 1) &&
+           isProvenSignedNonNeg(mn.getRhs(), depth + 1);
+  return false;
+}
+
+static bool isProvenSignedLEConst(Value v, int64_t maxConst,
+                                  unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return false;
+  if (auto c = getConstantIntValue(v))
+    return *c <= maxConst;
+  if (auto mn = v.getDefiningOp<arith::MinSIOp>())
+    return isProvenSignedLEConst(mn.getLhs(), maxConst, depth + 1) ||
+           isProvenSignedLEConst(mn.getRhs(), maxConst, depth + 1);
+  if (auto mx = v.getDefiningOp<arith::MaxSIOp>())
+    return isProvenSignedLEConst(mx.getLhs(), maxConst, depth + 1) &&
+           isProvenSignedLEConst(mx.getRhs(), maxConst, depth + 1);
+  return false;
+}
+
+static bool isAlreadySignedClampedTo(Value v, int64_t padded) {
+  return v && v.getType().isIndex() && isProvenSignedNonNeg(v) &&
+         isProvenSignedLEConst(v, padded);
+}
+
+static bool isAscend950Target(Operation *op) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  if (hacc::utils::hasTargetAttr(mod))
+    return hacc::utils::isAscend910_95(mod);
+  return compileOn91095Flag;
+}
+
+static bool isExplicitAscend950Target(Operation *op) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  return hacc::utils::hasTargetAttr(mod) && hacc::utils::isAscend910_95(mod);
+}
+
+// Peel shape-only wrappers and full inserts. A partial insert may leave a
+// different mask in the rest of the destination.
+static Value getMaskSource(Value mask) {
+  while (Operation *def = mask.getDefiningOp()) {
+    if (isa<triton::SplatOp, linalg::FillOp>(def))
+      return def->getOperand(0);
+    if (auto ins = dyn_cast<tensor::InsertSliceOp>(def)) {
+      if (ins.getSource().getType() != ins.getDest().getType() ||
+          !ins.getDestType().hasStaticShape())
+        break;
+    } else if (!isa<triton::BroadcastOp, triton::ExpandDimsOp>(def)) {
+      break;
+    }
+    mask = def->getOperand(0);
+  }
+  return mask;
+}
+
+// A uniform mask has no partial tail. Keep the original pre-copy fill.
+static bool isUniformMask(Value mask) {
+  if (mask.getType().isInteger(1))
+    return true;
+  auto type = cast<ShapedType>(mask.getType());
+  return type.hasStaticShape() && type.getNumElements() == 1;
+}
+
+// A loop argument can hide a splat. Its extent is still padded * zext(i1).
+static bool isUniformMaskSize(OpFoldResult size, int64_t padded) {
+  auto dim = dyn_cast<Value>(size);
+  if (!dim)
+    return false;
+  if (auto mul = dim.getDefiningOp<arith::MulIOp>()) {
+    if (isConstantIntValue(mul.getRhs(), padded))
+      dim = mul.getLhs();
+    else if (isConstantIntValue(mul.getLhs(), padded))
+      dim = mul.getRhs();
+  }
+  auto bit = dim.getDefiningOp<arith::IndexCastUIOp>();
+  return bit && bit.getIn().getType().isInteger(1);
+}
+
+static bool isExprInvariantInLoop(Value v, LoopLikeOpInterface loop,
+                                  unsigned depth, unsigned maxDepth,
+                                  ConversionPatternRewriter &rewriter) {
+  if (!v)
+    return true;
+  // Signature conversion can detach the original function entry block.
+  if (!v.getParentRegion())
+    v = rewriter.getRemappedValue(v);
+  Region *region = v ? v.getParentRegion() : nullptr;
+  if (!region)
+    return false;
+  if (!loop->isAncestor(region->getParentOp()))
+    return true;
+  if (depth >= maxDepth)
+    return false;
+  Operation *def = v.getDefiningOp();
+  if (!def || def->getNumRegions() || !isPure(def))
+    return false;
+  if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(def))
+    return def->getNumOperands() == 0;
+  if (!isa<arith::ArithDialect, affine::AffineDialect>(def->getDialect()))
+    return false;
+  return llvm::all_of(def->getOperands(), [&](Value operand) {
+    return isExprInvariantInLoop(operand, loop, depth + 1, maxDepth, rewriter);
+  });
+}
+
+static bool isInCFGCycle(Block *block) {
+  llvm::SmallSetVector<Block *, 8> worklist;
+  worklist.insert(block);
+  for (size_t i = 0; i < worklist.size(); ++i) {
+    for (Block *succ : worklist[i]->getSuccessors()) {
+      if (succ == block)
+        return true;
+      worklist.insert(succ);
+    }
+  }
+  return false;
+}
+
+static bool isMaskDimLoopInvariant(Value dim, int64_t padded, Operation *loadOp,
+                                   ConversionPatternRewriter &rewriter) {
+  SmallVector<LoopLikeOpInterface, 4> loops;
+  Block *curBlock = loadOp->getBlock();
+  for (Operation *p = loadOp->getParentOp(); p; p = p->getParentOp()) {
+    if (!curBlock->getParent()->hasOneBlock() && isInCFGCycle(curBlock))
+      return false;
+    if (isa<FunctionOpInterface>(p))
+      break;
+    if (auto loop = dyn_cast<LoopLikeOpInterface>(p))
+      loops.push_back(loop);
+    curBlock = p->getBlock();
+  }
+  if (loops.empty())
+    return true;
+
+  // GraphSyncSolver starts at the aligned offset. Reserve two of eight levels
+  // for addi/andi and up to three more for index_cast and the min/max clamp.
+  unsigned maxDepth = isAlreadySignedClampedTo(dim, padded) ? 6 : 3;
+  return llvm::all_of(loops, [&](LoopLikeOpInterface loop) {
+    return isExprInvariantInLoop(dim, loop, /*depth=*/0, maxDepth, rewriter);
+  });
+}
+
+// MergeConcatLoadBuffer requires disjoint writes. Two prefixes overlap.
+static bool hasOtherLoadSource(Value v, triton::LoadOp selfLoad,
+                               unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return false;
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  if (auto load = dyn_cast<triton::LoadOp>(def)) {
+    if (load == selfLoad || load.getMask() == selfLoad.getMask())
+      return false;
+    if (!load.getMask())
+      return !load.getBoundaryCheck().empty();
+    // Mask parsing may emit arithmetic. Keep it out of the conversion IR.
+    Block scratch;
+    OpBuilder builder(load.getContext());
+    builder.setInsertionPointToEnd(&scratch);
+    MaskState state;
+    return failed(state.parse(load.getMask(), load.getLoc(), builder)) ||
+           state.getRank() != 1 || !isConstantIntValue(state.offsets[0], 0);
+  }
+  if (isa<bufferization::ToTensorOp>(def))
+    return true;
+  if (auto ext = dyn_cast<tensor::ExtractSliceOp>(def))
+    return hasOtherLoadSource(ext.getSource(), selfLoad, depth + 1);
+  if (auto ins = dyn_cast<tensor::InsertSliceOp>(def))
+    return hasOtherLoadSource(ins.getSource(), selfLoad, depth + 1) ||
+           hasOtherLoadSource(ins.getDest(), selfLoad, depth + 1);
+  if (auto mark = dyn_cast<annotation::MarkOp>(def))
+    return mark->getNumOperands() > 0 &&
+           hasOtherLoadSource(mark->getOperand(0), selfLoad, depth + 1);
+  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+    auto res = cast<OpResult>(v);
+    unsigned idx = res.getResultNumber();
+    bool hit = idx < ifOp.thenYield()->getNumOperands() &&
+               hasOtherLoadSource(ifOp.thenYield()->getOperand(idx), selfLoad,
+                                  depth + 1);
+    if (!hit && ifOp.elseBlock() && idx < ifOp.elseYield()->getNumOperands())
+      hit = hasOtherLoadSource(ifOp.elseYield()->getOperand(idx), selfLoad,
+                               depth + 1);
+    return hit;
+  }
+  return false;
+}
+
+static bool hasIncompatibleTailFillConsumer(triton::LoadOp op, bool isBF16) {
+  Value root = op.getResult();
+  for (OpOperand &directUse : root.getUses()) {
+    Operation *u = directUse.getOwner();
+    if (isa<triton::CatOp, triton::JoinOp>(u))
+      return true;
+    if (auto ins = dyn_cast<tensor::InsertSliceOp>(u)) {
+      if (ins.getDest() == root &&
+          !isConstantIntValue(ins.getMixedOffsets().front(), 0) &&
+          hasOtherLoadSource(ins.getSource(), op))
+        return true;
+    } else if (auto ext = dyn_cast<tensor::ExtractSliceOp>(u)) {
+      for (Operation *extUser : ext->getUsers()) {
+        if (auto ins = dyn_cast<tensor::InsertSliceOp>(extUser)) {
+          if (ins.getSource() == ext.getResult() &&
+              ins.getDest().getType() == root.getType() &&
+              isConstantIntValue(ins.getMixedOffsets().front(), 0) &&
+              hasOtherLoadSource(ins.getDest(), op))
+            return true;
+        }
+      }
+    }
+  }
+
+  llvm::DenseSet<Value> visited;
+  SmallVector<Value, 16> worklist;
+  auto enqueue = [&](Value v) {
+    if (v && visited.insert(v).second)
+      worklist.push_back(v);
+  };
+  enqueue(root);
+
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<CallOpInterface, DotOpInterface, triton::TransOp>(user) ||
+          user->getName().getStringRef().ends_with(".dot"))
+        return true;
+      if (user->hasTrait<OpTrait::ReturnLike>() &&
+          isa_and_nonnull<FunctionOpInterface>(user->getParentOp()))
+        return true;
+      if (isBF16 && isa<triton::ReduceOp, linalg::ReduceOp>(user))
+        return true;
+
+      if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+        OperandRange initArgs = forOp.getInitArgs();
+        if (!initArgs.empty()) {
+          unsigned firstInit = initArgs.getBeginOperandIndex();
+          unsigned argNo = use.getOperandNumber();
+          if (argNo >= firstInit && argNo < firstInit + initArgs.size()) {
+            unsigned idx = argNo - firstInit;
+            enqueue(forOp.getRegionIterArgs()[idx]);
+            enqueue(forOp.getResult(idx));
+          }
+        }
+      } else if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        if (idx < whileOp.getBeforeArguments().size())
+          enqueue(whileOp.getBeforeArguments()[idx]);
+      } else if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
+        Operation *parent = yieldOp->getParentOp();
+        unsigned idx = use.getOperandNumber();
+        if (auto forOp = dyn_cast_if_present<scf::ForOp>(parent)) {
+          if (idx < forOp.getRegionIterArgs().size())
+            enqueue(forOp.getRegionIterArgs()[idx]);
+          if (idx < forOp.getNumResults())
+            enqueue(forOp.getResult(idx));
+        } else if (auto whileOp = dyn_cast_if_present<scf::WhileOp>(parent)) {
+          if (idx < whileOp.getBeforeArguments().size())
+            enqueue(whileOp.getBeforeArguments()[idx]);
+        } else if (parent && idx < parent->getNumResults()) {
+          enqueue(parent->getResult(idx));
+        }
+      } else if (auto condOp = dyn_cast<scf::ConditionOp>(user)) {
+        if (auto whileOp =
+                dyn_cast_if_present<scf::WhileOp>(condOp->getParentOp())) {
+          unsigned idx = use.getOperandNumber();
+          if (idx > 0) {
+            if (idx - 1 < whileOp.getAfterArguments().size())
+              enqueue(whileOp.getAfterArguments()[idx - 1]);
+            if (idx - 1 < whileOp.getNumResults())
+              enqueue(whileOp.getResult(idx - 1));
+          }
+        }
+      } else {
+        for (Value res : user->getResults())
+          enqueue(res);
+      }
+    }
+  }
+  return false;
 }
 
 // Masked load whose `other` is a non-scalar tensor.
@@ -768,8 +1204,16 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   }
 
   MaskState mstate;
-  auto isContMask = mstate.parse(mask, loc, rewriter);
-  if (isContMask.failed()) {
+  Value maskSource = memRefType.getRank() == 1 ? getMaskSource(mask) : mask;
+  // The Triton mask parser does not recognize fills or tensor inserts.
+  if (maskSource.getType().isInteger(1) && memRefType.hasStaticShape() &&
+      !mask.getDefiningOp<triton::SplatOp>()) {
+    Value full = rewriter.create<arith::ConstantIndexOp>(loc, memRefShape[0]);
+    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    mstate.offsets.push_back(rewriter.getIndexAttr(0));
+    mstate.dims.push_back(
+        rewriter.createOrFold<arith::SelectOp>(loc, maskSource, full, zero));
+  } else if (failed(mstate.parse(mask, loc, rewriter))) {
     return rewriter.notifyMatchFailure(
         op, "can not lower uncontinuout masked loads");
   }
@@ -782,16 +1226,80 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       ptrStrides.back() == 2 && memRefType.getShape().back() % 2 == 0;
 
   Value tensorOtherBase;
+  Value deferredTailFillOther;
+  bool dynamicTailFill = false;
+  bool hardwareRightPad = false;
+  int64_t staticMainTailStart = 0;
+  int64_t staticScalarHeadStart = 0;
+  int64_t staticScalarHeadEnd = 0;
+  int64_t tailFillPadded = 0;
+  int64_t tailFillAlignK = 0;
+  Value dynV;
+  Value dynNotFull;
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
     if (scalarOther) {
-      // The full allocation already supplies these inactive elements. Keep
-      // per-row fills for overlapping/fallback slices and for deinterleave,
-      // whose current consumer explicitly checks for the row initialization.
-      if (mayDeinterleave || !samePaddingValue(reusablePadding, scalarOther))
+      bool needsFill = !samePaddingValue(reusablePadding, scalarOther);
+      if (needsFill && !hasValidDiscreteLoop &&
+          !op->hasAttr(ConverterUtils::discreteAttrName) &&
+          isa_and_nonnull<memref::AllocOp>(allocOp.getDefiningOp())) {
+        auto bufTy = dyn_cast<MemRefType>(allocOp.getType());
+        if (bufTy && bufTy.getRank() == 1 && bufTy.hasStaticShape() &&
+            mstate.getRank() == 1 && isConstantIntValue(mstate.offsets[0], 0)) {
+          const int64_t padded = bufTy.getDimSize(0);
+          Type elemTy = bufTy.getElementType();
+          const unsigned elemBits =
+              elemTy.isIntOrFloat() ? elemTy.getIntOrFloatBitWidth() : 0;
+          if (padded > 0 && elemBits >= 8 && (256 % elemBits) == 0) {
+            const int64_t K = static_cast<int64_t>(256 / elemBits);
+            const bool isAscend950 = isAscend950Target(op);
+            const bool isHwPadElemTy =
+                (elemTy.isInteger(8) || elemTy.isInteger(16) ||
+                 elemTy.isInteger(32) || elemTy.isF16() || elemTy.isBF16() ||
+                 elemTy.isF32()) &&
+                scalarOther.getType() == elemTy;
+            const bool canUseHwRightPad = isExplicitAscend950Target(op) &&
+                                          isHwPadElemTy && (padded % K == 0) &&
+                                          !ptrStrides.empty() &&
+                                          ptrStrides.back() == 1;
+            auto cstV = getConstantIntValue(mstate.dims[0]);
+            // A loop-varying prefix prevents cross-iteration sync removal.
+            bool supported =
+                cstV ? *cstV > 0 && *cstV < padded &&
+                           (isAscend950 || *cstV % K == 0)
+                     : isAscend950 && isa<Value>(mstate.dims[0]) &&
+                           isMaskDimLoopInvariant(cast<Value>(mstate.dims[0]),
+                                                  padded, op, rewriter);
+            if (padded <= std::numeric_limits<int64_t>::max() - (K - 1) &&
+                supported && !isUniformMask(maskSource) &&
+                !isUniformMaskSize(mstate.dims[0], padded) &&
+                !hasIncompatibleTailFillConsumer(op, elemTy.isBF16())) {
+              deferredTailFillOther = scalarOther;
+              tailFillPadded = padded;
+              tailFillAlignK = K;
+              dynamicTailFill = !cstV;
+              if (cstV) {
+                staticMainTailStart = llvm::alignTo(*cstV, K);
+                if (*cstV % K != 0) {
+                  if (canUseHwRightPad) {
+                    hardwareRightPad = true;
+                  } else {
+                    staticScalarHeadStart = *cstV;
+                    staticScalarHeadEnd = std::min(staticMainTailStart, padded);
+                  }
+                }
+              } else {
+                hardwareRightPad = canUseHwRightPad;
+              }
+            }
+          }
+        }
+      }
+      if (!deferredTailFillOther && (mayDeinterleave || needsFill)) {
         fillTensorWithOtherForMaskScenario(scalarOther, allocOp, mstate.dims,
                                            rewriter);
+      }
     } else if (isa<RankedTensorType>(other.getType())) {
       tensorOtherBase = other;
     } else {
@@ -807,7 +1315,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   //
   // The basis is that last dimension range comparison would generate
   // unaccepted discontinuous mask.
-  if (!tensorOtherBase && mayDeinterleave &&
+  if (!tensorOtherBase && !deferredTailFillOther && mayDeinterleave &&
       succeeded(DeinterleaveStatusWithMaskOptimization(
           op, ptr, rewriter, mstate, allocOp, writebackDest)))
     return success();
@@ -819,6 +1327,26 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     return failure();
   } else {
     if (mstate.isMemrefSubviewValid(ptr, rewriter)) {
+      if (deferredTailFillOther && dynamicTailFill) {
+        Value rawV = cast<Value>(mstate.dims[0]);
+        if (!rawV.getType().isIndex())
+          rawV = rewriter.create<arith::IndexCastOp>(
+              loc, rewriter.getIndexType(), rawV);
+        Value paddedIdx =
+            rewriter.create<arith::ConstantIndexOp>(loc, tailFillPadded);
+        if (isAlreadySignedClampedTo(rawV, tailFillPadded)) {
+          dynV = rawV;
+        } else {
+          Value zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+          dynV = rewriter.create<arith::MinSIOp>(
+              loc, rewriter.create<arith::MaxSIOp>(loc, rawV, zeroIdx),
+              paddedIdx);
+        }
+        if (!hardwareRightPad)
+          dynNotFull = rewriter.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::slt, dynV, paddedIdx);
+        mstate.dims[0] = dynV;
+      }
       memref::SubViewOp srcSubView = mstate.getSubview(ptr, loc, rewriter);
       memref::SubViewOp dstSubView = mstate.getSubview(allocOp, loc, rewriter);
       MemRefType dstSubViewType = mlir::cast<MemRefType>(dstSubView.getType());
@@ -829,9 +1357,37 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           makeStridedLinearLayoutMap(srcStrides, srcOffset,
                                      rewriter.getContext()));
       auto castOp = rewriter.create<memref::CastOp>(loc, castType, dstSubView);
+      if (deferredTailFillOther && hardwareRightPad)
+        rewriter.create<annotation::MarkOp>(
+            loc, allocOp, ValueRange{deferredTailFillOther},
+            rewriter.getStrArrayAttr({"pad_const"}));
       auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
       propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                  rewriter);
+      if (deferredTailFillOther) {
+        if (dynamicTailFill) {
+          fillDynamic1DMainTailWithOther(deferredTailFillOther, allocOp, dynV,
+                                         tailFillAlignK, tailFillPadded,
+                                         rewriter);
+        } else {
+          if (staticMainTailStart < tailFillPadded) {
+            fillStatic1DTailWithOther(deferredTailFillOther, allocOp,
+                                      staticMainTailStart, tailFillPadded,
+                                      rewriter);
+          }
+          if (staticScalarHeadStart < staticScalarHeadEnd) {
+            fillStatic1DScalarHeadWithOther(deferredTailFillOther, allocOp,
+                                            staticScalarHeadStart,
+                                            staticScalarHeadEnd, rewriter);
+          }
+        }
+      }
+    } else if (deferredTailFillOther) {
+      fillTensorWithOtherForMaskScenario(deferredTailFillOther, allocOp,
+                                         mstate.dims, rewriter);
+      deferredTailFillOther = Value{};
+      dynamicTailFill = false;
+      hardwareRightPad = false;
     }
 
     if (mayImplicitTransposeWithLastAxis &&
@@ -848,6 +1404,12 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   }
 
   if (!tensorOtherBase) {
+    if (deferredTailFillOther && dynamicTailFill && !hardwareRightPad) {
+      return this->toTensorAndReplaceWithHeadTensorFill(
+          op, tensorType, allocOp, deferredTailFillOther, dynV, dynNotFull,
+          tailFillAlignK, tailFillPadded, mayImplicitTransposeWithLastAxis, loc,
+          rewriter);
+    }
     return this->toTensorAndReplace(op, tensorType, allocOp,
                                     mayImplicitTransposeWithLastAxis, loc,
                                     rewriter);

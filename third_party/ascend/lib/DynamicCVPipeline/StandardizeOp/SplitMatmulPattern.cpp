@@ -806,6 +806,8 @@ static Value handleMayNotExecSelect(linalg::MatmulOp matmulOp,
       rewriter.create<linalg::FillOp>(loc, zeroValue, splitInfo.outerOutValue);
   auto selectOp = rewriter.create<arith::SelectOp>(
       loc, executed, splitInfo.outerOutValue, fillOp.getResult(0));
+  fillOp->setAttr(CVPipeline::kForMayNotExec, rewriter.getUnitAttr());
+  selectOp->setAttr(CVPipeline::kForMayNotExec, rewriter.getUnitAttr());
 
   if (replaceUses) {
     // Replace uses of outerOutValue with select result, except for the select

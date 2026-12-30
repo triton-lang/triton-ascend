@@ -21,11 +21,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import cached_property
 import hashlib
 import inspect
 from typing import Any, Callable
 import uuid
+import weakref
 import torch
 import torch.distributed as dist
 
@@ -45,27 +47,76 @@ from .program import (
 )
 
 
+class _CcuWorkLeaseToken:
+    """Weakref-able ownership token shared across shallow copies of a ``CcuWork`` handle."""
+
+    __slots__ = ("__weakref__", )
+
+
+def _fire_ccu_work_release(lease_box: list[Any]) -> None:
+    cb = lease_box[0]
+    lease_box[0] = None
+    wait_streams = tuple(lease_box[1])
+    retained = tuple(lease_box[2])
+    lease_box[2].clear()
+    if cb is not None:
+        try:
+            cb(wait_streams, retained)
+        except TypeError:
+            try:
+                cb(wait_streams)
+            except TypeError:
+                try:
+                    cb()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
 class CcuWork:
     """Stream-ordered work handle for asynchronous IO-Die CCU operations.
 
-    Owns its underlying ``torch.npu.Event`` for the full lifetime of the ``CcuWork``
-    instance so holding a work handle across ``> 64`` subsequent submissions can
-    never observe a recycled event.
+    Owns its underlying ``torch.npu.Event`` (and any external/DLPack backing storages)
+    across all shallow copies for the full lifetime of the ``CcuWork`` handle so
+    holding or copying a work handle across ``> 64`` subsequent submissions never
+    recycles an active event prematurely or frees external DMA memory early.
     """
 
     def __init__(
-        self,
-        ccu_stream: Any,
-        event: Any,
-        *,
-        release_cb: Callable[[], None] | None = None,
-        status_check_cb: Callable[[], None] | None = None,
+            self,
+            ccu_stream: Any,
+            event: Any,
+            *,
+            release_cb: Callable[..., None] | None = None,
+            status_check_cb: Callable[[], None] | None = None,
+            retained_refs: Sequence[Any] = (),
     ):
         self.ccu_stream = ccu_stream
         self.event = event
-        self._release_cb = release_cb
         self._status_check_cb = status_check_cb
         self._wait_streams: list[Any] = []
+        self._lease_box: list[Any] = [release_cb, self._wait_streams, list(retained_refs)]
+        self._lease_token = _CcuWorkLeaseToken()
+        weakref.finalize(self._lease_token, _fire_ccu_work_release, self._lease_box)
+
+    @property
+    def _release_cb(self) -> Callable[..., None] | None:
+        return self._lease_box[0]
+
+    @_release_cb.setter
+    def _release_cb(self, cb: Callable[..., None] | None) -> None:
+        self._lease_box[0] = cb
+
+    def _retain_dma_refs(self, refs: Sequence[Any]) -> None:
+        if refs:
+            existing = {id(x) for x in self._lease_box[2]}
+            for ref in refs:
+                if ref is not None and id(ref) not in existing:
+                    existing.add(id(ref))
+                    self._lease_box[2].append(ref)
 
     def wait(self, stream: Any = None) -> None:
         """Make ``stream`` (default: current NPU stream) wait for CCU completion without CPU blocking."""
@@ -77,21 +128,9 @@ class CcuWork:
     def synchronize(self) -> None:
         """Block host CPU until this CCU operation completes and surface any device-side mailbox error."""
         self.event.synchronize()
+        self._lease_box[2].clear()
         if self._status_check_cb is not None:
             self._status_check_cb()
-
-    def __del__(self) -> None:
-        cb, self._release_cb = self._release_cb, None
-        if cb is not None:
-            try:
-                cb(tuple(self._wait_streams))
-            except TypeError:
-                try:
-                    cb()
-                except Exception:
-                    pass
-            except Exception:
-                pass
 
 
 class CcuContext:
@@ -373,7 +412,9 @@ class CcuContext:
             _ev.record(self.ccu_stream)
         self.ccu_stream.synchronize()
         self._free_events: list[tuple[Any, int]] = [(_ev, int(_ev.npu_event)) for _ev in init_events]
-        self._pending_event_recycle: list[tuple[Any, int]] = []
+        self._pending_event_recycle: list[tuple[Any, ...]] = []
+        self._staged_dma_storages: list[Any] = []
+        self._sync_inflight_storages: tuple[Any, ...] = ()
         self._events_since_flush = 0
 
         self.thread_handle = int(self.ext.acquire_thread(self.hccl_comm, self._ccu_stream_ptr, int(notify_slots)))
@@ -475,12 +516,18 @@ class CcuContext:
             flush_fn(self.device_index)
 
     def _reclaim_completed_events(self) -> None:
+        sync_in = getattr(self, "_sync_inflight_storages", None)
+        if sync_in:
+            sync_ev = getattr(self, "_sync_done_event", None)
+            q_fn = getattr(sync_ev, "query", None)
+            if not callable(q_fn) or q_fn():
+                self._sync_inflight_storages = ()
         if not self._pending_event_recycle:
             return
         # Drain pending host-queued `aclrtStreamWaitEvent` tasks across both the active host queue
         # and every consumer stream that queued `work.wait(stream)` (supporting `PER_STREAM_QUEUE=1`)
         # before recycling any event handle for synchronous C++ `aclrtRecordEvent` reuse.
-        if self._flush_host_task_queue is not None:
+        if getattr(self, "_flush_host_task_queue", None) is not None:
             seen_streams: set[int] = set()
             npu_mod = getattr(torch, "npu", None)
             is_avail_fn = getattr(npu_mod, "is_available", None)
@@ -514,11 +561,12 @@ class CcuContext:
         for item in self._pending_event_recycle:
             ev, ptr = item[0], item[1]
             wait_streams = item[2] if len(item) > 2 else ()
+            retained = item[3] if len(item) > 3 else ()
             p = ptr or int(getattr(ev, "npu_event", 0) or 0)
             if ev.query():
                 newly_free.append((ev, p))
             else:
-                still_busy.append((ev, p, wait_streams))
+                still_busy.append((ev, p, wait_streams, retained) if retained else (ev, p, wait_streams))
         self._free_events.extend(newly_free)
         self._pending_event_recycle = still_busy
 
@@ -531,11 +579,20 @@ class CcuContext:
         ev = torch.npu.Event()
         return ev, int(getattr(ev, "npu_event", 0) or 0)
 
+    def _pop_staged_dma_storages(self) -> tuple[Any, ...]:
+        staged = getattr(self, "_staged_dma_storages", None)
+        if not isinstance(staged, list) or not staged:
+            return ()
+        out = tuple(staged)
+        staged.clear()
+        return out
+
     def _make_work(self, ev: Any, ev_ptr: int = 0, status_check_cb: Callable[[], None] | None = None) -> CcuWork:
 
-        def _release(wait_streams: tuple[Any, ...] = ()) -> None:
+        def _release(wait_streams: tuple[Any, ...] = (), retained: tuple[Any, ...] = ()) -> None:
             p = ev_ptr or int(getattr(ev, "npu_event", 0) or 0)
-            self._pending_event_recycle.append((ev, p, wait_streams))
+            entry: tuple[Any, ...] = (ev, p, wait_streams, retained) if retained else (ev, p, wait_streams)
+            self._pending_event_recycle.append(entry)
 
         return CcuWork(self.ccu_stream, ev, release_cb=_release, status_check_cb=status_check_cb)
 
@@ -579,9 +636,10 @@ class CcuContext:
         status_check_cb: Callable[[], None] | None = None,
     ) -> CcuWork:
         """Launch a CCU kernel and record completion on ``ccu_stream`` (falling back cleanly if C++ record unavailable)."""
-        self._events_since_flush = (self._events_since_flush + 1) & 63
-        if self._events_since_flush == 0 and self._flush_host_task_queue is not None:
-            self._flush_host_task_queue(self.device_index)
+        flush_fn_lr = getattr(self, "_flush_host_task_queue", None)
+        self._events_since_flush = (int(getattr(self, "_events_since_flush", 0)) + 1) & 63
+        if self._events_since_flush == 0 and flush_fn_lr is not None:
+            flush_fn_lr(self.device_index)
         ev, ev_ptr = self._acquire_event_pair()
         has_rec = bool(getattr(self.ext, "has_record_event", lambda: self._has_c_record_event)())
         if ev_ptr and has_rec:
@@ -598,8 +656,8 @@ class CcuContext:
                 raise
             if not recorded:
                 try:
-                    if self._flush_host_task_queue is not None:
-                        self._flush_host_task_queue(self.device_index)
+                    if flush_fn_lr is not None:
+                        flush_fn_lr(self.device_index)
                     ev.record(self.ccu_stream)
                 except Exception as exc:
                     setattr(exc, "_ccu_launched", True)
@@ -617,14 +675,18 @@ class CcuContext:
             except Exception as exc:
                 setattr(exc, "_ccu_launched", True)
                 raise
+        staged = self._pop_staged_dma_storages()
         try:
-            return self._make_work(ev, ev_ptr, status_check_cb=status_check_cb)
+            work = self._make_work(ev, ev_ptr, status_check_cb=status_check_cb)
         except Exception as exc:
             pend = getattr(self, "_pending_event_recycle", None)
             if isinstance(pend, list):
-                pend.append((ev, ev_ptr, ()))
+                pend.append((ev, ev_ptr, (), staged) if staged else (ev, ev_ptr, ()))
             setattr(exc, "_ccu_launched", True)
             raise
+        if staged and isinstance(work, CcuWork):
+            work._retain_dma_refs(staged)
+        return work
 
     def sync_entry_stream(self, caller_stream: Any) -> None:
         if caller_stream.npu_stream != self.ccu_stream.npu_stream:
@@ -636,23 +698,43 @@ class CcuContext:
             self.ccu_stream.wait_event(ev)
 
     def record_completion(self, caller_stream: Any, async_op: bool) -> CcuWork | None:
+        staged = self._pop_staged_dma_storages()
         if async_op:
             ev, ptr = self._acquire_event_pair()
             ev.record(self.ccu_stream)
-            return self._make_work(ev, ptr)
+            work = self._make_work(ev, ptr)
+            if staged and isinstance(work, CcuWork):
+                work._retain_dma_refs(staged)
+            return work
+        prev_sync = getattr(self, "_sync_inflight_storages", None)
+        sync_ev = getattr(self, "_sync_done_event", None)
+        q_fn = getattr(sync_ev, "query", None)
+        if prev_sync:
+            if (callable(q_fn) and not q_fn() and isinstance(getattr(self, "_pending_event_recycle", None), list)
+                    and callable(getattr(self, "_acquire_event_pair", None))):
+                ev_pin, ptr_pin = self._acquire_event_pair()
+                ev_pin.record(self.ccu_stream)
+                self._pending_event_recycle.append((ev_pin, ptr_pin, (), prev_sync))
+            self._sync_inflight_storages = ()
         if caller_stream.npu_stream != self.ccu_stream.npu_stream:
             self._sync_done_event.record(self.ccu_stream)
             caller_stream.wait_event(self._sync_done_event)
+            if staged and callable(q_fn):
+                self._sync_inflight_storages = staged
+        elif staged and sync_ev is not None and callable(q_fn):
+            sync_ev.record(self.ccu_stream)
+            self._sync_inflight_storages = staged
         return None
 
     def launch(self, kernel_handle: int, args: list[int] | tuple[int, ...], flush_host_queue: bool = True) -> None:
-        if flush_host_queue and self._flush_host_task_queue is not None:
-            self._flush_host_task_queue(self.device_index)
+        flush_fn_l = getattr(self, "_flush_host_task_queue", None)
+        if flush_host_queue and flush_fn_l is not None:
+            flush_fn_l(self.device_index)
             npu_mod = getattr(torch, "npu", None)
             stream_ctx = getattr(npu_mod, "stream", None)
             if callable(stream_ctx) and getattr(self, "ccu_stream", None) is not None:
                 with stream_ctx(self.ccu_stream):
-                    self._flush_host_task_queue(self.device_index)
+                    flush_fn_l(self.device_index)
         self.ext.launch(self.thread_handle, int(kernel_handle), args)
 
     def _context_cache_key(self) -> int:
@@ -904,11 +986,23 @@ class CcuContext:
         dst_slice = self._gm_peer_arg_buf[slot, :n]
         if self._flush_host_task_queue is not None:
             self._flush_host_task_queue(self.device_index)
-        with torch.npu.stream(self.ccu_stream):
-            dst_slice.copy_(host_slice, non_blocking=True)
-            self._gm_arg_copy_events[slot].record(self.ccu_stream)
-            if self._flush_host_task_queue is not None:
-                self._flush_host_task_queue(self.device_index)
+        copied_to_gm = False
+        try:
+            with torch.npu.stream(self.ccu_stream):
+                dst_slice.copy_(host_slice, non_blocking=True)
+                copied_to_gm = True
+                self._gm_arg_copy_events[slot].record(self.ccu_stream)
+                if self._flush_host_task_queue is not None:
+                    self._flush_host_task_queue(self.device_index)
+        except Exception:
+            if copied_to_gm:
+                sync_s = getattr(self.ccu_stream, "synchronize", None)
+                if callable(sync_s):
+                    try:
+                        sync_s()
+                    except Exception:
+                        pass
+            raise
         self._gm_arg_slot_busy[slot] = True
         return int(dst_slice.data_ptr())
 
@@ -918,14 +1012,16 @@ class CcuContext:
         src_tok: int,
         peer_quads: list[int],
         flush_host_queue: bool = True,
+        *,
+        _staged_table_ptr: int | None = None,
     ) -> None:
         """Launch ``_k_p2p_multi`` via inline SQE args (``ws <= 32``) or GM descriptor table (``ws > 32``)."""
         pre_flag = 1 if pre_sync else 0
         if not self._use_gm_peer_args:
             self.launch(self._k_p2p_multi, [pre_flag, src_tok, *peer_quads], flush_host_queue=flush_host_queue)
         else:
-            table_ptr = self._stage_gm_peer_args(peer_quads)
-            self.launch(self._k_p2p_multi, [pre_flag, src_tok, table_ptr], flush_host_queue=True)
+            table_ptr = self._stage_gm_peer_args(peer_quads) if _staged_table_ptr is None else int(_staged_table_ptr)
+            self.launch(self._k_p2p_multi, [pre_flag, src_tok, table_ptr], flush_host_queue=(_staged_table_ptr is None))
 
     def launch_gm_a2av(
         self,
@@ -934,13 +1030,16 @@ class CcuContext:
         in_tok: int,
         peer_pairs: list[int],
         flush_host_queue: bool = True,
+        *,
+        _staged_table_ptr: int | None = None,
     ) -> None:
         """Launch ``_k_gm_a2av`` via inline SQE peer handles (``ws <= 32``) or GM handle table (``ws > 32``)."""
         if not self._use_gm_peer_args:
             self.launch(self._k_gm_a2av, [desc_ptr, in_ptr, in_tok, *peer_pairs], flush_host_queue=flush_host_queue)
         else:
-            table_ptr = self._stage_gm_peer_args(peer_pairs)
-            self.launch(self._k_gm_a2av, [desc_ptr, in_ptr, in_tok, table_ptr], flush_host_queue=True)
+            table_ptr = self._stage_gm_peer_args(peer_pairs) if _staged_table_ptr is None else int(_staged_table_ptr)
+            self.launch(self._k_gm_a2av, [desc_ptr, in_ptr, in_tok, table_ptr], flush_host_queue=(_staged_table_ptr
+                                                                                                  is None))
 
     def launch_write_reduce(
         self,
@@ -949,13 +1048,16 @@ class CcuContext:
         nbytes: int,
         peer_triples: list[int],
         flush_host_queue: bool = True,
+        *,
+        _staged_table_ptr: int | None = None,
     ) -> None:
         """Launch ``_k_reduce_*`` via inline SQE args (``ws <= 32``) or GM descriptor table (``ws > 32``)."""
         if not self._use_gm_peer_args:
             self.launch(kernel_handle, [src_tok, nbytes, *peer_triples], flush_host_queue=flush_host_queue)
         else:
-            table_ptr = self._stage_gm_peer_args(peer_triples)
-            self.launch(kernel_handle, [src_tok, nbytes, table_ptr], flush_host_queue=True)
+            table_ptr = (self._stage_gm_peer_args(peer_triples)
+                         if _staged_table_ptr is None else int(_staged_table_ptr))
+            self.launch(kernel_handle, [src_tok, nbytes, table_ptr], flush_host_queue=(_staged_table_ptr is None))
 
     def _wave_params(self, total_items: int) -> tuple[int, int]:
         num_evs = min(self._max_events_per_wave, max(1, (total_items + 15) // 16))

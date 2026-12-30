@@ -145,8 +145,15 @@ def _is_torch_compiling() -> bool:
 def _has_tensor_names(tensor: object) -> bool:
     if not isinstance(tensor, torch.Tensor) or _is_torch_compiling():
         return False
+    if _check_dense_strided_layout(tensor, "")[0] is not None:
+        return False
     has_names_fn = getattr(tensor, "has_names", None)
-    return bool(has_names_fn is not None and has_names_fn())
+    if has_names_fn is None:
+        return False
+    try:
+        return bool(has_names_fn())
+    except Exception:
+        return False
 
 
 def _is_fx_proxy(tensor: object) -> bool:

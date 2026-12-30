@@ -50,12 +50,29 @@ class _CollectiveStageState:
         self.joined = False
 
 
-def _record_dma_tensors_on_ccu_stream(ctx: object, *tensors: object) -> None:
-    """Protect raw DMA operands on ``ctx.ccu_stream`` for ``NPUCachingAllocator`` lifetime safety."""
+def _record_dma_tensors_on_ccu_stream(
+    ctx: object,
+    *tensors: object,
+    retain_storage: bool = True,
+) -> None:
+    """Protect raw DMA operands on ``ctx.ccu_stream`` across both allocator-owned and external/DLPack storages."""
     ccu_s = getattr(ctx, "ccu_stream", None)
     if ccu_s is None:
         return
     is_patched = torch.Tensor.record_stream is not _ORIG_TENSOR_RECORD_STREAM
+    staged_list: list[object] | None = None
+    staged_ids: set[int] | None = None
+    if retain_storage:
+        cur_staged = getattr(ctx, "_staged_dma_storages", None)
+        if not isinstance(cur_staged, list):
+            try:
+                cur_staged = []
+                setattr(ctx, "_staged_dma_storages", cur_staged)
+            except AttributeError:
+                cur_staged = None
+        if isinstance(cur_staged, list):
+            staged_list = cur_staged
+            staged_ids = {id(x) for x in cur_staged}
     seen: set[int] = set()
     for t in tensors:
         if t is None or id(t) in seen:
@@ -66,10 +83,96 @@ def _record_dma_tensors_on_ccu_stream(ctx: object, *tensors: object) -> None:
                 continue
             if is_patched or getattr(getattr(t, "device", None), "type", "") == "npu":
                 t.record_stream(ccu_s)
+            if staged_list is not None and staged_ids is not None:
+                untyped_fn = getattr(t, "untyped_storage", None)
+                if callable(untyped_fn):
+                    try:
+                        st_obj = untyped_fn()
+                        if st_obj is not None and id(st_obj) not in staged_ids:
+                            staged_ids.add(id(st_obj))
+                            staged_list.append(st_obj)
+                    except Exception:
+                        pass
         else:
             rec_fn = getattr(t, "record_stream", None)
             if callable(rec_fn):
                 rec_fn(ccu_s)
+
+
+def _clear_staged_dma_storages(ctx: object) -> None:
+    staged = getattr(ctx, "_staged_dma_storages", None)
+    if isinstance(staged, list) and staged:
+        staged.clear()
+
+
+def _flush_streams_before_agreement(ctx: object, flush_host_queue: bool) -> None:
+    """Drain caller and ``ccu_stream`` host task queues before collective handle agreement."""
+    if not flush_host_queue:
+        return
+    flush_fn = getattr(ctx, "_flush_host_task_queue", None)
+    if flush_fn is None:
+        return
+    dev_idx = getattr(ctx, "device_index", 0)
+    flush_fn(dev_idx)
+    npu_mod = getattr(torch, "npu", None)
+    stream_ctx = getattr(npu_mod, "stream", None)
+    ccu_s = getattr(ctx, "ccu_stream", None)
+    if callable(stream_ctx) and ccu_s is not None:
+        with stream_ctx(ccu_s):
+            flush_fn(dev_idx)
+
+
+def _join_ccu_stream_on_abort(ctx: object, caller_stream: object, need_join: bool) -> None:
+    """Order any already-enqueued ``ccu_stream`` copies back onto ``caller_stream`` on peer abort."""
+    if not need_join or caller_stream is None:
+        return
+    rec_fn = getattr(ctx, "record_completion", None)
+    if callable(rec_fn):
+        try:
+            rec_fn(caller_stream, False)
+        except Exception:
+            pass
+
+
+def _prestage_and_agree_gm_peer_args(
+    ctx: CcuContext,
+    flat_words: list[int],
+    caller_stream: object,
+    *,
+    need_join_on_abort: bool,
+) -> int | None:
+    """Pre-stage GM peer descriptors and coordinate status across ``parent_group`` before ``ext.launch``."""
+    if not bool(getattr(ctx, "_use_gm_peer_args", False)):
+        return None
+    stage_fn = getattr(ctx, "_stage_gm_peer_args", None)
+    if not callable(stage_fn):
+        return None
+    staged_ptr: int | None = None
+    stage_err: str | None = None
+    stage_cls: type[Exception] = RuntimeError
+    try:
+        staged_ptr = int(stage_fn(flat_words))
+        _flush_streams_before_agreement(ctx, True)
+    except Exception as exc:
+        stage_err = str(exc) or type(exc).__name__
+        stage_cls = _err_cls_from_exc(exc)
+    if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
+        statuses: list[object] = [None] * ctx.world_size
+        my_status: tuple[object, ...] = (("__ccu_gm_stage__", None) if stage_err is None else
+                                         ("__ccu_gm_stage__", stage_cls.__name__, stage_err))
+        dist.all_gather_object(statuses, my_status, group=ctx.parent_group)
+        if stage_err is not None:
+            _join_ccu_stream_on_abort(ctx, caller_stream, True)
+            raise stage_cls(stage_err)
+        for peer_r, item in enumerate(statuses):
+            if isinstance(item, tuple) and len(item) >= 3 and item[1] is not None:
+                _join_ccu_stream_on_abort(ctx, caller_stream, True)
+                p_cls = _err_cls_from_name(item[1])
+                raise p_cls(f"Peer rank {peer_r} failed GM peer-argument staging: {item[2]}")
+    elif stage_err is not None:
+        _join_ccu_stream_on_abort(ctx, caller_stream, need_join_on_abort)
+        raise stage_cls(stage_err)
+    return staged_ptr
 
 
 def _maybe_ccu_stream_ctx(ctx: object, on_ccu_stream: bool):
@@ -174,9 +277,13 @@ def _strict_int(val: object, label: str = "value") -> int:
 
 
 def _check_dense_strided_layout(tensor: object, label: str) -> tuple[str | None, type[Exception]]:
-    """Verify ``tensor`` is a dense strided tensor before querying storage pointers, strides, or contiguity."""
+    """Verify ``tensor`` is a materialized dense strided tensor before querying storage pointers, strides, or names."""
     if not hasattr(tensor, "data_ptr") and not isinstance(tensor, torch.Tensor):
         return (f"{label} must be a torch.Tensor, got {type(tensor).__name__}", TypeError)
+    uninit_cls = getattr(getattr(torch.nn, "parameter", None), "UninitializedTensorMixin", None)
+    if uninit_cls is not None and isinstance(tensor, uninit_cls):
+        return (f"{label} cannot be an uninitialized lazy parameter or buffer; materialize parameters first",
+                ValueError)
     layout = getattr(tensor, "layout", torch.strided)
     if layout is not None and layout is not torch.strided:
         return (f"{label} requires a dense strided tensor, got layout={layout}", TypeError)
@@ -591,40 +698,66 @@ def ccu_all_to_all_single(
     send_nbytes = [s * row_bytes for s in in_splits]
 
     if src_handle is None:
+        _clear_staged_dma_storages(ctx)
         raise RuntimeError("ccu_all_to_all_single missing prepared source handle")
     in_ptr, in_tok = src_handle
-
-    ex_a2a_params = inspect.signature(ctx.exchange_tensor_handles).parameters
-    has_var_kw_a2a = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_a2a_params.values())
-    a2a_kw: dict[str, object] = {}
-    if "meta" in ex_a2a_params or has_var_kw_a2a:
-        a2a_kw["meta"] = ("all_to_all_single", int(row_bytes), str(input.dtype), eff_pre_sync)
-    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles, **a2a_kw)
 
     if caller_stream is None:
         caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
 
     peer_set_a2a = set(ctx.ordered_peers)
-    a2a_write_ranges: list[tuple[int, int]] = []
+    a2a_self_ranges: list[tuple[int, int]] = []
+    a2a_peer_ranges: list[tuple[int, int]] = []
     if row_bytes > 0 and output.numel() > 0:
         out_base_a2a = int(output.data_ptr())
         off_rows_a2a = 0
         for sender_r, recv_rows_r in enumerate(out_splits):
             n_b_r = int(recv_rows_r) * row_bytes
-            if n_b_r > 0 and ((sender_r == rank and need_self_copy) or (sender_r in peer_set_a2a)):
+            if n_b_r > 0:
                 b0_a2a = out_base_a2a + off_rows_a2a * row_bytes
-                a2a_write_ranges.append((b0_a2a, b0_a2a + n_b_r))
+                if sender_r == rank and need_self_copy:
+                    a2a_self_ranges.append((b0_a2a, b0_a2a + n_b_r))
+                elif sender_r in peer_set_a2a:
+                    a2a_peer_ranges.append((b0_a2a, b0_a2a + n_b_r))
             off_rows_a2a += int(recv_rows_r)
-    ov_a2a = _record_overlapping_versions(output, input, write_ranges=a2a_write_ranges)
+    ov_a2a_self = _record_overlapping_versions(output, input, write_ranges=a2a_self_ranges) if a2a_self_ranges else []
+    ov_a2a_peer = _record_overlapping_versions(output, input, write_ranges=a2a_peer_ranges) if a2a_peer_ranges else []
     did_aten_copy = False
-    if need_self_copy:
-        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
-            output[local_out_row_off:local_out_row_off + local_rows].copy_(
-                _detach_tensor(src_tensor_a2a)[in_row_start:in_row_start + local_rows])
-        did_aten_copy = True
-    if a2a_write_ranges:
-        _finish_mutation_versions(output, ov_a2a, dst_already_bumped=did_aten_copy)
+    a2a_prep_err: str | None = None
+    a2a_prep_cls: type[Exception] = RuntimeError
+    try:
+        if need_self_copy:
+            with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
+                output[local_out_row_off:local_out_row_off + local_rows].copy_(
+                    _detach_tensor(src_tensor_a2a)[in_row_start:in_row_start + local_rows])
+            did_aten_copy = True
+            if a2a_self_ranges:
+                _finish_mutation_versions(output, ov_a2a_self, dst_already_bumped=True)
+        _flush_streams_before_agreement(ctx, (not on_ccu_stream or did_aten_copy or did_src_clone))
+    except Exception as exc:
+        a2a_prep_err = str(exc) or type(exc).__name__
+        a2a_prep_cls = _err_cls_from_exc(exc)
+
+    ex_a2a_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+    has_var_kw_a2a = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_a2a_params.values())
+    a2a_kw: dict[str, object] = {}
+    if "local_err" in ex_a2a_params or has_var_kw_a2a:
+        a2a_kw["local_err"] = a2a_prep_err
+        if "err_cls" in ex_a2a_params or has_var_kw_a2a:
+            a2a_kw["err_cls"] = a2a_prep_cls
+    elif a2a_prep_err is not None:
+        _clear_staged_dma_storages(ctx)
+        raise a2a_prep_cls(a2a_prep_err)
+    if "meta" in ex_a2a_params or has_var_kw_a2a:
+        a2a_kw["meta"] = ("all_to_all_single", int(row_bytes), str(input.dtype), eff_pre_sync)
+    try:
+        out_handles = ctx.exchange_tensor_handles(output if a2a_prep_err is None else None, cache=cache_handles,
+                                                  **a2a_kw)
+    except Exception:
+        _join_ccu_stream_on_abort(ctx, caller_stream, did_aten_copy or did_src_clone)
+        _clear_staged_dma_storages(ctx)
+        raise
 
     peer_quads: list[int] = []
     for peer in ctx.ordered_peers:
@@ -635,13 +768,28 @@ def ccu_all_to_all_single(
             peer_out_tok,
             send_nbytes[peer],
         ))
-    ctx.launch_p2p_multi(
-        eff_pre_sync,
-        in_tok,
-        peer_quads,
-        flush_host_queue=(not on_ccu_stream or did_aten_copy or did_src_clone),
-    )
-    return ctx.record_completion(caller_stream, async_op)
+    try:
+        staged_a2a_ptr = _prestage_and_agree_gm_peer_args(
+            ctx,
+            peer_quads,
+            caller_stream,
+            need_join_on_abort=(did_aten_copy or did_src_clone),
+        )
+    except Exception:
+        _clear_staged_dma_storages(ctx)
+        raise
+    if a2a_peer_ranges:
+        _finish_mutation_versions(output, ov_a2a_peer, dst_already_bumped=did_aten_copy)
+    try:
+        if staged_a2a_ptr is not None:
+            ctx.launch_p2p_multi(eff_pre_sync, in_tok, peer_quads, flush_host_queue=False,
+                                 _staged_table_ptr=staged_a2a_ptr)
+        else:
+            ctx.launch_p2p_multi(eff_pre_sync, in_tok, peer_quads, flush_host_queue=False)
+        res_a2a = ctx.record_completion(caller_stream, async_op)
+    finally:
+        _clear_staged_dma_storages(ctx)
+    return res_a2a
 
 
 def ccu_all_to_all_v_gm(
@@ -666,7 +814,10 @@ def ccu_all_to_all_v_gm(
 
     When ``include_self=True`` (default), the local ``r == rank`` entry is copied on-device
     without any D2H host synchronization so both destination-passing and functional callers
-    receive complete outputs matching ``dist.all_to_all_single``.
+    receive complete outputs matching ``dist.all_to_all_single``. Because byte lengths reside
+    exclusively on NPU GM (zero D2H readback), ``output``'s autograd ``_version`` counter
+    (and any overlapping storage alias) is conservatively incremented whenever ``output`` is
+    non-empty and peers or ``include_self`` are active, even if device descriptors are all zero.
     """
     local_err: str | None = _injected_err
     err_cls_gm_pre: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
@@ -744,8 +895,13 @@ def ccu_all_to_all_v_gm(
     if "meta" in ex_gm_params or has_var_kw_gm:
         gm_dtype_str = str(output.dtype) if local_err is None else ""
         gm_kw["meta"] = ("all_to_all_v_gm", gm_dtype_str, bool(include_self))
-    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
+    try:
+        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
+    except Exception:
+        _clear_staged_dma_storages(ctx)
+        raise
     if src_handle_gm is None:
+        _clear_staged_dma_storages(ctx)
         raise RuntimeError("ccu_all_to_all_v_gm missing prepared source handle")
     in_ptr, in_tok = src_handle_gm
 
@@ -753,15 +909,21 @@ def ccu_all_to_all_v_gm(
         caller_stream = torch.npu.current_stream()
     on_ccu_stream_gm = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
     ov_gm = _record_overlapping_versions(output, input, gm_descriptor)
+    peer_pairs: list[int] = []
+    for peer in ctx.ordered_peers:
+        peer_out_ptr, peer_out_tok = out_handles[peer]
+        peer_pairs.extend((peer_out_ptr, peer_out_tok))
 
     did_gm_self_copy = False
-    if include_self:
+    staged_gm_ptr: int | None = None
+    use_gm_args = bool(getattr(ctx, "_use_gm_peer_args", False)) and callable(getattr(ctx, "_stage_gm_peer_args", None))
+    if include_self or use_gm_args:
         sc_err: str | None = None
         sc_cls: type[Exception] = RuntimeError
-        if out_nbytes > 0 and in_nbytes > 0:
-            assert out_u8 is not None and in_u8 is not None and desc_flat is not None
-            same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
-            try:
+        try:
+            if include_self and out_nbytes > 0 and in_nbytes > 0:
+                assert out_u8 is not None and in_u8 is not None and desc_flat is not None
+                same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
                 with _maybe_ccu_stream_ctx(ctx, on_ccu_stream_gm):
                     _gm_a2av_self_copy_kernel[(8, )](
                         out_u8,
@@ -775,37 +937,45 @@ def ccu_all_to_all_v_gm(
                     )
                 did_gm_self_copy = True
                 _finish_mutation_versions(output, ov_gm, dst_already_bumped=False)
-            except Exception as exc:
-                sc_err = str(exc) or type(exc).__name__
-                sc_cls = _err_cls_from_exc(exc)
+            if use_gm_args:
+                staged_gm_ptr = int(ctx._stage_gm_peer_args(peer_pairs))
+            _flush_streams_before_agreement(ctx, True)
+        except Exception as exc:
+            sc_err = str(exc) or type(exc).__name__
+            sc_cls = _err_cls_from_exc(exc)
         if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
             sc_statuses: list[object] = [None] * w
             my_sc_status = (sc_cls.__name__, sc_err) if sc_err is not None else None
             dist.all_gather_object(sc_statuses, my_sc_status, group=ctx.parent_group)
             if sc_err is not None:
+                _join_ccu_stream_on_abort(ctx, caller_stream, did_gm_self_copy or use_gm_args)
+                _clear_staged_dma_storages(ctx)
                 raise sc_cls(sc_err)
             for peer_r, st_item in enumerate(sc_statuses):
                 if st_item is not None:
-                    if did_gm_self_copy:
-                        try:
-                            ctx.record_completion(caller_stream, False)
-                        except Exception:
-                            pass
+                    _join_ccu_stream_on_abort(ctx, caller_stream, did_gm_self_copy or use_gm_args)
+                    _clear_staged_dma_storages(ctx)
                     if isinstance(st_item, tuple) and len(st_item) == 2:
                         p_cls = _err_cls_from_name(st_item[0])
-                        raise p_cls(f"Peer rank {peer_r} failed ccu_all_to_all_v_gm self-copy: {st_item[1]}")
-                    raise RuntimeError(f"Peer rank {peer_r} failed ccu_all_to_all_v_gm self-copy: {st_item!r}")
+                        raise p_cls(f"Peer rank {peer_r} failed ccu_all_to_all_v_gm preparation: {st_item[1]}")
+                    raise RuntimeError(f"Peer rank {peer_r} failed ccu_all_to_all_v_gm preparation: {st_item!r}")
         elif sc_err is not None:
+            _join_ccu_stream_on_abort(ctx, caller_stream, did_gm_self_copy or (staged_gm_ptr is not None))
+            _clear_staged_dma_storages(ctx)
             raise sc_cls(sc_err)
     if not did_gm_self_copy and out_nbytes > 0 and bool(ctx.ordered_peers):
         _finish_mutation_versions(output, ov_gm, dst_already_bumped=False)
 
-    peer_pairs: list[int] = []
-    for peer in ctx.ordered_peers:
-        peer_out_ptr, peer_out_tok = out_handles[peer]
-        peer_pairs.extend((peer_out_ptr, peer_out_tok))
-    ctx.launch_gm_a2av(desc_ptr, in_ptr, in_tok, peer_pairs)
-    return ctx.record_completion(caller_stream, async_op)
+    try:
+        if staged_gm_ptr is not None:
+            ctx.launch_gm_a2av(desc_ptr, in_ptr, in_tok, peer_pairs, flush_host_queue=False,
+                               _staged_table_ptr=staged_gm_ptr)
+        else:
+            ctx.launch_gm_a2av(desc_ptr, in_ptr, in_tok, peer_pairs)
+        res_gm = ctx.record_completion(caller_stream, async_op)
+    finally:
+        _clear_staged_dma_storages(ctx)
+    return res_gm
 
 
 def ccu_all_gather_into_tensor(
@@ -857,15 +1027,44 @@ def ccu_all_gather_into_tensor(
             local_err, err_cls = ag_self_err, RuntimeError
     src_handle_ag: tuple[int, int] | None = None
     caller_stream: object = None
+    on_ccu_stream = True
+    need_ag_self_copy = False
+    did_aten_copy = False
+    ag_peer_ranges: list[tuple[int, int]] = []
+    ov_ag_peer: list[tuple[torch.Tensor, int]] = []
     if local_err is None:
         try:
             _prewarm_cached_kernel(ctx, "_k_p2p_multi", "_build_p2p_multi_kernel", "launch_p2p_multi")
             src_handle_ag = ctx.tensor_ptr_and_token(input)
+            ctx.tensor_ptr_and_token(output)
             caller_stream = torch.npu.current_stream()
             sync_fn_ag = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_ag):
                 sync_fn_ag(caller_stream)
             _record_dma_tensors_on_ccu_stream(ctx, input, output)
+            on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
+            need_ag_self_copy = bool(include_self and shard_bytes > 0
+                                     and int(output.data_ptr()) + rank * shard_bytes != int(input.data_ptr()))
+            if shard_bytes > 0:
+                out_base_ag = int(output.data_ptr())
+                for peer in ctx.ordered_peers:
+                    ag_peer_ranges.append((out_base_ag + peer * shard_bytes, out_base_ag + (peer + 1) * shard_bytes))
+                if ag_peer_ranges:
+                    ov_ag_peer = _record_overlapping_versions(output, input, *_extra_version_inputs,
+                                                              write_ranges=ag_peer_ranges)
+            if need_ag_self_copy:
+                out_base_self = int(output.data_ptr())
+                ag_self_ranges = [(out_base_self + rank * shard_bytes, out_base_self + (rank + 1) * shard_bytes)]
+                ov_ag_self = _record_overlapping_versions(output, input, *_extra_version_inputs,
+                                                          write_ranges=ag_self_ranges)
+                if _stage_state is not None:
+                    _stage_state.dispatched = True
+                out_view = output.view(w, -1)
+                with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
+                    out_view[rank].copy_(_detach_tensor(input).view(-1))
+                did_aten_copy = True
+                _finish_mutation_versions(output, ov_ag_self, dst_already_bumped=True)
+            _flush_streams_before_agreement(ctx, (not on_ccu_stream or did_aten_copy))
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
             err_cls = _err_cls_from_exc(exc)
@@ -875,61 +1074,64 @@ def ccu_all_gather_into_tensor(
     ag_meta: tuple[object,
                    ...] = (("all_gather", int(shard_bytes), ag_dtype_str, bool(pre_sync)) if _extra_meta is None else
                            ("all_gather", int(shard_bytes), ag_dtype_str, bool(pre_sync), _extra_meta))
-    if "local_err" in ex_params or has_var_kw:
-        ag_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
-        if "meta" in ex_params or has_var_kw:
-            ag_kw["meta"] = ag_meta
-        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ag_kw)
-    else:
-        if local_err is not None:
-            raise err_cls(local_err)
-        out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    try:
+        if "local_err" in ex_params or has_var_kw:
+            ag_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
+            if "meta" in ex_params or has_var_kw:
+                ag_kw["meta"] = ag_meta
+            out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
+                                                      **ag_kw)
+        else:
+            if local_err is not None:
+                raise err_cls(local_err)
+            out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    except Exception:
+        _join_ccu_stream_on_abort(ctx, caller_stream, did_aten_copy)
+        if did_aten_copy and _stage_state is not None:
+            _stage_state.joined = True
+        _clear_staged_dma_storages(ctx)
+        raise
     if _stage_state is not None:
         _stage_state.exchanged = True
     if src_handle_ag is None:
+        _clear_staged_dma_storages(ctx)
         raise RuntimeError("ccu_all_gather_into_tensor missing prepared source handle")
     in_ptr, in_tok = src_handle_ag
-
     if caller_stream is None:
         caller_stream = torch.npu.current_stream()
-    on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
-    need_ag_self_copy = bool(include_self and shard_bytes > 0
-                             and int(output.data_ptr()) + rank * shard_bytes != int(input.data_ptr()))
-    ag_write_ranges: list[tuple[int, int]] = []
-    if shard_bytes > 0:
-        out_base_ag = int(output.data_ptr())
-        if need_ag_self_copy:
-            ag_write_ranges.append((out_base_ag + rank * shard_bytes, out_base_ag + (rank + 1) * shard_bytes))
-        for peer in ctx.ordered_peers:
-            ag_write_ranges.append((out_base_ag + peer * shard_bytes, out_base_ag + (peer + 1) * shard_bytes))
-    ov_ag = _record_overlapping_versions(output, input, *_extra_version_inputs, write_ranges=ag_write_ranges)
-    did_aten_copy = False
-    if need_ag_self_copy:
-        if _stage_state is not None:
-            _stage_state.dispatched = True
-        out_view = output.view(w, -1)
-        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
-            out_view[rank].copy_(_detach_tensor(input).view(-1))
-        did_aten_copy = True
-    if ag_write_ranges:
-        _finish_mutation_versions(output, ov_ag, dst_already_bumped=did_aten_copy)
 
     dst_off = rank * shard_bytes
     peer_quads: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
         peer_quads.extend((in_ptr, peer_out_ptr + dst_off, peer_out_tok, shard_bytes))
-    ctx.launch_p2p_multi(
-        bool(pre_sync),
-        in_tok,
-        peer_quads,
-        flush_host_queue=(not on_ccu_stream or did_aten_copy),
-    )
-    if _stage_state is not None:
-        _stage_state.dispatched = True
-    work_ag = ctx.record_completion(caller_stream, async_op)
-    if _stage_state is not None and not async_op:
-        _stage_state.joined = True
+    try:
+        staged_ag_ptr = _prestage_and_agree_gm_peer_args(
+            ctx,
+            peer_quads,
+            caller_stream,
+            need_join_on_abort=did_aten_copy,
+        )
+    except Exception:
+        if did_aten_copy and _stage_state is not None:
+            _stage_state.joined = True
+        _clear_staged_dma_storages(ctx)
+        raise
+    if ag_peer_ranges:
+        _finish_mutation_versions(output, ov_ag_peer, dst_already_bumped=did_aten_copy)
+    try:
+        if staged_ag_ptr is not None:
+            ctx.launch_p2p_multi(bool(pre_sync), in_tok, peer_quads, flush_host_queue=False,
+                                 _staged_table_ptr=staged_ag_ptr)
+        else:
+            ctx.launch_p2p_multi(bool(pre_sync), in_tok, peer_quads, flush_host_queue=False)
+        if _stage_state is not None:
+            _stage_state.dispatched = True
+        work_ag = ctx.record_completion(caller_stream, async_op)
+        if _stage_state is not None and not async_op:
+            _stage_state.joined = True
+    finally:
+        _clear_staged_dma_storages(ctx)
     return work_ag
 
 
@@ -987,61 +1189,92 @@ def ccu_reduce_scatter_tensor(
             local_err, err_cls = rs_self_err, RuntimeError
     src_handle_rs: tuple[int, int] | None = None
     caller_stream: object = None
+    on_ccu_stream = True
+    did_aten_copy = False
+    ov_rs: list[tuple[torch.Tensor, int]] = []
     if local_err is None:
         try:
             src_handle_rs = ctx.tensor_ptr_and_token(input)
+            ctx.tensor_ptr_and_token(output)
             caller_stream = torch.npu.current_stream()
             sync_fn_rs = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_rs):
                 sync_fn_rs(caller_stream)
             _record_dma_tensors_on_ccu_stream(ctx, input, output)
+            on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
+            ov_rs = _record_overlapping_versions(output, input, *_extra_version_inputs)
+            in_view = _detach_tensor(input).view(w, -1)
+            if shard_bytes > 0 and int(output.data_ptr()) != int(in_view[rank].data_ptr()):
+                if _stage_state is not None:
+                    _stage_state.dispatched = True
+                with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
+                    output.view(-1).copy_(in_view[rank])
+                did_aten_copy = True
+                _finish_mutation_versions(output, ov_rs, dst_already_bumped=True)
+            _flush_streams_before_agreement(ctx, (not on_ccu_stream or did_aten_copy))
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
             err_cls = _err_cls_from_exc(exc)
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
     rs_meta = ("reduce_scatter", int(shard_bytes), rs_dtype_str)
-    if "local_err" in ex_params or has_var_kw:
-        rs_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
-        if "meta" in ex_params or has_var_kw:
-            rs_kw["meta"] = rs_meta
-        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **rs_kw)
-    else:
-        if local_err is not None:
-            raise err_cls(local_err)
-        out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    try:
+        if "local_err" in ex_params or has_var_kw:
+            rs_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
+            if "meta" in ex_params or has_var_kw:
+                rs_kw["meta"] = rs_meta
+            out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
+                                                      **rs_kw)
+        else:
+            if local_err is not None:
+                raise err_cls(local_err)
+            out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    except Exception:
+        _join_ccu_stream_on_abort(ctx, caller_stream, did_aten_copy)
+        if did_aten_copy and _stage_state is not None:
+            _stage_state.joined = True
+        _clear_staged_dma_storages(ctx)
+        raise
     if _stage_state is not None:
         _stage_state.exchanged = True
     if src_handle_rs is None:
+        _clear_staged_dma_storages(ctx)
         raise RuntimeError("ccu_reduce_scatter_tensor missing prepared source handle")
     in_ptr, in_tok = src_handle_rs
-
     if caller_stream is None:
         caller_stream = torch.npu.current_stream()
-    on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
-    ov_rs = _record_overlapping_versions(output, input, *_extra_version_inputs)
-    in_view = _detach_tensor(input).view(w, -1)
-    did_aten_copy = False
-    if shard_bytes > 0 and int(output.data_ptr()) != int(in_view[rank].data_ptr()):
-        if _stage_state is not None:
-            _stage_state.dispatched = True
-        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
-            output.view(-1).copy_(in_view[rank])
-        did_aten_copy = True
-    if shard_bytes > 0 and (did_aten_copy or bool(ctx.ordered_peers)):
-        _finish_mutation_versions(output, ov_rs, dst_already_bumped=did_aten_copy)
 
     peer_triples: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
         peer_triples.extend((in_ptr + peer * shard_bytes, peer_out_ptr, peer_out_tok))
-    ctx.launch_write_reduce(kernel, in_tok, shard_bytes, peer_triples, flush_host_queue=(not on_ccu_stream
-                                                                                         or did_aten_copy))
-    if _stage_state is not None:
-        _stage_state.dispatched = True
-    work_rs = ctx.record_completion(caller_stream, async_op)
-    if _stage_state is not None and not async_op:
-        _stage_state.joined = True
+    try:
+        staged_rs_ptr = _prestage_and_agree_gm_peer_args(
+            ctx,
+            peer_triples,
+            caller_stream,
+            need_join_on_abort=did_aten_copy,
+        )
+    except Exception:
+        if did_aten_copy and _stage_state is not None:
+            _stage_state.joined = True
+        _clear_staged_dma_storages(ctx)
+        raise
+    if shard_bytes > 0 and not did_aten_copy and bool(ctx.ordered_peers):
+        _finish_mutation_versions(output, ov_rs, dst_already_bumped=False)
+    try:
+        if staged_rs_ptr is not None:
+            ctx.launch_write_reduce(kernel, in_tok, shard_bytes, peer_triples, flush_host_queue=False,
+                                    _staged_table_ptr=staged_rs_ptr)
+        else:
+            ctx.launch_write_reduce(kernel, in_tok, shard_bytes, peer_triples, flush_host_queue=False)
+        if _stage_state is not None:
+            _stage_state.dispatched = True
+        work_rs = ctx.record_completion(caller_stream, async_op)
+        if _stage_state is not None and not async_op:
+            _stage_state.joined = True
+    finally:
+        _clear_staged_dma_storages(ctx)
     return work_rs
 
 
@@ -1102,14 +1335,26 @@ def ccu_all_to_all_reduce(
             local_err, err_cls = a2ar_self_err, RuntimeError
     src_handle_ar: tuple[int, int] | None = None
     caller_stream: object = None
+    on_ccu_stream = True
+    did_self_init = False
+    ov_a2ar: list[tuple[torch.Tensor, int]] = []
     if local_err is None:
         try:
             src_handle_ar = ctx.tensor_ptr_and_token(peer_inputs)
+            ctx.tensor_ptr_and_token(output)
             caller_stream = torch.npu.current_stream()
             sync_fn_a2ar = getattr(ctx, "sync_entry_stream", None)
             if callable(sync_fn_a2ar):
                 sync_fn_a2ar(caller_stream)
             _record_dma_tensors_on_ccu_stream(ctx, peer_inputs, output)
+            on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
+            ov_a2ar = _record_overlapping_versions(output, peer_inputs, *_extra_version_inputs)
+            if nbytes > 0 and initialize_from_self and int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
+                with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
+                    output.view(-1).copy_(_detach_tensor(peer_inputs)[rank].view(-1))
+                did_self_init = True
+                _finish_mutation_versions(output, ov_a2ar, dst_already_bumped=True)
+            _flush_streams_before_agreement(ctx, (not on_ccu_stream or did_self_init))
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
             err_cls = _err_cls_from_exc(exc)
@@ -1120,32 +1365,49 @@ def ccu_all_to_all_reduce(
         ar_kw["local_err"] = local_err
         ar_kw["err_cls"] = err_cls
     elif local_err is not None:
+        _clear_staged_dma_storages(ctx)
         raise err_cls(local_err)
     if "meta" in ex_ar_params or has_var_kw_ar:
         ar_kw["meta"] = ("all_to_all_reduce", int(nbytes), a2ar_dtype_str)
-    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ar_kw)
+    try:
+        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ar_kw)
+    except Exception:
+        _join_ccu_stream_on_abort(ctx, caller_stream, did_self_init)
+        _clear_staged_dma_storages(ctx)
+        raise
     if src_handle_ar is None:
+        _clear_staged_dma_storages(ctx)
         raise RuntimeError("ccu_all_to_all_reduce missing prepared source handle")
     in_ptr, in_tok = src_handle_ar
-
     if caller_stream is None:
         caller_stream = torch.npu.current_stream()
-    on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
-    ov_a2ar = _record_overlapping_versions(output, peer_inputs, *_extra_version_inputs)
-    did_self_init = False
-    if nbytes > 0 and initialize_from_self and int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
-        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
-            output.view(-1).copy_(_detach_tensor(peer_inputs)[rank].view(-1))
-        did_self_init = True
-    if nbytes > 0 and (did_self_init or bool(ctx.ordered_peers)):
-        _finish_mutation_versions(output, ov_a2ar, dst_already_bumped=did_self_init)
 
     peer_triples: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
         peer_triples.extend((in_ptr + peer * nbytes, peer_out_ptr, peer_out_tok))
-    ctx.launch_write_reduce(kernel, in_tok, nbytes, peer_triples, flush_host_queue=(not on_ccu_stream or did_self_init))
-    return ctx.record_completion(caller_stream, async_op)
+    try:
+        staged_ar_ptr = _prestage_and_agree_gm_peer_args(
+            ctx,
+            peer_triples,
+            caller_stream,
+            need_join_on_abort=did_self_init,
+        )
+    except Exception:
+        _clear_staged_dma_storages(ctx)
+        raise
+    if nbytes > 0 and not did_self_init and bool(ctx.ordered_peers):
+        _finish_mutation_versions(output, ov_a2ar, dst_already_bumped=False)
+    try:
+        if staged_ar_ptr is not None:
+            ctx.launch_write_reduce(kernel, in_tok, nbytes, peer_triples, flush_host_queue=False,
+                                    _staged_table_ptr=staged_ar_ptr)
+        else:
+            ctx.launch_write_reduce(kernel, in_tok, nbytes, peer_triples, flush_host_queue=False)
+        res_ar = ctx.record_completion(caller_stream, async_op)
+    finally:
+        _clear_staged_dma_storages(ctx)
+    return res_ar
 
 
 def ccu_all_reduce(

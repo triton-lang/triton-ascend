@@ -683,21 +683,21 @@ class _TrackedEpochHelper:
 
         self.negate_u64(self.v_exp_neg, self.v_zero, self.v_exp_pos, f"kpo_{tag}", input_is_neg=True)
 
-        with b.if_block(self.v_old_exp_neg, 0, CCU_COND_NE, label=f"{pfx}_fxp_{tag}"):
+        with b.if_block(self.v_old_prev_neg, 0, CCU_COND_NE, label=f"{pfx}_fxp_{tag}"):
             b.assign_imm(self.v_neg_done, 0)
-            b.add(self.v_exp_pos, self.v_old_exp_neg, dst_var=self.v_tmp)
+            b.add(self.v_exp_pos, self.v_old_prev_neg, dst_var=self.v_tmp)
             with b.if_block(self.v_tmp, 0, CCU_COND_EQ, label=f"{pfx}_keq_{tag}"):
                 b.assign_imm(self.v_neg_done, 1)
             with b.if_block(self.v_tmp, 0, CCU_COND_NE, label=f"{pfx}_kne_{tag}"):
                 self.test_msb_u64(self.v_tmp, self.v_neg_done, f"{pfx}_kcm_{tag}", f"kp_{tag}", fast_small=False)
             with b.if_block(self.v_neg_done, 1, CCU_COND_EQ, label=f"{pfx}_fkp_{tag}"):
-                b.assign_var(self.v_poll_floor_neg, self.v_old_exp_neg)
+                b.assign_var(self.v_poll_floor_neg, self.v_old_prev_neg)
                 with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_fadv_{tag}"):
-                    self._dec_neg_epoch_sat(self.v_old_exp_neg, self.v_exp_neg, f"{pfx}_fad_{tag}")
+                    self._dec_neg_epoch_sat(self.v_old_prev_neg, self.v_exp_neg, f"{pfx}_fad_{tag}")
                     self.negate_u64(self.v_exp_neg, self.v_zero, self.v_exp_pos, f"kpa_{tag}", input_is_neg=True)
             with b.if_block(self.v_neg_done, 0, CCU_COND_EQ, label=f"{pfx}_fgt_{tag}"):
                 with b.if_block(self.v_poll_floor_neg, 0, CCU_COND_EQ, label=f"{pfx}_fz0_{tag}"):
-                    b.assign_var(self.v_poll_floor_neg, self.v_old_exp_neg)
+                    b.assign_var(self.v_poll_floor_neg, self.v_old_prev_neg)
 
     def _update_launch_trackers(self, cand_pos: int, cand_neg: int, tag: str) -> None:
         b = self.b
@@ -948,9 +948,19 @@ class _TrackedEpochHelper:
             b.assign_imm(self.v_off, stage_exp_off)
             b.add(ctrl_ptr, self.v_off, dst_var=self.v_dptr)
             b.store_gm(self.v_dptr, self.v_ver_neg, 1)
+            b.assign_var(self.v_eptr, self.v_loc_cand_neg)
+            with b.if_block(self.v_old_prev_neg, 0, CCU_COND_NE, label=f"{pfx}_mxp_{tag}"):
+                b.assign_imm(self.v_neg_done, 0)
+                b.add(self.v_loc_cand_pos, self.v_old_prev_neg, dst_var=self.v_tmp)
+                with b.if_block(self.v_tmp, 0, CCU_COND_EQ, label=f"{pfx}_mpq_{tag}"):
+                    b.assign_imm(self.v_neg_done, 1)
+                with b.if_block(self.v_tmp, 0, CCU_COND_NE, label=f"{pfx}_mpn_{tag}"):
+                    self.test_msb_u64(self.v_tmp, self.v_neg_done, f"{pfx}_mpc_{tag}", f"mp_{tag}", fast_small=False)
+                with b.if_block(self.v_neg_done, 1, CCU_COND_EQ, label=f"{pfx}_mpk_{tag}"):
+                    b.assign_var(self.v_eptr, self.v_old_prev_neg)
             b.assign_imm(self.v_off, stage_prev_off)
             b.add(ctrl_ptr, self.v_off, dst_var=self.v_dptr)
-            b.store_gm(self.v_dptr, self.v_ver_neg, 1)
+            b.store_gm(self.v_dptr, self.v_eptr, 1)
 
             with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_fau_{tag}"):
                 with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"{pfx}_faum_{tag}"):
@@ -1209,7 +1219,14 @@ def putmem_nbi(
     SLOT: tl.constexpr = 0,
     epoch=None,
 ):
-    """Low-level byte-offset CCU put primitive targeting remote rank ``pe`` (``pe != RANK``)."""
+    """Low-level byte-offset CCU put primitive targeting remote rank ``pe`` (``pe != RANK``).
+
+    Pass ``epoch=...`` to associate the descriptor with a specific producer generation at
+    publication time so late uncommitted writes from an expired producer can never be
+    adopted by a newer ``commit(ctrl, next_epoch)``. If ``epoch=None`` is used and a stage
+    times out, synchronize the timed-out producer stream and call
+    :meth:`CcuPipelinedMailbox.reset_stage_descriptors` before reusing that stage.
+    """
     tl.static_assert(WORLD_SIZE >= 2)
     tl.static_assert(0 <= SLOT)
     tl.static_assert(RANK >= 0 and RANK < WORLD_SIZE)
@@ -1253,6 +1270,9 @@ def put(
     ``dst_base_ptr`` and ``src_base_ptr`` must be the kernel pointer arguments corresponding
     to the mailbox's registered ``dst_tensor`` and ``src_tensor`` (or ``src_tensors[SLOT]``),
     and ``dst_ptr`` / ``src_ptr`` must share the same contiguous byte-addressed element type.
+    Pass ``epoch=...`` to tag the descriptor at publication time whenever asynchronous
+    producers may outlive a stage timeout; with untagged ``epoch=None``, drain the timed-out
+    producer stream and call :meth:`CcuPipelinedMailbox.reset_stage_descriptors` before reuse.
     """
     tl.static_assert(dst_ptr.dtype.is_ptr() and dst_base_ptr.dtype.is_ptr())
     tl.static_assert(src_ptr.dtype.is_ptr() and src_base_ptr.dtype.is_ptr())
@@ -1282,8 +1302,11 @@ def commit(
     When ``READY_BASE_WORD`` or ``SLOTS`` are omitted, ``commit`` reads the exact
     ``(num_local_slots, ready_base_word)`` packed in ``ctrl[4]`` by :class:`CcuPipelinedMailbox`,
     so ``num_slices >= 17`` (``ready_base_word >= 80``) and multi-slot mailboxes never collide.
-    Pending slice descriptors (``desc_epoch == -1``) are stamped with ``epoch`` so delayed
-    descriptors from an earlier timed-out launch can never replay alongside a newer commit.
+    Untagged pending slice descriptors (published with ``epoch=None``) are stamped with ``epoch``
+    at commit time, whereas generation-tagged descriptors (``put(..., epoch=E)``) retain ``E`` so
+    late tagged descriptors from an earlier timed-out launch never join a newer commit. When using
+    untagged ``epoch=None`` puts, callers must drain any timed-out producer stream and clear pending
+    writes via :meth:`CcuPipelinedMailbox.reset_stage_descriptors` before reusing a timed-out stage.
     """
     z64 = tl.zeros((), dtype=tl.int64)
     ep64 = epoch + z64
@@ -1382,6 +1405,7 @@ class _LaunchStatusRecord:
         self.pool_slot = pool_slot
         self.refs = 1
         self.codes: list[int] | None = None
+        self.launch_error: Exception | None = None
 
     def freeze_from_ctrl(self, mailbox: "CcuPipelinedMailbox", reset: bool = True) -> list[int]:
         if self.codes is not None:
@@ -1414,6 +1438,8 @@ class _LaunchStatusRecord:
         return self.freeze_from_ctrl(mailbox, reset=reset_ctrl)
 
     def check_and_raise(self, mailbox: "CcuPipelinedMailbox", reset_ctrl: bool = True) -> None:
+        if self.launch_error is not None:
+            raise self.launch_error
         codes = self.resolve_codes(mailbox, reset_ctrl=reset_ctrl)
         for off, code in enumerate(codes):
             if code != STATUS_OK:
@@ -1464,6 +1490,9 @@ class CcuPipelinedMailbox:
         def _check_mb_tensor(t: Any, lbl: str, *, writable: bool) -> None:
             if not hasattr(t, "data_ptr"):
                 raise TypeError(f"{lbl} must be a tensor")
+            uninit_cls = getattr(getattr(torch.nn, "parameter", None), "UninitializedTensorMixin", None)
+            if uninit_cls is not None and isinstance(t, uninit_cls):
+                raise ValueError(f"{lbl} cannot be an uninitialized lazy parameter or buffer; materialize first")
             layout = getattr(t, "layout", torch.strided)
             if layout is not None and layout is not torch.strided:
                 raise TypeError(f"{lbl} requires a dense strided tensor, got layout={layout}")
@@ -1651,7 +1680,7 @@ class CcuPipelinedMailbox:
             self.ready_base_ptr, _ = ctx.tensor_ptr_and_token(self.ready_tensor)
             self._peer_err_base_ptr, self._peer_err_tok = ctx.tensor_ptr_and_token(self._peer_err_ring)
             ctx.tensor_ptr_and_token(self.dst_tensor)
-            from .collectives import _record_dma_tensors_on_ccu_stream
+            from .collectives import _clear_staged_dma_storages, _record_dma_tensors_on_ccu_stream
 
             _record_dma_tensors_on_ccu_stream(
                 ctx,
@@ -1661,7 +1690,9 @@ class CcuPipelinedMailbox:
                 self.ready_tensor,
                 self._peer_err_ring,
                 self._launch_status_pool,
+                retain_storage=False,
             )
+            _clear_staged_dma_storages(ctx)
         except Exception as exc:
             setup_err = str(exc) or type(exc).__name__
             setup_err_cls = (TypeError if isinstance(exc, TypeError) else
@@ -1812,14 +1843,16 @@ class CcuPipelinedMailbox:
                     self._peer_meta_tensor = torch.tensor(rows, dtype=torch.int64, device=ctx.device).contiguous()
                     self._peer_meta_ptr = int(self._peer_meta_tensor.data_ptr())
             torch.npu.synchronize()
-            from .collectives import _record_dma_tensors_on_ccu_stream
+            from .collectives import _clear_staged_dma_storages, _record_dma_tensors_on_ccu_stream
 
             _record_dma_tensors_on_ccu_stream(
                 ctx,
                 self._err_meta_tensor,
                 self._src_meta_tensor,
                 self._peer_meta_tensor,
+                retain_storage=False,
             )
+            _clear_staged_dma_storages(ctx)
             self._err_meta_ptr = int(self._err_meta_tensor.data_ptr())
             self._stage_args = [self._launch_args(s) for s in range(self.num_stages)]
         except Exception as exc:
@@ -1883,6 +1916,30 @@ class CcuPipelinedMailbox:
             raise RuntimeError(f"CCU mailbox received invalid target rank (self or out-of-range pe) on stage {st_idx}")
         raise RuntimeError(f"CCU mailbox failed with status={code} on stage {st_idx}")
 
+    def reset_stage_descriptors(self, base_stage: int) -> None:
+        """Clear transient wakeup, producer-status, and pending slice descriptors on ``base_stage`` while preserving config and epoch history."""
+        import contextlib
+        import torch
+
+        s0 = int(base_stage) % self.num_stages
+        if s0 + self.stages_per_launch > self.num_stages:
+            raise ValueError(
+                f"reset_stage_descriptors(stage={base_stage} -> {s0}) exceeds num_stages={self.num_stages}")
+        s1 = s0 + self.stages_per_launch
+        csw = int(getattr(self, "ctrl_stage_words", 136))
+        npu_mod = getattr(torch, "npu", None)
+        stream_fn = getattr(npu_mod, "stream", None)
+        stream_cls = getattr(npu_mod, "Stream", None)
+        ccu_s = getattr(self.ctx, "ccu_stream", None)
+        use_s = callable(stream_fn) and ccu_s is not None and (stream_cls is None or isinstance(ccu_s, stream_cls))
+        with stream_fn(ccu_s) if use_s else contextlib.nullcontext():
+            self.ctrl_tensor[s0:s1, 0:4] = 0
+            self.ctrl_tensor[s0:s1, _STATUS_WORD] = 0
+            self.ctrl_tensor[s0:s1, 8:max(8, csw - 4)] = 0
+            flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
+            if flush_fn is not None:
+                flush_fn(self.ctx.device_index)
+
     def check_stage_status(self, base_stage: int, reset: bool = True) -> None:
         """Inspect status for ``[base_stage .. base_stage + stages_per_launch)`` after completion."""
         s0 = int(base_stage) % self.num_stages
@@ -1890,6 +1947,8 @@ class CcuPipelinedMailbox:
         if isinstance(owners, dict) and s0 in owners:
             owners[s0].check_and_raise(self, reset_ctrl=reset)
             return
+        if getattr(self, "_launch_status_pool", None) is not None:
+            raise RuntimeError(f"CCU mailbox stage {s0} has no committed launch to check")
         tmo = getattr(self, "spin_timeout_iters", 50_000_000)
         rec = _LaunchStatusRecord(s0, self.stages_per_launch, tmo)
         rec.check_and_raise(self, reset_ctrl=reset)
@@ -1973,7 +2032,7 @@ class CcuPipelinedMailbox:
             with torch.inference_mode(False):
                 with stream_fn(self.ctx.ccu_stream) if use_stream else contextlib.nullcontext():
                     extra = torch.empty((self.stages_per_launch, ), dtype=torch.int64, device=self.ctx.device)
-            _record_dma_tensors_on_ccu_stream(self.ctx, extra)
+            _record_dma_tensors_on_ccu_stream(self.ctx, extra, retain_storage=False)
             ptr, _ = self.ctx.tensor_ptr_and_token(extra)
             rec = _LaunchStatusRecord(
                 base_stage,
@@ -2041,6 +2100,9 @@ class CcuPipelinedMailbox:
             raise ValueError(f"Multi-stage prelaunch(stage={stage_i} -> {s}) with stages_per_launch="
                              f"{self.stages_per_launch} exceeds num_stages={self.num_stages}; "
                              f"require (stage % num_stages) + stages_per_launch <= num_stages")
+        poisoned = getattr(self, "_incomplete_split_stages", None)
+        if isinstance(poisoned, set) and any((s + off) in poisoned for off in range(self.stages_per_launch)):
+            raise RuntimeError(f"CCU mailbox stage {s} cannot be reused after an incomplete split launch")
         ep_i: int | None = None
         if expected_epoch is not None:
             max_i64 = (1 << 63) - 1
@@ -2155,6 +2217,51 @@ class CcuPipelinedMailbox:
 
                 _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
 
+        def _mark_incomplete_split_launch(done_count: int, total_count: int, cause: BaseException) -> None:
+            p_set = getattr(self, "_incomplete_split_stages", None)
+            if not isinstance(p_set, set):
+                p_set = set()
+                self._incomplete_split_stages = p_set
+            for off in range(self.stages_per_launch):
+                p_set.add(s + off)
+            rec.launch_error = RuntimeError(f"Incomplete split CCU mailbox launch on stage {s} "
+                                            f"({done_count}/{total_count} subprograms submitted): {cause}")
+
+        def _wrap_work_release(work_obj: Any) -> Any:
+            nonlocal cb_installed
+            orig_rel = work_obj._release_cb
+
+            def _rel(wait_streams: tuple[Any, ...] = (), retained: tuple[Any, ...] = ()) -> None:
+                if orig_rel is not None:
+                    try:
+                        orig_rel(wait_streams, retained)
+                    except TypeError:
+                        try:
+                            orig_rel(wait_streams)
+                        except TypeError:
+                            orig_rel()
+                self._decref_status_record(rec)
+
+            work_obj._release_cb = _rel
+            retain_fn = getattr(work_obj, "_retain_dma_refs", None)
+            if callable(retain_fn):
+                refs_mb: list[Any] = []
+                for t_mb in (dst_t, *getattr(self, "src_tensors", ())):
+                    untyped_fn = getattr(t_mb, "untyped_storage", None)
+                    if callable(untyped_fn):
+                        try:
+                            refs_mb.append(untyped_fn())
+                        except Exception:
+                            pass
+                if refs_mb:
+                    retain_fn(refs_mb)
+            cb_installed = True
+            return work_obj
+
+        pre_ev: Any = None
+        pre_ev_ptr = 0
+        pre_work: Any = None
+        is_split = len(handles) > 1
         try:
             if ep_i is not None:
                 if ctrl_t is not None and isinstance(csw, int) and hasattr(ctrl_t, "__setitem__"):
@@ -2171,12 +2278,116 @@ class CcuPipelinedMailbox:
                     wrote_ring_epoch = True
                     ring[self._err_ring_slots, 0] = -ep_i
 
-            for sub_i, sub_h in enumerate(handles[:-1]):
-                self.ctx.launch(sub_h, stage_args, flush_host_queue=(sub_i == 0 and flush_host_queue))
-                launch_dispatched = True
-                _commit_dispatched_launch()
+            if is_split:
+                # Reserve all host completion resources and perform host queue draining BEFORE submitting
+                # subprogram 0 so host queue / event query / work wrapper failures never submit a partial
+                # split kernel sequence lacking its final barrier and status writeback subprogram.
+                flush_fn_sp = getattr(self.ctx, "_flush_host_task_queue", None)
+                if flush_host_queue and flush_fn_sp is not None:
+                    import torch
+
+                    flush_fn_sp(self.ctx.device_index)
+                    npu_mod_sp = getattr(torch, "npu", None)
+                    stream_ctx_sp = getattr(npu_mod_sp, "stream", None)
+                    if callable(stream_ctx_sp) and getattr(self.ctx, "ccu_stream", None) is not None:
+                        with stream_ctx_sp(self.ctx.ccu_stream):
+                            flush_fn_sp(self.ctx.device_index)
+                if record_event:
+                    next_ev_cnt = (int(getattr(self.ctx, "_events_since_flush", 0)) + 1) & 63
+                    if next_ev_cnt == 0 and flush_fn_sp is not None:
+                        flush_fn_sp(self.ctx.device_index)
+                    self.ctx._events_since_flush = next_ev_cnt
+                    pre_ev, pre_ev_ptr = self.ctx._acquire_event_pair()
+                    try:
+                        pre_work = self.ctx._make_work(pre_ev, pre_ev_ptr, status_check_cb=_check_status)
+                    except Exception:
+                        free_ev_sp = getattr(self.ctx, "_free_events", None)
+                        if isinstance(free_ev_sp, list):
+                            free_ev_sp.append((pre_ev, pre_ev_ptr))
+                        pre_ev = None
+                        raise
+
+                submitted_cnt = 0
+                for sub_h in handles[:-1]:
+                    try:
+                        self.ctx.launch(sub_h, stage_args, flush_host_queue=False)
+                    except Exception as exc:
+                        if submitted_cnt > 0:
+                            _mark_incomplete_split_launch(submitted_cnt, len(handles), exc)
+                            setattr(exc, "_ccu_launched", True)
+                        if pre_ev is not None:
+                            free_ev_sp = getattr(self.ctx, "_free_events", None)
+                            if isinstance(free_ev_sp, list):
+                                free_ev_sp.append((pre_ev, pre_ev_ptr))
+                            pre_ev = None
+                        raise
+                    submitted_cnt += 1
+                    launch_dispatched = True
+                    _commit_dispatched_launch()
+
+                last_h = handles[-1]
+                if not record_event:
+                    try:
+                        self.ctx.launch(last_h, stage_args, flush_host_queue=False)
+                    except Exception as exc:
+                        if not bool(getattr(exc, "_ccu_launched", False)):
+                            _mark_incomplete_split_launch(submitted_cnt, len(handles), exc)
+                        setattr(exc, "_ccu_launched", True)
+                        raise
+                    return None
+
+                has_rec_sp = bool(
+                    getattr(self.ctx.ext, "has_record_event",
+                            lambda: bool(getattr(self.ctx, "_has_c_record_event", False)))())
+                if pre_ev_ptr and has_rec_sp:
+                    try:
+                        recorded_sp = bool(
+                            self.ctx.ext.launch(
+                                self.ctx.thread_handle,
+                                int(last_h),
+                                stage_args,
+                                pre_ev_ptr,
+                                self.ctx._ccu_stream_ptr,
+                            ))
+                    except Exception as exc:
+                        did_c_launch = bool(getattr(exc, "_ccu_launched", False)) or "aclrtRecordEvent" in str(exc)
+                        if not did_c_launch:
+                            _mark_incomplete_split_launch(submitted_cnt, len(handles), exc)
+                            free_ev_sp = getattr(self.ctx, "_free_events", None)
+                            if isinstance(free_ev_sp, list):
+                                free_ev_sp.append((pre_ev, pre_ev_ptr))
+                            pre_ev = None
+                        setattr(exc, "_ccu_launched", True)
+                        raise
+                    if not recorded_sp:
+                        try:
+                            if flush_fn_sp is not None:
+                                flush_fn_sp(self.ctx.device_index)
+                            pre_ev.record(self.ctx.ccu_stream)
+                        except Exception as exc:
+                            setattr(exc, "_ccu_launched", True)
+                            raise
+                else:
+                    try:
+                        self.ctx.launch(last_h, stage_args, flush_host_queue=True)
+                    except Exception as exc:
+                        if not bool(getattr(exc, "_ccu_launched", False)):
+                            _mark_incomplete_split_launch(submitted_cnt, len(handles), exc)
+                            free_ev_sp = getattr(self.ctx, "_free_events", None)
+                            if isinstance(free_ev_sp, list):
+                                free_ev_sp.append((pre_ev, pre_ev_ptr))
+                            pre_ev = None
+                        setattr(exc, "_ccu_launched", True)
+                        raise
+                    try:
+                        pre_ev.record(self.ctx.ccu_stream)
+                    except Exception as exc:
+                        setattr(exc, "_ccu_launched", True)
+                        raise
+                return _wrap_work_release(pre_work)
+
             last_h = handles[-1]
-            last_flush = flush_host_queue if len(handles) == 1 else False
+            last_flush = flush_host_queue
 
             if record_event and not last_flush:
                 try:
@@ -2188,19 +2399,7 @@ class CcuPipelinedMailbox:
                     raise
                 launch_dispatched = True
                 _commit_dispatched_launch()
-                orig_rel = work._release_cb
-
-                def _rel(wait_streams: tuple[Any, ...] = ()) -> None:
-                    if orig_rel is not None:
-                        try:
-                            orig_rel(wait_streams)
-                        except TypeError:
-                            orig_rel()
-                    self._decref_status_record(rec)
-
-                work._release_cb = _rel
-                cb_installed = True
-                return work
+                return _wrap_work_release(work)
 
             self.ctx.launch(last_h, stage_args, flush_host_queue=last_flush)
             launch_dispatched = True
@@ -2210,19 +2409,7 @@ class CcuPipelinedMailbox:
             ev, ptr = self.ctx._acquire_event_pair()
             ev.record(self.ctx.ccu_stream)
             work = self.ctx._make_work(ev, ptr, status_check_cb=_check_status)
-            orig_rel2 = work._release_cb
-
-            def _rel2(wait_streams: tuple[Any, ...] = ()) -> None:
-                if orig_rel2 is not None:
-                    try:
-                        orig_rel2(wait_streams)
-                    except TypeError:
-                        orig_rel2()
-                self._decref_status_record(rec)
-
-            work._release_cb = _rel2
-            cb_installed = True
-            return work
+            return _wrap_work_release(work)
         finally:
             if not launch_dispatched:
                 if wrote_ctrl_epoch:

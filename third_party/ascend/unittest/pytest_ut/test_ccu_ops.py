@@ -3019,6 +3019,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round26_regressions()
     _check_round27_regressions()
     _check_round28_regressions()
+    _check_round29_regressions(_run_ccu_pair_ops)
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -8765,6 +8766,450 @@ def _check_round28_regressions() -> None:
         assert _run_r28_pair("rs_direct_str_chunks") == (["TypeError", "TypeError"], [1, 1], [0, 0])
     finally:
         sys.modules.update(saved_tr28)
+
+
+def _check_round29_regressions(pair_interp_fn=None) -> None:
+    """Verify Round 29 collective self-copy & GM-staging agreement, atomic split-mailbox preflight & partial-launch quarantine, monotonic same-stage explicit/timeout epoch floors, async/sync external DLPack storage retention, stage descriptor reset, lazy parameter agreement, CcuWork shallow-copy lease sharing, and zero-D2H GM version contract."""
+    from concurrent.futures import ThreadPoolExecutor
+    import contextlib
+    import copy
+    import gc
+    from importlib import import_module
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import weakref
+    import numpy as np
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    mb_m = import_module(".mailbox", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    # 1. CcuWork shallow-copy (`copy.copy`) shares one single-fire finalizer lease
+    c_cp = object.__new__(ctx_m.CcuContext)
+    c_cp._free_events = []
+    c_cp._pending_event_recycle = []
+    c_cp._flush_host_task_queue = None
+    c_cp.ccu_stream = SimpleNamespace(npu_stream=1)
+    w_cp = c_cp._make_work(SimpleNamespace(query=lambda: True, npu_event=19), 19)
+    other_cp = copy.copy(w_cp)
+    s_wait_cp = SimpleNamespace(npu_stream=7, wait_event=lambda *_a: None)
+    other_cp.wait(s_wait_cp)
+    del other_cp
+    gc.collect()
+    c_cp._reclaim_completed_events()
+    assert not any(w_cp.event is ev for ev, _ in c_cp._free_events)
+    del w_cp
+    gc.collect()
+    c_cp._reclaim_completed_events()
+    assert [p for _, p in c_cp._free_events] == [19]
+
+    # 2. External / DLPack `untyped_storage()` retention through async work, early `del work`, and `async_op=False`
+    ev_done = [False]
+    c_lp = object.__new__(ctx_m.CcuContext)
+    c_lp.__dict__.update(
+        world_size=2,
+        rank=0,
+        ordered_peers=[1],
+        device="cpu",
+        device_index=0,
+        ccu_stream=SimpleNamespace(npu_stream=2, wait_event=lambda *_a: None),
+        parent_group=None,
+        _workspaces={},
+        _k_p2p_multi=1,
+        tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 12),
+        launch_p2p_multi=lambda *_a, **_kw: None,
+        sync_entry_stream=lambda *_a: None,
+        _sync_done_event=SimpleNamespace(record=lambda *_a: None, query=lambda: ev_done[0]),
+        _free_events=[],
+        _pending_event_recycle=[],
+        _staged_dma_storages=[],
+        _sync_inflight_storages=(),
+        _events_since_flush=0,
+    )
+
+    def _gather_lp(out_l, payload, group=None):
+        out_l[:] = [payload, payload]
+        if isinstance(payload, tuple) and len(payload) == 8:
+            out_l[1] = ([0, 1], [0, 1], *payload[2:])
+
+    s_caller_lp = SimpleNamespace(npu_stream=1, wait_event=lambda *_a: None)
+    with patch.object(ctx_m.CcuContext, "get", return_value=c_lp), \
+         patch.object(torch.npu, "current_stream", return_value=s_caller_lp), \
+         patch.object(torch.npu, "Event", side_effect=lambda: SimpleNamespace(record=lambda *_a: None, query=lambda: ev_done[0])), \
+         patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+         patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "all_gather_object", _gather_lp):
+        y_lp = torch.empty(1, 8)
+        base_lp = np.ones((1, 8), dtype=np.float32)
+        ref_lp = weakref.ref(base_lp)
+        src_lp = torch.from_dlpack(base_lp)
+        del base_lp
+        work_lp = co_m.ccu_all_to_all_single(y_lp, src_lp, [1, 0], [1, 0], async_op=True)
+        del src_lp
+        gc.collect()
+        assert ref_lp() is not None and not work_lp.event.query()
+        # Dropping `work_lp` early before hardware completion must STILL retain DLPack backing memory
+        del work_lp
+        gc.collect()
+        c_lp._reclaim_completed_events()
+        assert ref_lp() is not None
+        # Once device completion occurs, reclaiming events releases the external storage cleanly
+        ev_done[0] = True
+        c_lp._reclaim_completed_events()
+        gc.collect()
+        assert ref_lp() is None
+
+        # `async_op=False` must also keep external DLPack storage alive while `ccu_stream` is in flight
+        ev_done[0] = False
+        base_sync = np.ones((1, 8), dtype=np.float32)
+        ref_sync = weakref.ref(base_sync)
+        src_sync = torch.from_dlpack(base_sync)
+        del base_sync
+        co_m.ccu_all_to_all_single(y_lp, src_sync, [1, 0], [1, 0], async_op=False)
+        del src_sync
+        gc.collect()
+        assert ref_sync() is not None
+        ev_done[0] = True
+        c_lp._reclaim_completed_events()
+        gc.collect()
+        assert ref_sync() is None
+
+    # 3. Split mailbox pre-reserves completion resources before subprogram 0 and quarantines partial failures
+    for sp_mode in ("flush", "acquire", "partial", "ev_record", "c_ev_record", "ok"):
+        c_sp = _MockMailboxCtx(2)
+        c_sp.device, c_sp.parent_group = "cpu", None
+        c_sp.ccu_stream = SimpleNamespace(npu_stream=2)
+        c_sp.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+        c_sp.exchange_tensor_handles = lambda t, **_kw: [(int(t.data_ptr()), 1)] * 2
+        c_sp.launch = ctx_m.CcuContext.launch.__get__(c_sp)
+        c_sp.launch_and_record = ctx_m.CcuContext.launch_and_record.__get__(c_sp)
+        c_sp._make_work = ctx_m.CcuContext._make_work.__get__(c_sp)
+        c_sp._acquire_event_pair = ctx_m.CcuContext._acquire_event_pair.__get__(c_sp)
+        c_sp._reclaim_completed_events = ctx_m.CcuContext._reclaim_completed_events.__get__(c_sp)
+        rec_should_fail = sp_mode == "ev_record"
+
+        def _rec_ev(*_a):
+            if rec_should_fail:
+                raise RuntimeError("mid-launch event.record failed")
+
+        c_sp._free_events = [(SimpleNamespace(npu_event=9, record=_rec_ev), 9)]
+        c_sp._pending_event_recycle = []
+        c_sp._events_since_flush = 63
+        mb_sp = mb_m.CcuPipelinedMailbox(c_sp, torch.ones(2), torch.zeros(2), num_local_slots=1, _force_split=True)
+        assert isinstance(mb_sp._kernel_handle, tuple) and len(mb_sp._kernel_handle) >= 3
+        if sp_mode == "flush":
+            c_sp._flush_host_task_queue = lambda *_a: (_ for _ in ()).throw(RuntimeError("64th drain failed"))
+        elif sp_mode == "acquire":
+            c_sp._free_events = []
+            c_sp._pending_event_recycle = [(
+                SimpleNamespace(npu_event=9, query=lambda: (_ for _ in ()).throw(RuntimeError("query failed"))),
+                9,
+                (),
+            )]
+        elif sp_mode == "partial":
+            orig_ext_launch = c_sp.ext.launch
+
+            def _partial_launch(th, kh, ka, *extra):
+                if kh == mb_sp._kernel_handle[-1]:
+                    raise RuntimeError("final subprogram HcommCcuKernelLaunch failed")
+                return orig_ext_launch(th, kh, ka, *extra)
+
+            c_sp.ext.launch = _partial_launch
+        elif sp_mode == "ev_record":
+            c_sp.ext.has_record_event = lambda: False
+        elif sp_mode == "c_ev_record":
+            orig_ext_launch_c = c_sp.ext.launch
+
+            def _c_rec_fail(th, kh, ka, *extra):
+                orig_ext_launch_c(th, kh, ka)
+                if extra and extra[0]:
+                    err_c = RuntimeError("aclrtRecordEvent failed after launch")
+                    setattr(err_c, "_ccu_launched", True)
+                    raise err_c
+                return False
+
+            c_sp.ext.launch = _c_rec_fail
+
+        if sp_mode in ("flush", "acquire"):
+            with pytest.raises(RuntimeError):
+                mb_sp.prelaunch(0)
+            assert c_sp.ext.launches == [] and mb_sp._launch_seq == 0 and 0 not in mb_sp._stage_status_owners
+            with pytest.raises(RuntimeError, match="no committed launch"):
+                mb_sp.check_stage_status(0)
+        elif sp_mode == "partial":
+            with pytest.raises(RuntimeError) as exc_pt:
+                mb_sp.prelaunch(0)
+            assert getattr(exc_pt.value, "_ccu_launched", False) is True
+            assert [it[1] for it in c_sp.ext.launches] == list(mb_sp._kernel_handle[:-1])
+            with pytest.raises(RuntimeError, match="Incomplete split CCU mailbox launch"):
+                mb_sp.check_stage_status(0)
+            with pytest.raises(RuntimeError, match="cannot be reused after an incomplete split launch"):
+                mb_sp.prelaunch(0)
+        elif sp_mode in ("ev_record", "c_ev_record"):
+            with pytest.raises(RuntimeError) as exc_er:
+                mb_sp.prelaunch(0)
+            assert getattr(exc_er.value, "_ccu_launched", False) is True
+            # Final subprogram (status store + completion barrier) MUST still have been submitted
+            assert [it[1] for it in c_sp.ext.launches] == list(mb_sp._kernel_handle)
+        else:
+            w_ok = mb_sp.prelaunch(0)
+            assert w_ok is not None and [it[1] for it in c_sp.ext.launches] == list(mb_sp._kernel_handle)
+
+    # 4. `reset_stage_descriptors` scrubs pending untagged descriptors while preserving packed config & epoch history
+    c_rsd = _MockMailboxCtx(2)
+    c_rsd.device, c_rsd.parent_group = "cpu", None
+    c_rsd.ccu_stream = SimpleNamespace(npu_stream=2)
+    c_rsd.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+    c_rsd.exchange_tensor_handles = lambda t, **_kw: [(int(t.data_ptr()), 1)] * 2
+    mb_rsd = mb_m.CcuPipelinedMailbox(c_rsd, torch.ones(4), torch.zeros(4), num_local_slots=2)
+    saved_meta4 = int(mb_rsd.ctrl_tensor[0, 4].item())
+    csw_rsd = mb_rsd.ctrl_stage_words
+    mb_rsd.ctrl_tensor[0, 0] = 1
+    mb_rsd.ctrl_tensor[0, 5] = 4
+    mb_rsd.ctrl_tensor[0, 8:16] = torch.tensor([0, 0, 16, -2, 64, 64, 24, -2], dtype=torch.int64)
+    mb_rsd.ctrl_tensor[0, csw_rsd - 4] = -5
+    mb_rsd.ctrl_tensor[0, csw_rsd - 2] = -5
+    mb_rsd.reset_stage_descriptors(0)
+    assert int(mb_rsd.ctrl_tensor[0, 4].item()) == saved_meta4
+    assert mb_rsd.ctrl_tensor[0, 8:16].tolist() == [0] * 8
+    assert int(mb_rsd.ctrl_tensor[0, csw_rsd - 4].item()) == -5
+    assert int(mb_rsd.ctrl_tensor[0, csw_rsd - 2].item()) == -5
+
+    # 5. Monotonic same-stage explicit `expected_epoch` floor (`1`, `5`, `INT64_MAX`) & lower explicit timeout recovery
+    mask64 = (1 << 64) - 1
+    max_i64 = (1 << 63) - 1
+    for chk29 in (1, 2):
+        for split29 in (False, True):
+            c_m29 = _MockMailboxCtx(2)
+            if chk29 == 1:
+                kh29 = mb_m.CcuPipelinedMailbox._register_sidecar_kernel(c_m29, 1, 72, 136, False, True,
+                                                                         spin_timeout_iters=2, track_peer_status=True,
+                                                                         force_split=split29)
+            else:
+                kh29 = mb_m.CcuPipelinedMailbox._register_chunked_kernel(c_m29, 2, True, True, spin_timeout_iters=2,
+                                                                         track_peer_status=True, force_split=split29)
+            assert isinstance(kh29, tuple) if split29 else isinstance(kh29, int)
+            ops_m29 = c_m29.ext.ops
+
+            def _mk_s29(mode_v: int, seed_v: int = 1) -> dict:
+                return {
+                    "seq": 0,
+                    "mem": {
+                        500_000 + mb_m._ERR_GEN_BYTE_OFF: (-seed_v) & mask64,
+                        500_000 + mb_m._ERR_INIT_SEED_BYTE_OFF: (-seed_v) & mask64,
+                        500_000 + mb_m._ERR_EPOCH_MODE_BYTE_OFF: mode_v,
+                        600_000: 800_000,
+                        600_008: 7,
+                    },
+                }
+
+            def _prep29(st: dict, stg: int, cmt=None, exp=None):
+                m = st["mem"]
+                sq = st["seq"]
+                st["seq"] = sq + 1
+                cb = 100_000 + stg * 136 * 8
+                rb = 400_000 + stg * 256
+                cur_e = (sq % 64) * 64
+                clr_e = ((sq + 32) % 64) * 64
+                for wi in range(12):
+                    m[cb + wi * 8] = 0
+                for wi in range(72, 84):
+                    m[cb + wi * 8] = 0
+                m[cb + 32] = (1 << 32) | 72
+                m[cb + 48] = 2 if chk29 == 2 else 0
+                if exp is not None:
+                    m[cb + 135 * 8] = (-exp) & mask64
+                if cmt is not None:
+                    m[cb] = 1
+                    m[cb + 8] = cmt & mask64
+                    m[cb + 16] = (-cmt) & mask64
+                    m[cb + 72 * 8] = cmt & mask64
+                    m[cb + 64] = 0
+                    m[cb + 72] = 0
+                    m[cb + 80] = 16
+                    if chk29 == 1:
+                        m[cb + 88] = cmt & mask64
+                    else:
+                        m[cb + 88] = 16
+                        m[cb + 80 * 8] = cmt & mask64
+                ka = ([cb, 200_000, 1, 2, 300_000, 3, rb, 4, 500_000, 5, 600_000, cur_e, clr_e, 700_000]
+                      if chk29 == 1 else [cb, 200_000, 1, rb, 300_000, 3, 500_000, 5, 600_000, cur_e, clr_e, 700_000])
+                return ka, rb
+
+            def _step29(sa: dict, sb: dict, stg: int, ca=None, cb_v=None, ea=None, eb=None, _ops29=ops_m29):
+                kaa, rba = _prep29(sa, stg, ca, ea)
+                kab, rbb = _prep29(sb, stg, cb_v, eb)
+                assert pair_interp_fn is not None
+                dma_a, dma_b = pair_interp_fn(_ops29, kaa, sa["mem"], _ops29, kab, sb["mem"])
+                pa = sum(nb for _, d, nb in dma_a if 300_000 <= d < 400_000)
+                pb = sum(nb for _, d, nb in dma_b if 300_000 <= d < 400_000)
+                ra = mb_m._u64_to_i64(sa["mem"].get(rba, 0))
+                rb_o = mb_m._u64_to_i64(sb["mem"].get(rbb, 0))
+                return (sa["mem"][700_000], ra, pa), (sb["mem"][700_000], rb_o, pb)
+
+            pay29 = 16 * chk29
+            for mode29 in (mb_m._EPOCH_MODE_AUTO, mb_m._EPOCH_MODE_GLOBAL, mb_m._EPOCH_MODE_PER_STAGE):
+                for ep29 in (1, 5, max_i64):
+                    for later29 in (None, ep29):
+                        sa29, sb29 = _mk_s29(mode29, 1), _mk_s29(mode29, 1)
+                        assert _step29(sa29, sb29, 0, ep29, ep29) == ((0, ep29, pay29), (0, ep29, pay29))
+                        r2_a, r2_b = _step29(sa29, sb29, 0, ep29, ep29, later29, later29)
+                        assert r2_a[0] == 2 and r2_a[2] == 0 and r2_b[0] == 2 and r2_b[2] == 0
+                # Lower explicit timeout (`2`) after success at `5` must preserve `stage_prev = 5` and reject implicit `5`
+                sa_rc, sb_rc = _mk_s29(mode29, 1), _mk_s29(mode29, 1)
+                assert _step29(sa_rc, sb_rc, 0, 5, 5) == ((0, 5, pay29), (0, 5, pay29))
+                assert _step29(sa_rc, sb_rc, 0, None, None, 2, 2) == ((2, -2, 0), (2, -2, 0))
+                r3_a, r3_b = _step29(sa_rc, sb_rc, 0, 5, 5)
+                assert r3_a[0] == 2 and r3_a[2] == 0 and r3_b[0] == 2 and r3_b[2] == 0
+                # Untouched stage 1 still accepts a lower explicit start (`1`) after `initial_epoch=10`
+                sa_ut, sb_ut = _mk_s29(mode29, 10), _mk_s29(mode29, 10)
+                assert _step29(sa_ut, sb_ut, 1, 1, 1, 1, 1) == ((0, 1, pay29), (0, 1, pay29))
+
+    # 6. Collective self-copy OOM, GM peer-arg staging failure, `UninitializedParameter`, and zero-D2H GM `_version`
+    tls29 = threading.local()
+    s_caller29 = SimpleNamespace(npu_stream=1, wait_event=lambda *_a: None)
+    s_ccu29 = SimpleNamespace(npu_stream=2, wait_event=lambda *_a: None, synchronize=lambda: None)
+    orig_copy29 = torch.Tensor.copy_
+    oom_cls29 = getattr(torch, "OutOfMemoryError", RuntimeError)
+
+    def _run_r29_pair(case29: str):
+        gate29 = threading.Barrier(2, timeout=5.0)
+        gathers29: list[list] = [[], []]
+        launches29 = [0, 0]
+        joined29 = [0, 0]
+
+        def _gather29(dst, payload, group=None):
+            rk = tls29.rk
+            idx = len(gathers29[rk])
+            gathers29[rk].append(payload)
+            gate29.wait()
+            dst[:] = [lst[idx] for lst in gathers29]
+
+        def _copy_hook29(self, *args, **kwargs):
+            rk = getattr(tls29, "rk", -1)
+            if getattr(tls29, "fail_copy", False) and rk == 0 and self.dtype == torch.float32:
+                raise oom_cls29("injected self-copy OOM")
+            return orig_copy29(self, *args, **kwargs)
+
+        def _worker29(rk: int):
+            tls29.rk = rk
+            tls29.fail_copy = case29.startswith("copy_")
+            c29 = object.__new__(ctx_m.CcuContext)
+            c29.__dict__.update(
+                world_size=2,
+                rank=rk,
+                ordered_peers=[1 - rk],
+                device="cpu",
+                device_index=0,
+                ccu_stream=s_ccu29,
+                parent_group=None,
+                _workspaces={},
+                _k_p2p_multi=1,
+                _k_reduce_fp32=1,
+                _k_gm_a2av=1,
+                _use_gm_peer_args=case29.startswith("stage_"),
+                thread_handle=1,
+                _flush_host_task_queue=None,
+                tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 55),
+                write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+                sync_entry_stream=lambda *_a: None,
+                exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c29),
+                validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c29),
+                ext=SimpleNamespace(launch=lambda *_a: launches29.__setitem__(rk, launches29[rk] + 1)),
+            )
+            c29.launch = ctx_m.CcuContext.launch.__get__(c29)
+            c29.launch_p2p_multi = ctx_m.CcuContext.launch_p2p_multi.__get__(c29)
+            c29.launch_write_reduce = ctx_m.CcuContext.launch_write_reduce.__get__(c29)
+            c29.launch_gm_a2av = ctx_m.CcuContext.launch_gm_a2av.__get__(c29)
+            c29._stage_gm_peer_args = ctx_m.CcuContext._stage_gm_peer_args.__get__(c29)
+
+            def _rec_comp(_cs, async_op):
+                if not async_op:
+                    joined29[rk] += 1
+                return SimpleNamespace(wait=lambda *_w: None) if async_op else None
+
+            c29.record_completion = _rec_comp
+            if case29.startswith("stage_"):
+                c29._gm_arg_ring_idx, c29._gm_arg_ring_size = 0, 16
+                c29._gm_arg_slot_busy = [False] * 16
+                c29._gm_peer_arg_buf = torch.empty((16, 4), dtype=torch.int64)
+                c29._host_peer_arg_buf = torch.empty_like(c29._gm_peer_arg_buf)
+
+                def _gm_ev_rec(_s):
+                    if rk == 0:
+                        raise RuntimeError("GM copy event.record failed")
+
+                c29._gm_arg_copy_events = [SimpleNamespace(record=_gm_ev_rec)] * 16
+            tls29.ctx = c29
+            try:
+                if case29 == "copy_ag":
+                    out_ag = torch.zeros(4)
+                    in_ag = torch.ones(2) if rk == 0 else out_ag[2:]
+                    co_m.ccu_all_gather_into_tensor(out_ag, in_ag)
+                elif case29 == "copy_rs":
+                    in_rs = torch.ones(4)
+                    out_rs = torch.zeros(2) if rk == 0 else in_rs[2:]
+                    co_m.ccu_reduce_scatter_tensor(out_rs, in_rs)
+                elif case29 == "copy_a2ar":
+                    pi_ar = torch.ones(2, 2)
+                    out_ar = torch.zeros(2) if rk == 0 else pi_ar[1]
+                    co_m.ccu_all_to_all_reduce(out_ar, pi_ar)
+                elif case29 == "copy_a2a":
+                    in_a2 = torch.ones(2, 2)
+                    out_a2 = torch.zeros(2, 2) if rk == 0 else in_a2
+                    co_m.ccu_all_to_all_single(out_a2, in_a2)
+                elif case29 == "stage_ag":
+                    co_m.ccu_all_gather_into_tensor(torch.zeros(4), torch.ones(2))
+                elif case29 == "stage_rs":
+                    co_m.ccu_reduce_scatter_tensor(torch.zeros(2), torch.ones(4))
+                elif case29 == "stage_gm":
+                    co_m.ccu_all_to_all_v_gm(torch.zeros(2), torch.ones(2), torch.zeros(3, 2, dtype=torch.int64),
+                                             include_self=False)
+                elif case29 == "lazy_ag":
+                    ops_m.all_gather(torch.nn.parameter.UninitializedParameter() if rk == 0 else torch.ones(2))
+                elif case29 == "lazy_rs":
+                    ops_m.reduce_scatter(torch.nn.parameter.UninitializedBuffer() if rk == 0 else torch.ones(4))
+                elif case29 == "lazy_mm_rs":
+                    ops_m.matmul_reduce_scatter(
+                        torch.nn.parameter.UninitializedParameter() if rk == 0 else torch.ones(4, 2),
+                        torch.ones(2, 4),
+                    )
+                elif case29 == "gm_zero_desc_ver":
+                    p_gm = torch.nn.Parameter(torch.tensor([2.0, 3.0]))
+                    loss_gm = p_gm.square().sum()
+                    dst_gm = torch.from_dlpack(p_gm.detach())
+                    with torch.no_grad():
+                        co_m.ccu_all_to_all_v_gm(dst_gm, p_gm, torch.zeros(3, 2, dtype=torch.int64), include_self=False)
+                    assert int(p_gm._version) == 1 and int(dst_gm._version) == 1
+                    loss_gm.backward()
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        with patch.object(ctx_m.CcuContext, "get", side_effect=lambda *_a, **_kw: tls29.ctx), \
+             patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", lambda *_a, **_kw: 2), \
+             patch.object(dist, "all_gather_object", _gather29), \
+             patch.object(torch.npu, "current_stream", lambda: s_caller29), \
+             patch.object(torch.npu, "stream", lambda _s: contextlib.nullcontext()), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a, **_kw: None), \
+             patch.object(torch.Tensor, "copy_", _copy_hook29), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res29 = list(pool.map(_worker29, (0, 1)))
+        return res29, launches29, joined29
+
+    oom_nm29 = oom_cls29.__name__
+    for cp_case in ("copy_ag", "copy_rs", "copy_a2ar", "copy_a2a"):
+        assert _run_r29_pair(cp_case)[:2] == ([oom_nm29, oom_nm29], [0, 0]), cp_case
+    for st_case in ("stage_ag", "stage_rs", "stage_gm"):
+        r_st, l_st, j_st = _run_r29_pair(st_case)
+        assert r_st == ["RuntimeError", "RuntimeError"] and l_st == [0, 0] and j_st == [1, 1], (st_case, r_st, l_st,
+                                                                                                j_st)
+    for lz_case in ("lazy_ag", "lazy_rs", "lazy_mm_rs"):
+        assert _run_r29_pair(lz_case)[:2] == (["ValueError", "ValueError"], [0, 0]), lz_case
+    assert _run_r29_pair("gm_zero_desc_ver")[:2] == (["RuntimeError", "RuntimeError"], [1, 1])
 
 
 if __name__ == "__main__":

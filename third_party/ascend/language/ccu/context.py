@@ -50,6 +50,8 @@ class CcuWork:
 
     def wait(self, stream: Any = None) -> None:
         """Make ``stream`` (default: current NPU stream) wait for CCU completion without CPU blocking."""
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
         target = torch.npu.current_stream() if stream is None else stream
         target.wait_event(self.event)
 

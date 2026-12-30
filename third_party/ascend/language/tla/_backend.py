@@ -61,6 +61,12 @@ class _TLABackend(ascend.AscendBackend):
     # The generic reuse handler rebuilds kernels with a plain ASTSource.
     get_jit_reuse_handler = None
 
+    @staticmethod
+    def use_alignment_specialization(options: dict) -> bool:
+        # TLA bypasses compile_mode; preserve normalization and enable alignment specialization.
+        ascend.AscendBackend.use_alignment_specialization(options)
+        return True
+
     def parse_options(self, opts):
         options = super().parse_options(opts)
         if options.block_batching_factor != 1:

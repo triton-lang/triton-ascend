@@ -10,6 +10,7 @@ add_triton_library(TritonToLinalg
         TritonOpConverter.cpp
         TritonAscendOpConverter.cpp
         HoistBroadcast.cpp
+        FoldIndexBroadcast.cpp
         BlockPtrAnalysis.cpp
         DescriptorConverter.cpp
         MarkRedundantReduceIndexPass.cpp
@@ -23,6 +24,7 @@ add_triton_library(TritonToLinalg
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
+  MLIRDataLayoutInterfaces
   MLIRDialectUtils
   MLIRIR
   MLIRLLVMDialect

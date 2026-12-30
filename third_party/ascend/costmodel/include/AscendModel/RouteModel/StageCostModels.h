@@ -260,6 +260,14 @@ struct StageAtomicRate {
   double unknownContentionMultiplier = 1.0;
   /// Optional rate for the one-physical-program hardware regime.
   double singlePhysicalProgramLogicalElementsPerCycle = 0.0;
+  /// Optional startup override for the one-physical-program hardware regime
+  /// (negative means inherit operationStartupCycles).
+  double singlePhysicalProgramOperationStartupCycles = -1.0;
+  /// Cross-program atomic serialization: extra system cycles per logical
+  /// element per additional physical program.
+  double perPhysicalProgramElementCycles = 0.0;
+  /// Optional measured body curve (system cycles) indexed by logical elements.
+  std::map<int64_t, double> bodySystemCyclesByLogicalElements;
 
   bool isValid() const;
 };
@@ -594,11 +602,13 @@ struct StageModeProfile {
   bool isValid(StageMode mode) const;
 };
 
+class IndirectAtomicParameters;
 class IndirectMemoryParameters;
 class ContiguousMemoryParameters;
 class StridedMemoryParameters;
 
 struct HardwareProfile {
+  std::shared_ptr<const IndirectAtomicParameters> indirectAtomicParameters;
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::shared_ptr<const StridedMemoryParameters> stridedMemoryParameters;

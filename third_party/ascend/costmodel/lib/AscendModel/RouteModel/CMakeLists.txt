@@ -31,9 +31,11 @@ add_mlir_library(AscendModelRouteModel
   PrefixScan/PrefixScanFormulaModel.cpp
   Transpose/TransposeCostModel.cpp
   StageCostModels.cpp
+  AtomicMemoryCostModel.cpp
   Models/ContiguousMemoryCostModel.cpp
   Models/StridedMemoryCostModel.cpp
   Models/IndirectGatherMemoryCostModel.cpp
+  Models/IndirectAtomicCostModel.cpp
   Models/IndirectMemoryChainCostModel.cpp
   Models/LoopCarriedRecurrenceCostModel.cpp
   StageRouteCostModel.cpp

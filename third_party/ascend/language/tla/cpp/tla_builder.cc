@@ -1876,6 +1876,15 @@ void init_tla_builder(py::module &&m) {
                  .create<hivm::GetSubBlockIdxOp>(self.getBuilder().getI64Type())
                  .getResult();
            })
+      .def("create_tla_dcci",
+           [](TLABuilder &self, Value buffer, bool entire) {
+             bool ub = hivm::getOptionalHIVMAddressSpace(buffer.getType()) ==
+                       hivm::AddressSpace::UB;
+             self.create<hivm::DCCIOp>(
+                 entire ? hivm::DCCIMode::ALL_CACHE_LINES
+                        : hivm::DCCIMode::SINGLE_CACHE_LINE,
+                 ub ? hivm::DataCacheKind::UB : hivm::DataCacheKind::OUT, buffer);
+           })
       .def("create_tla_set_ctrl",
            [](TLABuilder &self, bool enable, int64_t idx) {
              self.create<hivm::SetCtrlOp>(
@@ -1966,7 +1975,8 @@ void init_tla_builder(py::module &&m) {
           [](TLABuilder &self, Value a, Value b, Value c, bool init_condition,
              int64_t real_m, int64_t real_k, int64_t real_n, bool transposeA,
              bool transposeB, std::optional<int32_t> unitFlagCtrl,
-             std::optional<int64_t> unitFlagGroupId) {
+             std::optional<int64_t> unitFlagGroupId,
+             std::optional<Value> perChannelBias) {
             auto &builder = self.getBuilder();
             auto loc = self.getLastLoc();
             auto init = builder.create<arith::ConstantOp>(
@@ -1978,7 +1988,7 @@ void init_tla_builder(py::module &&m) {
             auto bTrans = transposeB ? builder.getUnitAttr() : UnitAttr{};
             auto op = self.create<hivm::MmadL1Op>(
                 TypeRange{}, a, b, init, m, k, n, c,
-                /*per_channel_bias=*/Value{}, /*a_transpose=*/aTrans,
+                perChannelBias.value_or(Value{}), /*a_transpose=*/aTrans,
                 /*b_transpose=*/bTrans, /*enable_HF32=*/UnitAttr{},
                 /*enable_I4=*/UnitAttr{});
             setUnitFlagAttrs(builder, op, unitFlagCtrl, unitFlagGroupId);
@@ -1987,7 +1997,8 @@ void init_tla_builder(py::module &&m) {
           py::arg("real_m"), py::arg("real_k"), py::arg("real_n"),
           py::arg("transpose_a") = false, py::arg("transpose_b") = false,
           py::arg("unit_flag_ctrl") = std::nullopt,
-          py::arg("unit_flag_group_id") = std::nullopt)
+          py::arg("unit_flag_group_id") = std::nullopt,
+          py::arg("per_channel_bias") = std::nullopt)
       .def(
           "create_hivm_mmadl0",
           [](TLABuilder &self, Value a, Value b, Value c,

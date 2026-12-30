@@ -87,3 +87,31 @@ def test_sinh_issue_3294():
     actual = y.cpu()
     torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-5, atol=0)
     assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@triton.jit
+def _sinh_select_kernel(x_ptr, y_ptr, out_ptr, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    offsets = i[:, None] * BLOCK + i[None, :]
+    x = tl.load(x_ptr + offsets)
+    y = tl.load(y_ptr + offsets)
+    a = tl.where(x >= y, y, x)
+    selected = tl.where(a > libdevice.sinh(a), y, x)
+    tl.store(out_ptr + offsets, libdevice.exp10(selected))
+
+
+@pytest.mark.skipif(arch_generation() != AscendArchGen.GEN5, reason="Requires the A5 libdevice bitcode")
+@pytest.mark.parametrize("mode", ["default", "simd", "simt_only"])
+def test_libdevice_sinh_issue_3859(mode):
+    # An error near zero can flip the predicate and change the input to exp10.
+    generator = torch.Generator().manual_seed(0)
+    n = 64
+    x = torch.rand((n, n), generator=generator, dtype=torch.float32) * 0.25 - 0.125
+    y = torch.rand((n, n), generator=generator, dtype=torch.float32) * 0.25 - 0.125
+    out = torch.empty_like(x, device="npu")
+    opts = {} if mode == "default" else {"compile_mode": mode}
+    _sinh_select_kernel[(1, )](x.npu(), y.npu(), out, BLOCK=n, **opts)
+    a = torch.where(x >= y, y, x)
+    selected = torch.where(a > torch.sinh(a), y, x)
+    expected = torch.pow(torch.tensor(10.0, dtype=torch.float32), selected)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0.01)

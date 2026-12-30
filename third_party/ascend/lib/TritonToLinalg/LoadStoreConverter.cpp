@@ -81,6 +81,7 @@ using namespace triton;
 const std::string MayImplicitTransposeWithLastAxisTAG =
     "MayImplicitTransposeWithLastAxis";
 static constexpr llvm::StringLiteral kAlreadySyncAttr = "already_sync";
+static constexpr llvm::StringLiteral kEvictionPolicyAttr = "eviction_policy";
 
 // During dialect conversion the adaptor may expose the converted memref
 // directly, while a failed rewrite later leaves a one-input, one-output UCC in
@@ -151,6 +152,26 @@ static bool samePaddingValue(Value left, Value right) {
   Attribute leftAttr, rightAttr;
   return matchPattern(left, m_Constant(&leftAttr)) &&
          matchPattern(right, m_Constant(&rightAttr)) && leftAttr == rightAttr;
+}
+
+static void propagateEvictionPolicyAttr(triton::LoadOp op, Value targetAlloc,
+                                        Location loc,
+                                        PatternRewriter &rewriter) {
+  if (!targetAlloc)
+    return;
+  llvm::StringRef policyStr;
+  switch (op.getEvict()) {
+  case triton::EvictionPolicy::EVICT_FIRST:
+    policyStr = "evict_first";
+    break;
+  case triton::EvictionPolicy::EVICT_LAST:
+    policyStr = "evict_last";
+    break;
+  case triton::EvictionPolicy::NORMAL:
+    return;
+  }
+  auto markOp = rewriter.create<annotation::MarkOp>(loc, targetAlloc);
+  markOp->setAttr(kEvictionPolicyAttr, rewriter.getStringAttr(policyStr));
 }
 
 namespace {
@@ -678,6 +699,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   // Deinterleaving must preserve the write that replaced the discrete loop's
   // insert_slice. Ordinary loads only need their tensor result.
   Value writebackDest = hasValidDiscreteLoop ? allocOp : Value{};
+  Value evictionTarget = hasValidDiscreteLoop ? allocOpTmp : allocOp;
   auto tensorType = RankedTensorType::get(memRefShape, memRefElementType);
   // boundary check
   auto boundaryCheck = op.getBoundaryCheck();
@@ -718,6 +740,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, dstSubview);
     propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                rewriter);
+    propagateEvictionPolicyAttr(op, evictionTarget, loc, rewriter);
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
@@ -749,6 +772,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       auto copyOp = rewriter.create<memref::CopyOp>(loc, ptr, allocOp);
       propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                  rewriter);
+      propagateEvictionPolicyAttr(op, evictionTarget, loc, rewriter);
       if (mayImplicitTransposeWithLastAxis &&
           allocOp.getDefiningOp<memref::AllocOp>()) {
         auto markOp = rewriter.create<annotation::MarkOp>(loc, allocOp);
@@ -832,6 +856,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
       propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                  rewriter);
+      propagateEvictionPolicyAttr(op, evictionTarget, loc, rewriter);
     }
 
     if (mayImplicitTransposeWithLastAxis &&

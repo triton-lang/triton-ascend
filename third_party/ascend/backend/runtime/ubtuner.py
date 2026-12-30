@@ -38,7 +38,6 @@ from itertools import product
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from triton import knobs
-from triton.runtime.autotuner import _autotune_scope
 from triton.runtime.jit import KernelInterface
 
 
@@ -467,7 +466,6 @@ class UBTuner(KernelInterface):
         key_args = {k: nargs[k] for k in self.key if k in nargs}
         return tuple(sorted(key_args.items()))
 
-    @_autotune_scope
     def run(self, *args: Any, **kwargs: Any):
         """Run UB tuning: first try without tuner, if UB overflow, tune and retry."""
         try:
@@ -629,7 +627,6 @@ class UBTuner(KernelInterface):
             _log_debug(f"Exception during try_compile: {e}")
             return (False, str(e))
 
-    @_autotune_scope
     def get_best_config(self, *args: Any, compile_opts=None, **kwargs: Any):
         """Get the best UB config for the given arguments."""
         _log_debug(f"kwargs {kwargs}")

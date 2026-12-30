@@ -19,11 +19,11 @@
 # THE SOFTWARE.
 """Explicit on-chip TLA memref allocation."""
 from triton.language.core import builtin, _unwrap_if_constexpr
-from .core import buffer, buffer_type, _normalize_space
+from .core import buffer, buffer_type, _normalize_space, _shape
 
 
 @builtin
-def alloc(shape, dtype, space=None, _semantic=None):
+def alloc(shape, dtype, space=None, *, buffering=1, _semantic=None):
     """Allocates an uninitialized, contiguous on-chip buffer.
 
     :param shape: Non-empty sequence of positive compile-time extents in
@@ -34,6 +34,9 @@ def alloc(shape, dtype, space=None, _semantic=None):
     :param space: Compile-time address space, for example ``tla.AddressSpace.L0C``
         or the legacy string ``"l0c"``. If omitted, allocates in UB.
     :type space: tla.AddressSpace, str or None
+    :param buffering: Number of physical slots packed along dimension zero.
+        For shape (M, N), the result has shape (buffering * M, N). Select
+        slots with subview. This does not emit a multi_buffer hint.
     :return: The allocated buffer. Initialize its contents before reading them.
     :rtype: tla.buffer
 
@@ -58,6 +61,12 @@ def alloc(shape, dtype, space=None, _semantic=None):
     Use ``tla.annotate_multi_buffer(buf, n)`` to request multi-buffering
     for the allocated buffer.
     """
+    buffering = _unwrap_if_constexpr(buffering)
+    if type(buffering) is not int or buffering < 1:
+        raise ValueError("buffering must be a positive compile-time integer")
+    if buffering > 1:
+        rows, *rest = _shape(shape)
+        shape = (rows * buffering, *rest)
     space = _unwrap_if_constexpr(space)
     space = _normalize_space(space if space is not None else "ub")
     if space == "gm":

@@ -173,7 +173,13 @@ class _PipelineSpec:
 def pipeline(num_iters, _semantic=None):
     """Schedule staged Vector and Cube tasks in a @tla.jit kernel entry loop.
 
-    Iteration starts at zero with a unit step. Tasks specify nondecreasing
+    Inside a Cube or Vector scope, use explicit physical slots. The default
+    auto-sync passes are disabled. Supply synchronization in the kernel or
+    select a compatible backend pass. Tasks use the same core. Stages may repeat
+    in any order and issue in source order. A scalar carried across iterations
+    has one writing task. Native preload must be enabled for this mode.
+
+    A top-level pipeline starts at zero with a unit step. Tasks specify nondecreasing
     stages. Stage s executes logical iteration n-s at tick n. The compiler
     manages synchronization and versions scratch allocated in the loop.
     Pass `npuir_extra_options=["--enable-tla-cv-pipelining=false"]` at

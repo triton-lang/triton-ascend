@@ -36,6 +36,7 @@ def normalize_extra_options(value):
 _INTRA = "disable-hivm-auto-inject-sync"
 _CROSS = "disable-auto-inject-block-sync"
 _PIPELINE_MODE = "tla.pipeline"
+_CORE_PIPELINE = 2
 _PRELOAD_LOOP = "hivm.cv_pipelined_loop"
 _PRELOAD_OPTION = "enable-tla-cv-pipelining"
 
@@ -52,7 +53,7 @@ def preload_override(argv):
     return _flag_override(_PRELOAD_OPTION, argv)
 
 
-def infer_sync_options(features, disable_block_sync, argv):
+def infer_sync_options(features, disable_block_sync, argv, *, core_pipeline=False):
     manual_intra = features.has_intra_core_sync
     intra = _flag_override(_INTRA, argv)
     cross = _flag_override(_CROSS, argv)
@@ -61,7 +62,11 @@ def infer_sync_options(features, disable_block_sync, argv):
     if cross is None:
         cross = disable_block_sync
 
-    if features.uses_pipeline:
+    if core_pipeline:
+        if features.has_multi_buffer:
+            raise ValueError("core-scoped pipelines require physical buffering")
+        manual_intra = True
+    elif features.uses_pipeline:
         if (manual_intra or features.has_cross_core_sync or features.has_unit_flag or features.has_multi_buffer or intra
                 or cross):
             raise ValueError("tla.pipeline owns synchronization and buffer rotation; remove handwritten "

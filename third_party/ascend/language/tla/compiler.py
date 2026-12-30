@@ -32,7 +32,7 @@ from collections import namedtuple
 from triton.language import constexpr, str_to_ty
 from triton.compiler.code_generator import ASTFunction, get_jit_fn_file_line
 
-from ._options import _PIPELINE_MODE, _PRELOAD_OPTION, infer_sync_options, preload_override
+from ._options import _CORE_PIPELINE, _PIPELINE_MODE, _PRELOAD_OPTION, infer_sync_options, preload_override
 from .code_generator import TLACodeGenerator
 
 
@@ -52,7 +52,8 @@ def lower_for_backend(module, options):
     if preload is not None and not options.compile_on_register_based:
         raise ValueError("tla.pipeline requires a register-based Ascend target")
     extra = options.npuir_extra_options
-    inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
+    core_pipeline = module.get_int_attr(_PIPELINE_MODE) == _CORE_PIPELINE
+    inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra, core_pipeline=core_pipeline)
     lower_ttir(module, module.context)
     if preload and preload_override(extra) is None:
         inferred += (f"--{_PRELOAD_OPTION}=true", )

@@ -39,6 +39,85 @@ double interpolateAtomicBody(const std::map<int64_t, double> &curve,
 bool accumulateAtomicWorkload(StageResourceCycles &resources,
                               const AtomicWorkload &atomic,
                               const StageModeProfile &profile, StageMode mode) {
+  if (atomic.addressDependsOnLoadedIndex &&
+      atomic.provenContiguousRunWidth > 1.0) {
+    const double elements = atomic.logicalElements * atomic.activeElementRatio;
+    const double runWidth = std::max(1.0, atomic.provenContiguousRunWidth);
+    const double rows = std::max(1.0, elements / runWidth);
+    const double elemBytes =
+        (atomic.dataType == "i64" || atomic.dataType == "f64")
+            ? 8.0
+            : ((atomic.dataType == "f16" || atomic.dataType == "bf16" ||
+                atomic.dataType == "i16")
+                   ? 2.0
+                   : 4.0);
+    const double rowBytes = runWidth * elemBytes;
+    const bool isF16Family =
+        atomic.dataType == "f16" || atomic.dataType == "bf16";
+    const bool isSwBitwise = atomic.kind == "and" || atomic.kind == "or" ||
+                             atomic.kind == "xor";
+    const bool isSwCasXchg = atomic.kind == "cas" || atomic.kind == "exch" ||
+                             atomic.kind == "xchg" || atomic.dataType == "i64";
+    const bool isSimdSwLock =
+        isSwBitwise || isSwCasXchg ||
+        (mode == StageMode::SIMD &&
+         (atomic.kind == "umax" || atomic.kind == "umin"));
+    const double instances = atomic.logicalOperationInstances > 0.0
+                                 ? atomic.logicalOperationInstances
+                                 : 1.0;
+    const double alpha =
+        atomic.physicalProgramCount > 0
+            ? std::clamp(
+                  static_cast<double>(atomic.physicalProgramCount - 1) / 55.0,
+                  0.0, 1.0)
+            : 1.0;
+
+    double body56 = 0.0;
+    double body1 = 0.0;
+    if (mode == StageMode::SIMD) {
+      if (isSimdSwLock) {
+        body56 = 750000.0 * rows;
+        body1 = 460.0 * instances + 163.0 * rows;
+      } else if (rowBytes < 32.0) {
+        body56 = 135.0 * elements;
+        body1 = 75.0 * elements;
+      } else {
+        body56 = 260.0 * instances + 128.0 * rows + 0.16 * elements;
+        body1 = 420.0 * instances + 70.0 * rows + 0.10 * elements;
+      }
+    } else {
+      if (isF16Family) {
+        const double rate = rowBytes < 128.0 ? 51.0 : 100.0;
+        body56 = rate * elements;
+        body1 = 0.5 * body56;
+      } else if (isSwBitwise) {
+        const double rate =
+            rowBytes <= 32.0 ? 32.0 : (rowBytes < 128.0 ? 41.0 : 74.0);
+        body56 = 1200.0 * instances + rate * elements;
+        body1 = 200.0 * instances + 0.5 * rate * elements;
+      } else if (isSwCasXchg) {
+        const double wideRate = atomic.dataType == "i64" ? 42.0 : 45.5;
+        const double rate = rowBytes < 128.0 ? 26.0 : wideRate;
+        const double startup = rowBytes < 128.0 ? 2300.0 : 1200.0;
+        body56 = startup * instances + rate * elements;
+        body1 = 200.0 * instances + 0.5 * rate * elements;
+      } else {
+        const double spillKnee =
+            elements > 4096.0 ? 1.30 * (elements - 4096.0) : 0.0;
+        body56 =
+            900.0 * instances + 5.0 * rows + 0.32 * elements + spillKnee;
+        body1 = 0.0;
+      }
+    }
+
+    const double effectiveBody = body1 + alpha * (body56 - body1);
+    const double resultDelta = atomic.resultUsed ? 470.0 * instances : 0.0;
+    resources.atomic += effectiveBody + resultDelta;
+    resources.singlePhysicalProgramAtomic += body1 + resultDelta;
+    resources.hasSinglePhysicalProgramAtomicRate = true;
+    return true;
+  }
+
   const llvm::StringRef addressClass =
       atomic.addressDependsOnLoadedIndex
           ? "loaded_index"

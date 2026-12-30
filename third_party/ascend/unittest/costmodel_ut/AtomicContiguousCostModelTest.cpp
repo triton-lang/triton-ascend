@@ -99,5 +99,51 @@ TEST(AtomicContiguousCostModelTest, AppliesCrossProgramSerializationAndResultUse
   EXPECT_NEAR(u1.atomic - u0.atomic, 1024.0 / 0.03194, 1e-6);
 }
 
+TEST(AtomicContiguousCostModelTest,
+     ModelsSegmentedSemiStructuredDualRouteAnd128BLockSplit) {
+  StageModeProfile profile;
+  auto makeSemi = [](const char *kind, const char *dtype, double elems,
+                     double runWidth, int64_t programs = 56) {
+    AtomicWorkload w = makeContiguousAtomic(kind, dtype, elems, programs);
+    w.addressDependsOnLoadedIndex = true;
+    w.provenContiguousRunWidth = runWidth;
+    return w;
+  };
+
+  // 1. Hardware RMW f32 add: P=1..56 scaling & <32B SIMD scalar cliff.
+  StageResourceCycles simdP1, simdP56, simdSmallRow;
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      simdP1, makeSemi("fadd", "f32", 1024.0, 64.0, 1), profile,
+      StageMode::SIMD));
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      simdP56, makeSemi("fadd", "f32", 1024.0, 64.0, 56), profile,
+      StageMode::SIMD));
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      simdSmallRow, makeSemi("fadd", "f32", 64.0, 4.0, 56), profile,
+      StageMode::SIMD));
+  EXPECT_LT(simdP1.atomic, simdP56.atomic);
+  EXPECT_GT(simdSmallRow.atomic, simdP56.atomic * 2.5);
+
+  // 2. f16 semi-structured >=128B row width stays fast on SIMD MTE3 (>20x vs SIMT).
+  StageResourceCycles f16Simd, f16Simt;
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      f16Simd, makeSemi("fadd", "f16", 2048.0, 128.0, 56), profile,
+      StageMode::SIMD));
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      f16Simt, makeSemi("fadd", "f16", 2048.0, 128.0, 56), profile,
+      StageMode::SIMT));
+  EXPECT_LT(f16Simd.atomic * 20.0, f16Simt.atomic);
+
+  // 3. Software-lock 128B cache-line contention split (<128B vs >=128B at equal E=512).
+  StageResourceCycles andShort, andWide;
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      andShort, makeSemi("and", "i32", 512.0, 16.0, 56), profile,
+      StageMode::SIMT));
+  ASSERT_TRUE(accumulateAtomicWorkload(
+      andWide, makeSemi("and", "i32", 512.0, 32.0, 56), profile,
+      StageMode::SIMT));
+  EXPECT_LT(andShort.atomic * 1.5, andWide.atomic);
+}
+
 } // namespace
 } // namespace mlir::ascend

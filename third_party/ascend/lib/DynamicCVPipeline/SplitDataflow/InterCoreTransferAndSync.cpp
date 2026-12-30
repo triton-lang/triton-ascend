@@ -1195,7 +1195,7 @@ Operation *InterCoreTransferAndSyncPass::insertCubeToVectorTransfer(
       cubeAllocOp->getResult(0), // dst
       mlir::ValueRange{}, dmaModeAttr, nullptr, nullptr, quantModeAttr, nullptr,
       nullptr, nullptr, folded ? folded->quantScale : Value{},
-      mlir::ArrayAttr{}, nullptr);
+      mlir::ArrayAttr{}, nullptr, nullptr);
   attachTransferTags(fixpipeOp, cubeBlockId, CVPipeline::kCoreTypeCube,
                      transferIndex);
   attachCrossCoreDeps(fixpipeOp, transferIndex, CVPipeline::crossCoreProducerId,
@@ -2267,7 +2267,7 @@ LogicalResult InterCoreTransferAndSyncPass::handleCubeToCube(
       loc, mlir::TypeRange{}, fixpipeSrcValue, allocOp->getResult(0),
       mlir::ValueRange{}, dmaModeAttr, nullptr, nullptr, quantModeAttr, nullptr,
       builder.getBoolAttr(channelSplit), nullptr, nullptr, mlir::ArrayAttr{},
-      nullptr);
+      nullptr, nullptr);
   attachCommonTags(fixpipeOp, prodBlockId, CVPipeline::kCoreTypeCube);
   // Tag C2C fixpipe as kIntraDeps producer when it is a cross-block C2C.
   if (!isIntraC2C) {

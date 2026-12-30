@@ -1644,7 +1644,7 @@
   def matmul_kernel(a_ptr, b_ptr, bias_ptr, c_ptr, ...):
       # load once outside the loop
       bias = tl.load(bias_ptr + offsets)
-      bias = tl.broadcast_to(bias[None, :])  # explicitly broadcast to the matrix dimensions
+      bias = tl.broadcast_to(bias[None, :],(BLOCK_M,BLOCK_N))  # explicitly broadcast to the matrix dimensions
       for k in range(0, K, BLOCK_K):
           a = tl.load(a_ptr + ...)
           b = tl.load(b_ptr + ...)

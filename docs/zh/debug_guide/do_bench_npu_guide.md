@@ -22,9 +22,15 @@ from triton.backends.ascend.testing import do_bench_npu
 
 @triton.jit
 def copy_kernel(x_ptr, out_ptr, n, BLOCK_SIZE: tl.constexpr):
+    # 每个program负责复制 BLOCK_SIZE 个元素；
+    # 偏移 = 当前program编号 * BLOCK_SIZE + 块内连续偏移(0 ~ BLOCK_SIZE-1)
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    # 掩码：当总元素数 n 不能被 BLOCK_SIZE 整除时，块末尾的偏移会越界，
+    # 通过掩码避免访问越界内存
     mask = offsets < n
+    # 从输入张量加载数据，掩码外的位置以 0.0 填充
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    # 将加载的数据按相同掩码写回输出张量，完成本块的复制
     tl.store(out_ptr + offsets, x, mask=mask)
 
 

@@ -91,7 +91,7 @@ def test_vector_add(n, dtype):
 
     triton_cal = triton_func(x, y)
 
-    # 4. Compare the results using compare_precision from section 2.
+    # 4. Compare the results using compare_precision from section 1.
     compare_precision(triton_cal.cpu(), torch_ref)
 
 # 5. Run the test.

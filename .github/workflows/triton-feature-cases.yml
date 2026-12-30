@@ -1,0 +1,198 @@
+name: TritonAutomation feature tests on Ascend
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/triton-feature-cases.yml'
+      - 'scripts/ci/fetch_triton_feature_cases.sh'
+      - 'scripts/ci/run_triton_feature_cases.py'
+  workflow_dispatch:
+    inputs:
+      cases_ref:
+        description: TritonAutomation branch, tag, or commit to test
+        type: string
+        required: true
+        default: main
+      suites:
+        description: Space-separated pytest suite directories under testcase/tritonfeaturecases
+        type: string
+        required: true
+        default: triton_community_cases
+
+permissions:
+  contents: read
+
+jobs:
+  feature-tests:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.repository == 'triton-lang/triton-ascend' &&
+       github.event.pull_request.head.repo.full_name == 'xuedinge233/triton-ascend' &&
+       github.head_ref == 'ci/nightly-test-pipeline')
+    runs-on: [linux-aarch64-a3-800i-4, cn12-001]
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.2.2-a3-ubuntu22.04-py3.11-clang20-v1
+    timeout-minutes: 300
+    env:
+      PYTHON: python3.11
+      PIP_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi
+      PROTON_SKIP_PC_SAMPLING_TEST: 1
+      SUITES: ${{ inputs.suites || 'triton_community_cases' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Add git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Fetch TritonAutomation suites
+        id: cases
+        shell: bash
+        env:
+          CASES_REF: ${{ inputs.cases_ref || 'main' }}
+          TRITON_AUTOMATION_TOKEN: ${{ secrets.TRITON_AUTOMATION_TOKEN }}
+        run: bash scripts/ci/fetch_triton_feature_cases.sh
+
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+            ~/.triton/nvidia
+            ~/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-a3-py3.11-triton-${{ hashFiles('cmake/llvm-info.json', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/patch/llvm_patch_*.patch') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-a3-py3.11-triton-
+
+      - name: Download and install Bisheng compiler
+        shell: bash
+        run: |
+          if [ ! -f cmake/bisheng-version.txt ]; then
+            echo "cmake/bisheng-version.txt not found, skipping"
+            exit 0
+          fi
+
+          # The ascendnpu-ir package is arch-specific: aarch64 (a3) and
+          # x86_64 (a5) each have their own; select by the container's arch.
+          ARCH=$(uname -m)
+          OBS_BASE="https://triton-ascend-artifacts.obs.cn-southwest-2.myhuaweicloud.com"
+          BISHENG_FILENAME=$(sed -n "s/^${ARCH}: //p" cmake/bisheng-version.txt | xargs)
+          BISHENG_SHA256=$(sed -n "s/^${ARCH}_sha256: //p" cmake/bisheng-version.txt | xargs)
+
+          if [ -z "${BISHENG_FILENAME}" ]; then
+            echo "Error: cmake/bisheng-version.txt has no entry for arch ${ARCH}." >&2
+            exit 1
+          fi
+
+          echo "Downloading: ${BISHENG_FILENAME} (arch=${ARCH})"
+          # Retry with resume: this download has been killed mid-flight
+          # (exit 137, k8s memory limit / node OOM) and can drop on flaky
+          # networks; -C - resumes from where the previous attempt stopped.
+          curl -fL --connect-timeout 30 --retry 5 --retry-all-errors \
+            --retry-delay 10 -C - \
+            "${OBS_BASE}/cann/${BISHENG_FILENAME}" -o bisheng.pkg
+
+          if [ -n "${BISHENG_SHA256}" ]; then
+            echo "Verifying SHA256 checksum..."
+            echo "${BISHENG_SHA256}  bisheng.pkg" | sha256sum -c -
+          else
+            echo "Warning: No SHA256 checksum provided, skipping verification"
+          fi
+
+          # Two package formats are supported, selected by file extension:
+          #   *.run    official self-extracting installer
+          #   *.tar.gz plain payload tarball with bin/, lib/, ... at the
+          #            archive root (e.g. extracted from a wheel's bundled
+          #            payload and published by upload-wheels.yml)
+          case "${BISHENG_FILENAME}" in
+            *.run)
+              chmod +x bisheng.pkg
+              ./bisheng.pkg --quiet --install --install-path=/usr/local/bisheng
+              ;;
+            *.tar.gz)
+              mkdir -p /usr/local/bisheng/tools/bishengir
+              tar xzf bisheng.pkg -C /usr/local/bisheng/tools/bishengir
+              # Only chmod when bin/ exists; a payload without it is caught
+              # with a clear message by the guard below.
+              if [ -d /usr/local/bisheng/tools/bishengir/bin ]; then
+                chmod -R a+x /usr/local/bisheng/tools/bishengir/bin
+              fi
+              ;;
+            *)
+              echo "Error: unsupported Bisheng package format: ${BISHENG_FILENAME} (expected .run or .tar.gz)" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ ! -x /usr/local/bisheng/tools/bishengir/bin/bishengir-compile ]; then
+            echo "Error: bishengir-compile not found under /usr/local/bisheng/tools/bishengir/bin after install" >&2
+            exit 1
+          fi
+          echo "/usr/local/bisheng/tools/bishengir/bin" >> $GITHUB_PATH
+
+      - name: Build and install triton-ascend
+        shell: bash
+        env:
+          TRITON_BUILD_WITH_CCACHE: "true"
+          TRITON_BUILD_WITH_CLANG_LLD: "TRUE"
+          TRITON_DISABLE_LINE_INFO: 1
+          CCACHE_COMPRESS: "true"
+          TRITON_BUILD_WITH_O1: true
+          TRITON_BUILD_TD: OFF
+          TRITON_BUILD_PROTON: ON
+          TRITON_WHEEL_NAME: triton-ascend
+          TRITON_APPEND_CMAKE_ARGS: "-DTRITON_BUILD_UT=ON"
+        run: |
+          nproc
+          source /usr/local/Ascend/cann/set_env.sh
+          export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
+          npu-smi info
+          if [ -n "${ASCEND_TOOLKIT_HOME}" ] && [ -f "${ASCEND_TOOLKIT_HOME}/cann/version.info" ]; then
+            cat "${ASCEND_TOOLKIT_HOME}/cann/version.info"
+          fi
+
+          ccache --zero-stats
+          NUM_PROCS=$(( $(nproc) / 3 ))
+          if [ "$NUM_PROCS" -lt 1 ]; then NUM_PROCS=1; fi
+          if [ -f setup_ascend.py ]; then
+            SETUP_DIR="./"
+            SETUP_PY="setup_ascend.py"
+          elif [ -f setup.py ]; then
+            SETUP_DIR="./"
+            SETUP_PY="setup.py"
+          elif [ -f python/setup.py ]; then
+            SETUP_DIR="python"
+            SETUP_PY="setup.py"
+          else
+            echo "ERROR: setup.py or setup_ascend.py not found" >&2
+            exit 1
+          fi
+          cd "$SETUP_DIR"
+          MAX_JOBS="$NUM_PROCS" \
+          ${PYTHON} ${SETUP_PY} bdist_wheel
+          ${PYTHON} -m pip install dist/*.whl
+
+      - name: CCache stats
+        run: ccache --print-stats
+
+      - name: Run TritonAutomation suites on NPU
+        shell: bash
+        env:
+          CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
+          "$PYTHON" -m pip install pytest pytest-xdist scipy
+          cd "$CASES_CHECKOUT/testcase/tritonfeaturecases"
+          "$PYTHON" "$GITHUB_WORKSPACE/scripts/ci/run_triton_feature_cases.py"
+
+      - name: Remove private checkout
+        if: always() && steps.cases.outputs.checkout != ''
+        shell: bash
+        env:
+          CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
+        run: rm -rf -- "$CASES_CHECKOUT"

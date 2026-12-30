@@ -31,6 +31,72 @@ def _is_a5_target(_semantic) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
 
 
+def _is_a5_simd_target(_semantic) -> bool:
+    options = _semantic.builder.options
+    return _is_a5_target(_semantic) and options.compile_mode != "simt_only"
+
+
+def _ll2float_fp32_a5_simd(x, mode: str, _semantic):
+    # Convert signed int64 to IEEE 754 FP32 with exact rounding to avoid 64-bit SIMD extern lane corruption.
+    z64 = _semantic.cast(_semantic.to_tensor(0), core.int64)
+    one64 = _semantic.cast(_semantic.to_tensor(1), core.int64)
+    c63_64 = _semantic.cast(_semantic.to_tensor(63), core.int64)
+    min64 = _semantic.shl(one64, c63_64)
+
+    z32 = _semantic.cast(_semantic.to_tensor(0), core.int32)
+    one32 = _semantic.cast(_semantic.to_tensor(1), core.int32)
+    c23 = _semantic.cast(_semantic.to_tensor(23), core.int32)
+    c126 = _semantic.cast(_semantic.to_tensor(126), core.int32)
+    sign_mask = _semantic.cast(_semantic.to_tensor(-2147483648), core.int32)
+    min64_fp32_bits = _semantic.cast(_semantic.to_tensor(-553648128), core.int32)
+
+    is_zero = _semantic.equal(x, z64)
+    is_min64 = _semantic.equal(x, min64)
+    neg = _semantic.less_than(x, z64)
+    safe_x = _semantic.where(_semantic.or_(is_zero, is_min64), one64, x)
+    u = _semantic.where(neg, _semantic.sub(z64, safe_x, True), safe_x)
+
+    msb = z32
+    v = u
+    for shift in (32, 16, 8, 4, 2, 1):
+        s64 = _semantic.cast(_semantic.to_tensor(shift), core.int64)
+        s32 = _semantic.cast(_semantic.to_tensor(shift), core.int32)
+        hi = _semantic.lshr(v, s64)
+        take = _semantic.greater_than(hi, z64)
+        v = _semantic.where(take, hi, v)
+        msb = _semantic.where(take, _semantic.add(msb, s32, True), msb)
+
+    small = _semantic.less_equal(msb, c23)
+    lshift = _semantic.cast(_semantic.where(small, _semantic.sub(c23, msb, True), z32), core.int64)
+    sig_small = _semantic.cast(_semantic.shl(u, lshift), core.int32)
+
+    k32 = _semantic.where(small, one32, _semantic.sub(msb, c23, True))
+    k64 = _semantic.cast(k32, core.int64)
+    sig_large = _semantic.cast(_semantic.lshr(u, k64), core.int32)
+    rem_mask = _semantic.sub(_semantic.shl(one64, k64), one64, True)
+    rem = _semantic.where(small, z64, _semantic.and_(u, rem_mask))
+    half = _semantic.shl(one64, _semantic.sub(k64, one64, True))
+    sig = _semantic.where(small, sig_small, sig_large)
+
+    if mode == "rz":
+        inc = z32
+    elif mode == "ru":
+        inc = _semantic.where(_semantic.and_(_semantic.not_(neg), _semantic.greater_than(rem, z64)), one32, z32)
+    elif mode == "rd":
+        inc = _semantic.where(_semantic.and_(neg, _semantic.greater_than(rem, z64)), one32, z32)
+    else:
+        gt_half = _semantic.greater_than(rem, half)
+        odd_sig = _semantic.not_equal(_semantic.and_(sig, one32), z32)
+        inc = _semantic.where(_semantic.or_(gt_half, _semantic.and_(_semantic.equal(rem, half), odd_sig)), one32, z32)
+
+    exp_m1 = _semantic.add(msb, c126, True)
+    raw = _semantic.add(_semantic.add(_semantic.shl(exp_m1, c23), sig, True), inc, True)
+    bits = _semantic.or_(_semantic.where(neg, sign_mask, z32), raw)
+    bits = _semantic.where(is_min64, min64_fp32_bits, bits)
+    bits = _semantic.where(is_zero, z32, bits)
+    return _semantic.bitcast(bits, core.float32)
+
+
 def _is_a3_target(_semantic) -> bool:
     # A2 and A3 share the memory-vector libdevice ABI.
     arch = _semantic.builder.options.arch
@@ -2105,6 +2171,9 @@ def ll2float_rn(arg0, _semantic=None):
     :return: The converted floating-point number.
     :rtype: ``float32``
     """
+    arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("int64"):
+        return _ll2float_fp32_a5_simd(arg0, "rn", _semantic)
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.ll2float_rn for simd is unsupported for now.")
         core.static_assert(False)
@@ -2123,6 +2192,9 @@ def ll2float_rz(arg0, _semantic=None):
     :return: The converted floating-point number.
     :rtype: ``float32``
     """
+    arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("int64"):
+        return _ll2float_fp32_a5_simd(arg0, "rz", _semantic)
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.ll2float_rz for simd is unsupported for now.")
         core.static_assert(False)
@@ -2141,6 +2213,9 @@ def ll2float_rd(arg0, _semantic=None):
     :return: The converted floating-point number.
     :rtype: ``float32``
     """
+    arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("int64"):
+        return _ll2float_fp32_a5_simd(arg0, "rd", _semantic)
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.ll2float_rd for simd is unsupported for now.")
         core.static_assert(False)
@@ -2159,6 +2234,9 @@ def ll2float_ru(arg0, _semantic=None):
     :return: The converted floating-point number.
     :rtype: ``float32``
     """
+    arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("int64"):
+        return _ll2float_fp32_a5_simd(arg0, "ru", _semantic)
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.ll2float_ru for simd is unsupported for now.")
         core.static_assert(False)

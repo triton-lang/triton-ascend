@@ -22,6 +22,8 @@ import pytest
 
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
+from triton.language.extra.cann import libdevice
 import test_common
 
 import torch
@@ -97,3 +99,20 @@ def test_elementwsie_common(dtype, sigtype, N, NUMEL):
     print(out)
 
     test_common.validate_cmp(sigtype, out, ans)
+
+
+@triton.jit
+def _cos_kernel(x_ptr, out_ptr, N: tl.constexpr):
+    i = tl.arange(0, N)
+    tl.store(out_ptr + i, libdevice.cos(tl.load(x_ptr + i)))
+
+
+@pytest.mark.skipif(arch_generation() != AscendArchGen.GEN5, reason="Requires the A5 libdevice bitcode")
+@pytest.mark.parametrize("mode", ["default", "simd", "simt_only"])
+def test_libdevice_cos_issue_3848(mode):
+    # Large finite FP32 arguments must be reduced before polynomial evaluation.
+    x = torch.tensor([1e10, -1e10, 1e8], dtype=torch.float32)
+    out = torch.empty_like(x, device="npu")
+    opts = {} if mode == "default" else {"compile_mode": mode}
+    _cos_kernel[(1, )](x.npu(), out, N=x.numel(), **opts)
+    torch.testing.assert_close(out.cpu(), torch.cos(x), rtol=1e-5, atol=0)

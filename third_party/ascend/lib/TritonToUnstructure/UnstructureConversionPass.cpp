@@ -979,6 +979,10 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if (continuousSize % 32 != 0) {
     std::fill(structuredAxes.begin(),
               structuredAxes.begin() + innerStructuredBegin, false);
+    // The retained segment contains no axis with extent greater than one, so
+    // a partially structured access would still hold a single element.
+    if (innerStructuredBegin > 0 && continuousSize == sizeInByte)
+      llvm::fill(structuredAxes, false);
   }
 
   LLVM_DEBUG({

@@ -128,6 +128,35 @@ module {
 
 // -----
 
+// [U,1]-like: the only trailing structured axis has extent 1, so the access
+// falls back to full scalarization instead of a one-element tensor access.
+module {
+  tt.func public @outer_unstructured_unit_inner(%tab: !tt.ptr<i32>, %src: !tt.ptr<i32>, %dst: !tt.ptr<i32>) attributes {noinline = false} {
+    %r4 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+    %tab_ptrs = tt.splat %tab : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
+    %tab_p = tt.addptr %tab_ptrs, %r4 : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
+    %idx = tt.load %tab_p : tensor<4x!tt.ptr<i32>>
+    %idx_e = tt.expand_dims %idx {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
+    %src_ptrs = tt.splat %src : !tt.ptr<i32> -> tensor<4x1x!tt.ptr<i32>>
+    %src_p = tt.addptr %src_ptrs, %idx_e : tensor<4x1x!tt.ptr<i32>>, tensor<4x1xi32>
+    %val = tt.load %src_p : tensor<4x1x!tt.ptr<i32>>
+    %dst_ptrs = tt.splat %dst : !tt.ptr<i32> -> tensor<4x1x!tt.ptr<i32>>
+    %dst_p = tt.addptr %dst_ptrs, %idx_e : tensor<4x1x!tt.ptr<i32>>, tensor<4x1xi32>
+    tt.store %dst_p, %val : tensor<4x1x!tt.ptr<i32>>
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func public @outer_unstructured_unit_inner
+// CHECK: scf.for
+// CHECK-NOT: scf.for
+// CHECK: tensor.extract {{.*}} : tensor<4x1xi64>
+// CHECK: tt.load {{.*}} {DiscreteMemAccess} : !tt.ptr<i32>
+// CHECK: scf.for
+// CHECK: tt.store {{.*}} {DiscreteMemAccess} : !tt.ptr<i32>
+
+// -----
+
 // All axes structured: continuousSize is 24 bytes, but there is no outer
 // unstructured boundary, so no axis is cleared.
 module {

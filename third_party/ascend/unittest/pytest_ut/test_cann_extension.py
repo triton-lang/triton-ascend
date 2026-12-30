@@ -234,6 +234,35 @@ def test_conv1d_padding_real_ttir(kernel_size, padding, padding_attr):
     assert "-> tensor<4x8xf16>" in convolution
 
 
+@triton.jit
+def conv2d_same_kernel(X, W, Y, KH: tl.constexpr, KW: tl.constexpr):
+    c = tl.arange(0, 4)
+    h = tl.arange(0, 8)
+    w = tl.arange(0, 8)
+    x = tl.load(X + c[:, None, None] * 64 + h[None, :, None] * 8 + w[None, None, :])
+
+    co = tl.arange(0, 8)
+    kh = tl.arange(0, KH)
+    kw = tl.arange(0, KW)
+    offset = (co[:, None, None, None] * 4 + c[None, :, None, None]) * KH * KW
+    weight = tl.load(W + offset + kh[None, None, :, None] * KW + kw[None, None, None, :])
+
+    y = al.conv2d(x, weight, stride=(1, 1), padding="same")
+    tl.store(Y + co[:, None, None] * 64 + h[None, :, None] * 8 + w[None, None, :], y)
+
+
+@pytest.mark.parametrize("kh, kw", [(3, 3), (2, 3), (3, 2)])
+def test_conv2d_same_padding(kh, kw):
+    generator = torch.Generator().manual_seed(3906)
+    # Use values representable in both FP32 and HF32 to isolate padding from input rounding.
+    x = torch.randint(-8, 9, (4, 8, 8), dtype=torch.float32, generator=generator) / 8
+    weight = torch.randint(-8, 9, (8, 4, kh, kw), dtype=torch.float32, generator=generator) / 8
+    expected = torch.nn.functional.conv2d(x, weight, padding="same")
+    actual = torch.empty_like(expected, device="npu")
+    conv2d_same_kernel[(1, )](x.npu(), weight.npu(), actual, kh, kw)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+
+
 # Test cases for core.py
 @triton.jit
 def kernel_core_functions(M: tl.constexpr, N: tl.constexpr):

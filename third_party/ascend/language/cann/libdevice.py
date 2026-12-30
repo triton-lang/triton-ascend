@@ -2753,13 +2753,15 @@ def hypot(arg0, arg1, _semantic=None):
         arg0 = _semantic.cast(arg0, core.float32)
         arg1 = _semantic.cast(arg1, core.float32)
     if half and dtype == core.bfloat16:
-        # BF16 spans the FP32 exponent range. Scale extreme values by exact powers
-        # of two so that squaring the larger magnitude stays in the normal range.
-        magnitude = _semantic.maximum(math.abs(arg0, _semantic=_semantic), math.abs(arg1, _semantic=_semantic),
-                                      core.PropagateNan.NONE)
-        large = _semantic.greater_than(magnitude, 2.0**63)
-        small = _semantic.less_than(magnitude, 2.0**-63)
-        scale = _semantic.where(large, 2.0**-72, _semantic.where(small, 2.0**72, 1.0))
+        # The top two FP32 exponent bits select a common shift of +96, +32,
+        # -32 or -96. For finite inputs the larger nonzero magnitude then lies
+        # in [2**-37, 2**33), so its square stays normal even for BF16 subnormals.
+        exponent_mask = 0xC0 << 23
+        x_exp = _semantic.and_(_semantic.bitcast(arg0, core.int32), exponent_mask)
+        y_exp = _semantic.and_(_semantic.bitcast(arg1, core.int32), exponent_mask)
+        group = _semantic.maximum(x_exp, y_exp, core.PropagateNan.NONE)
+        scale_bits = _semantic.sub((127 + 96) << 23, group, True)
+        scale = _semantic.bitcast(scale_bits, core.float32)
         arg0 = _semantic.mul(arg0, scale, True)
         arg1 = _semantic.mul(arg1, scale, True)
     x2 = _semantic.mul(arg0, arg0, True)
@@ -2767,7 +2769,10 @@ def hypot(arg0, arg1, _semantic=None):
     sum_res = _semantic.add(x2, y2, True)
     result = core.tensor(_semantic.builder.create_sqrt(sum_res.handle), sum_res.type)
     if half and dtype == core.bfloat16:
-        result = _semantic.truediv(result, scale)
+        # Negate the shift around the FP32 exponent bias of 127. Multiplication
+        # by the exact inverse preserves subnormal results that division loses on A5.
+        inv_scale_bits = _semantic.add((127 - 96) << 23, group, True)
+        result = _semantic.mul(result, _semantic.bitcast(inv_scale_bits, core.float32), True)
     return _semantic.cast(result, dtype) if half else result
 
 

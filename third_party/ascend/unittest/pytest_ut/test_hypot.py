@@ -71,3 +71,14 @@ def test_hypot_extreme_inputs(dtype, large):
     actual = torch.empty_like(x, device="npu")
     triton_hypot[1, 1, 1](x.npu(), y.npu(), actual, x.numel(), x.numel())
     torch.testing.assert_close(actual.cpu(), expected, rtol=torch.finfo(dtype).eps, atol=0)
+
+
+def test_hypot_bf16_subnormal_inputs():
+    # In units of 2**-133, hypot(1, 0) stays subnormal and hypot(90, 91)
+    # rounds to 128, the smallest normal BF16 value.
+    x = torch.tensor([0x0001, 0x005A], dtype=torch.int16).view(torch.bfloat16)
+    y = torch.tensor([0x0000, 0x005B], dtype=torch.int16).view(torch.bfloat16)
+    actual = torch.empty_like(x, device="npu")
+    triton_hypot[1, 1, 1](x.npu(), y.npu(), actual, x.numel(), x.numel())
+    expected_bits = torch.tensor([0x0001, 0x0080], dtype=torch.int16)
+    torch.testing.assert_close(actual.cpu().view(torch.int16), expected_bits, rtol=0, atol=0)

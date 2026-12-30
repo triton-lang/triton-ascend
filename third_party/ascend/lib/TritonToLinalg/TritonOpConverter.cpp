@@ -35,6 +35,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -1672,12 +1673,25 @@ bool ScanConverter::isReductionOpSupported(Operation *reductionOp) const {
           reductionOp)) {
     return true;
   }
-  if (compileOn91095Flag &&
-      isa<arith::MaximumFOp, arith::MaxNumFOp, arith::MinimumFOp,
-          arith::MinNumFOp, arith::MaxSIOp, arith::MinSIOp>(reductionOp)) {
-    return true;
+  if (!compileOn91095Flag)
+    return false;
+
+  if (isa<arith::MaxUIOp, arith::MinUIOp>(reductionOp)) {
+    // Bool min/max uses unsigned ordering. Only a direct combine of the two
+    // scan arguments can be replaced by the single-input cumulative op.
+    Block *body = reductionOp->getBlock();
+    if (!reductionOp->getResult(0).getType().isInteger(1) ||
+        body->getNumArguments() != 2 ||
+        !llvm::hasSingleElement(body->without_terminator()))
+      return false;
+    Value lhs = reductionOp->getOperand(0);
+    Value rhs = reductionOp->getOperand(1);
+    Value a = body->getArgument(0);
+    Value b = body->getArgument(1);
+    return (lhs == a && rhs == b) || (lhs == b && rhs == a);
   }
-  return false;
+  return isa<arith::MaximumFOp, arith::MaxNumFOp, arith::MinimumFOp,
+             arith::MinNumFOp, arith::MaxSIOp, arith::MinSIOp>(reductionOp);
 }
 
 LogicalResult
@@ -1699,11 +1713,13 @@ ScanConverter::convertToTargetOp(triton::ScanOp op,
       funcName = "triton_cumsum";
     } else if (isa<arith::MulFOp, arith::MulIOp>(rop)) {
       funcName = "triton_cumprod";
-    } else if (isa<arith::MaximumFOp, arith::MaxNumFOp, arith::MaxSIOp>(rop)) {
+    } else if (isa<arith::MaximumFOp, arith::MaxNumFOp, arith::MaxSIOp,
+                   arith::MaxUIOp>(rop)) {
       funcName = "triton_cummax";
       propagateNan = isa<arith::MaximumFOp>(rop);
       isMinMax = true;
-    } else if (isa<arith::MinimumFOp, arith::MinNumFOp, arith::MinSIOp>(rop)) {
+    } else if (isa<arith::MinimumFOp, arith::MinNumFOp, arith::MinSIOp,
+                   arith::MinUIOp>(rop)) {
       funcName = "triton_cummin";
       propagateNan = isa<arith::MinimumFOp>(rop);
       isMinMax = true;

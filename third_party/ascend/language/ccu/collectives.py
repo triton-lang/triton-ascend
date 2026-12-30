@@ -28,6 +28,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import inspect
 import math
+import operator
 import torch
 import torch.distributed as dist
 import triton
@@ -143,6 +144,8 @@ def _err_cls_from_name(cls_name: object) -> type[Exception]:
     oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
     if cls_name == "OutOfMemoryError":
         return oom_cls
+    if cls_name == "OverflowError":
+        return OverflowError
     if cls_name == "TypeError":
         return TypeError
     if cls_name == "RuntimeError":
@@ -154,11 +157,20 @@ def _err_cls_from_exc(exc: BaseException) -> type[Exception]:
     oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
     if isinstance(exc, oom_cls):
         return oom_cls
+    if isinstance(exc, OverflowError):
+        return OverflowError
     if isinstance(exc, TypeError):
         return TypeError
     if isinstance(exc, RuntimeError):
         return RuntimeError
     return ValueError
+
+
+def _strict_int(val: object, label: str = "value") -> int:
+    """Convert exact integer ``val`` via ``operator.index`` while rejecting ``bool`` and floats."""
+    if isinstance(val, bool):
+        raise TypeError(f"{label} must be an integer, not bool")
+    return operator.index(val)
 
 
 def _check_dense_strided_layout(tensor: object, label: str) -> tuple[str | None, type[Exception]]:
@@ -464,13 +476,9 @@ def ccu_all_to_all_single(
                 raw_out_splits = list(output_split_sizes)
                 if len(raw_in_splits) != w or len(raw_out_splits) != w:
                     local_err = "Split lists must have length world_size"
-                elif any(isinstance(x, bool)
-                         for x in raw_in_splits) or any(isinstance(x, bool) for x in raw_out_splits):
-                    local_err = "Split sizes must be integers, not bool"
-                    err_cls = TypeError
                 else:
-                    parsed_in = [int(x) for x in raw_in_splits]
-                    parsed_out = [int(x) for x in raw_out_splits]
+                    parsed_in = [_strict_int(x, "input_split_sizes entry") for x in raw_in_splits]
+                    parsed_out = [_strict_int(x, "output_split_sizes entry") for x in raw_out_splits]
                     if any(s < 0 for s in parsed_in) or any(s < 0 for s in parsed_out):
                         local_err = "input_split_sizes and output_split_sizes must be non-negative"
                     elif sum(parsed_in) > input.shape[0] or sum(parsed_out) > output.shape[0]:
@@ -1045,6 +1053,7 @@ def ccu_all_to_all_reduce(
     async_op: bool = False,
     cache_handles: bool = True,
     *,
+    _extra_version_inputs: tuple[object, ...] = (),
     _injected_err: str | None = None,
     _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
@@ -1122,7 +1131,7 @@ def ccu_all_to_all_reduce(
     if caller_stream is None:
         caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
-    ov_a2ar = _record_overlapping_versions(output, peer_inputs)
+    ov_a2ar = _record_overlapping_versions(output, peer_inputs, *_extra_version_inputs)
     did_self_init = False
     if nbytes > 0 and initialize_from_self and int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
         with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):

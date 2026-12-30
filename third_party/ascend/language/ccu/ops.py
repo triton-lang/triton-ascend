@@ -42,6 +42,7 @@ from .collectives import (
     _finish_mutation_versions,
     _record_overlapping_versions,
     _safe_tensor_version,
+    _strict_int,
     _tensor_abs_bounds,
     _tensor_storage_bounds,
     _tensors_byte_overlap,
@@ -400,7 +401,8 @@ def _all_to_all_impl(
         try:
             x = input if input.is_contiguous() else input.contiguous()
             first_dim = int(x.shape[0]) if x.ndim >= 1 else 0
-            out_rows = first_dim if output_split_sizes is None else max(0, sum(int(s) for s in output_split_sizes))
+            out_rows = (first_dim if output_split_sizes is None else max(
+                0, sum(_strict_int(s, "output_split_sizes entry") for s in output_split_sizes)))
             out = torch.empty((out_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
@@ -583,8 +585,12 @@ def _allgather_matmul_impl(
     owns_ws = ag_buffer is None
     user_supplied_out = out is not None
     caller_stream: object = None
+    thresh_i = _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD
     if ag_mm_err is None:
         try:
+            if isinstance(overlap_threshold, bool):
+                raise TypeError("overlap_threshold must be an integer, not bool")
+            thresh_i = int(overlap_threshold)
             caller_stream = torch.npu.current_stream()
             m_local_p, k_p = int(x.shape[0]), int(x.shape[1])
             n_p = int(weight.shape[1])
@@ -620,7 +626,7 @@ def _allgather_matmul_impl(
                                                                                 (out, ))))
     out_cand_snaps = _snapshot_candidate_versions(x_local, x, weight, ag_buffer) if user_supplied_out else []
     out_ver_before = _safe_tensor_version(out) if user_supplied_out else None
-    if 2 * m_local * k * n < int(overlap_threshold):
+    if 2 * m_local * k * n < thresh_i:
         ag_sync_state = _CollectiveStageState()
         did_sync_gemm = False
         ag_sync_ok = False
@@ -800,7 +806,10 @@ def _matmul_reduce_scatter_impl(
                          "and an input or output buffer requires_grad")
             err_cls_mm = RuntimeError
 
-    if num_chunks is None or num_chunks <= 0:
+    parsed_chunks, chunks_err, chunks_cls = _parse_optional_num_chunks(num_chunks)
+    if local_err is None and chunks_err is not None:
+        local_err, err_cls_mm = chunks_err, chunks_cls
+    if parsed_chunks is None or parsed_chunks <= 0:
         elem_b_mm = int(x_c.element_size()) if local_err is None else 0
         total_flops = 2 * m_total * k * n
         total_out_bytes = m_total * n * elem_b_mm
@@ -811,7 +820,7 @@ def _matmul_reduce_scatter_impl(
         else:
             chunks = 1
     else:
-        chunks = max(1, int(num_chunks))
+        chunks = max(1, parsed_chunks)
 
     if chunks > 1 and n > 0:
         panel_n = ((n // chunks + 127) // 128) * 128
@@ -1145,6 +1154,7 @@ def moe_shared_expert_overlap(
             peer_inputs,
             group=group,
             async_op=True,
+            _extra_version_inputs=() if peer_inputs is routed_send else (routed_send, ),
             _injected_err=prep_err,
             _injected_err_cls=prep_cls,
         )
@@ -1421,6 +1431,18 @@ def all_to_all_reduce(
     return out
 
 
+def _parse_optional_num_chunks(num_chunks: object) -> tuple[int | None, str | None, type[Exception]]:
+    if num_chunks is None:
+        return (None, None, ValueError)
+    try:
+        c_i = _strict_int(num_chunks, "num_chunks")
+    except Exception as exc:
+        return (None, str(exc) or type(exc).__name__, _err_cls_from_exc(exc))
+    if not (-(1 << 63) <= c_i <= (1 << 63) - 1):
+        return (None, f"num_chunks ({c_i}) overflows signed 64-bit integer range", OverflowError)
+    return (c_i, None, ValueError)
+
+
 def allgather_matmul(
     x_local: torch.Tensor,
     weight: torch.Tensor,
@@ -1431,9 +1453,9 @@ def allgather_matmul(
     overlap_threshold: int = _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD,
 ) -> torch.Tensor:
     """Overlap ``0-AIV`` CCU ``AllGather`` of remote shards with full-chip local-shard ``GEMM``."""
+    use_default_thresh = (type(overlap_threshold) is int and overlap_threshold == _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD)
     if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and ag_buffer is None and out is None
-            and overlap_threshold == _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD and _can_use_custom_op_tensor(x_local)
-            and _can_use_custom_op_tensor(weight)):
+            and use_default_thresh and _can_use_custom_op_tensor(x_local) and _can_use_custom_op_tensor(weight)):
         return torch.ops.triton_ccu.allgather_matmul(x_local, weight, dist.get_world_size())
     return _allgather_matmul_impl(
         x_local,
@@ -1454,13 +1476,14 @@ def matmul_reduce_scatter(
     group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
     """N-chunked pipeline overlapping full-M ``GEMM`` with all-port ``0-AIV`` ``CCU WriteReduce``."""
+    parsed_chunks, chunks_err, _ = _parse_optional_num_chunks(num_chunks)
     if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and gemm_buffer is None and rs_output is None
-            and _can_use_custom_op_tensor(x) and _can_use_custom_op_tensor(weight)):
+            and chunks_err is None and _can_use_custom_op_tensor(x) and _can_use_custom_op_tensor(weight)):
         return torch.ops.triton_ccu.matmul_reduce_scatter(
             x,
             weight,
             dist.get_world_size(),
-            0 if num_chunks is None else int(num_chunks),
+            0 if parsed_chunks is None else parsed_chunks,
         )
     return _matmul_reduce_scatter_impl(
         x,

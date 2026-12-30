@@ -471,7 +471,15 @@ class _TrackedEpochHelper:
             b.add(dst_var, dst_var, dst_var=dst_var)
             b.add(dst_var, dst_var, dst_var=dst_var)
 
-    def _dec_neg_epoch_sat(self, src_var: int, dst_var: int, lbl: str) -> None:
+    def _dec_neg_epoch_sat(
+        self,
+        src_var: int,
+        dst_var: int,
+        lbl: str,
+        *,
+        sat_flag_var: int | None = None,
+        sat_val: int = 2,
+    ) -> None:
         """Advance negated epoch ``src_var`` by ``-1`` while clamping at ``-INT64_MAX``."""
         b = self.b
         b.assign_var(self.v_bit_cur, src_var)
@@ -479,6 +487,9 @@ class _TrackedEpochHelper:
         b.add(self.v_bit_cur, self.v_bit_sh, dst_var=self.v_bit_sh)
         with b.if_block(self.v_bit_sh, 0, CCU_COND_NE, label=lbl):
             b.add(self.v_bit_cur, self.v_neg_one, dst_var=self.v_bit_cur)
+        if sat_flag_var is not None:
+            with b.if_block(self.v_bit_sh, 0, CCU_COND_EQ, label=f"{lbl}s"):
+                b.assign_imm(sat_flag_var, sat_val)
         b.assign_var(dst_var, self.v_bit_cur)
 
     def emit_launch_entry(self) -> None:
@@ -542,7 +553,7 @@ class _TrackedEpochHelper:
             with b.if_block(self.rec_blk[0], 0, CCU_COND_NE, label=f"{pfx}_inz"):
                 b.assign_var(self.v_res_gen, self.rec_blk[0])
             with b.if_block(self.rec_blk[1], 0, CCU_COND_NE, label=f"{pfx}_ghp"):
-                b.assign_imm(self.v_has_hist, 1)
+                b.assign_var(self.v_has_hist, self.rec_blk[1])
                 b.assign_imm(self.v_neg_done, 0)
                 with b.if_block(self.cur_err_off, 0, CCU_COND_NE, label=f"{pfx}_cof"):
                     b.assign_var(self.v_tmp, self.cur_err_off)
@@ -566,7 +577,13 @@ class _TrackedEpochHelper:
                         with b.if_block(self.v_eptr, _ERR_RING_SLOTS * _READY_STRIDE_WORDS * 8, CCU_COND_EQ,
                                         label=f"{pfx}_stw"):
                             b.assign_imm(self.v_eptr, 0)
-                        self._dec_neg_epoch_sat(self.v_res_gen, self.v_res_gen, f"{pfx}_stdec")
+                        self._dec_neg_epoch_sat(
+                            self.v_res_gen,
+                            self.v_res_gen,
+                            f"{pfx}_stdec",
+                            sat_flag_var=self.v_has_hist,
+                            sat_val=2,
+                        )
                         b.add(self.v_eptr, self.v_neg_done, dst_var=self.v_tmp)
                         b._ext.dowhile_end(self.v_tmp, 0, CCU_COND_NE, f"{pfx}_stlp")
 
@@ -654,9 +671,11 @@ class _TrackedEpochHelper:
             b.add(self.v_exp_neg, self.v_one, dst_var=self.v_poll_floor_neg)
 
         with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_waut_{tag}"):
-            with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_NE, label=f"{pfx}_wglf_{tag}"):
+            with b.if_block(self.v_cur_mode, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label=f"{pfx}_wglf_{tag}"):
                 b.add(self.v_exp_neg, self.v_one, dst_var=self.v_poll_floor_neg)
-            with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"{pfx}_wauf_{tag}"):
+                with b.if_block(self.v_has_hist, 2, CCU_COND_EQ, label=f"{pfx}_wgex_{tag}"):
+                    b.assign_var(self.v_poll_floor_neg, self.v_exp_neg)
+            with b.if_block(self.v_cur_mode, _EPOCH_MODE_GLOBAL, CCU_COND_NE, label=f"{pfx}_wauf_{tag}"):
                 with b.if_block(self.v_old_prev_neg, 0, CCU_COND_NE, label=f"{pfx}_waup_{tag}"):
                     b.assign_var(self.v_poll_floor_neg, self.v_old_prev_neg)
                 with b.if_block(self.v_old_prev_neg, 0, CCU_COND_EQ, label=f"{pfx}_waus_{tag}"):
@@ -953,7 +972,7 @@ class _TrackedEpochHelper:
             b.assign_var(self.v_eptr, self.v_has_hist)
             with b.if_block(self.v_launch_non_below, 1, CCU_COND_EQ, label=f"{pfx}_gnb"):
                 b.assign_imm(self.v_eptr, 1)
-            with b.if_block(self.v_eptr, 1, CCU_COND_EQ, label=f"{pfx}_gwr"):
+            with b.if_block(self.v_eptr, 0, CCU_COND_NE, label=f"{pfx}_gwr"):
                 with b.if_block(self.v_launch_has_acc, 1, CCU_COND_EQ, label=f"{pfx}_gla"):
                     b.assign_imm(self.v_off, _ERR_LAST_ACC_BYTE_OFF)
                     b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
@@ -968,8 +987,16 @@ class _TrackedEpochHelper:
                             b.assign_var(self.v_ver_neg, self.v_launch_max_neg)
                 b.assign_imm(self.v_off, _ERR_GEN_BYTE_OFF)
                 b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
-                self._dec_neg_epoch_sat(self.v_ver_neg, self.rec_blk[0], f"{pfx}_gwd")
                 b.assign_imm(self.rec_blk[1], 1)
+                with b.if_block(self.v_has_hist, 2, CCU_COND_EQ, label=f"{pfx}_gex"):
+                    b.assign_imm(self.rec_blk[1], 2)
+                self._dec_neg_epoch_sat(
+                    self.v_ver_neg,
+                    self.rec_blk[0],
+                    f"{pfx}_gwd",
+                    sat_flag_var=self.rec_blk[1],
+                    sat_val=2,
+                )
                 b.assign_var(self.rec_blk[2], self.cur_err_off)
                 b.store_gm(self.v_dptr, self.rec_blk[0], 3)
 
@@ -1923,6 +1950,17 @@ class CcuPipelinedMailbox:
                 status_tensor=row,
                 pool_slot=slot,
             )
+        elif isinstance(pool, list) and getattr(self.ctx, "device", None) is None:
+            ov_idx = len(pool)
+            pool.append(0)
+            ptr = self._launch_status_base_ptr + ov_idx * self.stages_per_launch * 8
+            rec = _LaunchStatusRecord(
+                base_stage,
+                self.stages_per_launch,
+                tmo,
+                status_tensor=None,
+                pool_slot=None,
+            )
         else:
             import contextlib
             import torch
@@ -2025,24 +2063,49 @@ class CcuPipelinedMailbox:
         wrote_ring_epoch = False
         prev_ring_epoch: Any = 0
 
-        def _write_ctrl_stage_gen(val: Any) -> None:
+        def _snapshot_and_write_ctrl_stage_gen(neg_ep: int) -> None:
+            nonlocal prev_ctrl_epoch, wrote_ctrl_epoch
+            import contextlib
             import torch
 
             npu_mod = getattr(torch, "npu", None)
             stream_fn = getattr(npu_mod, "stream", None)
             stream_cls = getattr(npu_mod, "Stream", None)
             ccu_s = getattr(self.ctx, "ccu_stream", None)
-            if callable(stream_fn) and ccu_s is not None and (stream_cls is None or isinstance(ccu_s, stream_cls)):
-                with stream_fn(ccu_s):
+            use_s = callable(stream_fn) and ccu_s is not None and (stream_cls is None or isinstance(ccu_s, stream_cls))
+            with stream_fn(ccu_s) if use_s else contextlib.nullcontext():
+                if hasattr(ctrl_t, "__getitem__"):
+                    try:
+                        cur_slice = ctrl_t[s:s + self.stages_per_launch, csw - 1]  # type: ignore[index]
+                        prev_ctrl_epoch = cur_slice.clone() if hasattr(cur_slice, "clone") else cur_slice
+                    except Exception:
+                        prev_ctrl_epoch = 0
+                wrote_ctrl_epoch = True
+                ctrl_t[s:s + self.stages_per_launch, csw - 1] = neg_ep  # type: ignore[index]
+                flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
+                if flush_fn is not None:
+                    flush_fn(self.ctx.device_index)
+
+        def _restore_ctrl_stage_gen(val: Any) -> None:
+            import contextlib
+            import torch
+
+            npu_mod = getattr(torch, "npu", None)
+            stream_fn = getattr(npu_mod, "stream", None)
+            stream_cls = getattr(npu_mod, "Stream", None)
+            ccu_s = getattr(self.ctx, "ccu_stream", None)
+            use_s = callable(stream_fn) and ccu_s is not None and (stream_cls is None or isinstance(ccu_s, stream_cls))
+            try:
+                with stream_fn(ccu_s) if use_s else contextlib.nullcontext():
                     ctrl_t[s:s + self.stages_per_launch, csw - 1] = val  # type: ignore[index]
                     flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
                     if flush_fn is not None:
                         flush_fn(self.ctx.device_index)
-            else:
-                ctrl_t[s:s + self.stages_per_launch, csw - 1] = val  # type: ignore[index]
-                flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
-                if flush_fn is not None:
-                    flush_fn(self.ctx.device_index)
+            except Exception:
+                try:
+                    ctrl_t[s:s + self.stages_per_launch, csw - 1] = 0  # type: ignore[index]
+                except Exception:
+                    pass
 
         has_err_meta = hasattr(self, "_err_meta_ptr")
         seq = self._launch_seq if has_err_meta else 0
@@ -2097,14 +2160,7 @@ class CcuPipelinedMailbox:
                 if ctrl_t is not None and isinstance(csw, int) and hasattr(ctrl_t, "__setitem__"):
                     # Scope explicit `expected_epoch` strictly to the launched stage(s) without mutating
                     # the mailbox-wide `initial_epoch` seed or erasing prior per-stage expiration state.
-                    if hasattr(ctrl_t, "__getitem__"):
-                        try:
-                            cur_slice = ctrl_t[s:s + self.stages_per_launch, csw - 1]
-                            prev_ctrl_epoch = cur_slice.clone() if hasattr(cur_slice, "clone") else cur_slice
-                        except Exception:
-                            prev_ctrl_epoch = 0
-                    _write_ctrl_stage_gen(-ep_i)
-                    wrote_ctrl_epoch = True
+                    _snapshot_and_write_ctrl_stage_gen(-ep_i)
                 elif ring is not None and hasattr(ring, "__setitem__"):
                     if hasattr(ring, "__getitem__"):
                         try:
@@ -2112,8 +2168,8 @@ class CcuPipelinedMailbox:
                             prev_ring_epoch = cur_ring_v.clone() if hasattr(cur_ring_v, "clone") else cur_ring_v
                         except Exception:
                             prev_ring_epoch = 0
-                    ring[self._err_ring_slots, 0] = -ep_i
                     wrote_ring_epoch = True
+                    ring[self._err_ring_slots, 0] = -ep_i
 
             for sub_i, sub_h in enumerate(handles[:-1]):
                 self.ctx.launch(sub_h, stage_args, flush_host_queue=(sub_i == 0 and flush_host_queue))
@@ -2170,10 +2226,7 @@ class CcuPipelinedMailbox:
         finally:
             if not launch_dispatched:
                 if wrote_ctrl_epoch:
-                    try:
-                        _write_ctrl_stage_gen(prev_ctrl_epoch)
-                    except Exception:
-                        pass
+                    _restore_ctrl_stage_gen(prev_ctrl_epoch)
                 elif wrote_ring_epoch and ring is not None:
                     try:
                         ring[self._err_ring_slots, 0] = prev_ring_epoch

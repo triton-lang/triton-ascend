@@ -591,6 +591,10 @@ class CcuContext:
             except Exception as exc:
                 if bool(getattr(exc, "_ccu_launched", False)) or "aclrtRecordEvent" in str(exc):
                     setattr(exc, "_ccu_launched", True)
+                else:
+                    free_ev = getattr(self, "_free_events", None)
+                    if isinstance(free_ev, list):
+                        free_ev.append((ev, ev_ptr))
                 raise
             if not recorded:
                 try:
@@ -601,13 +605,26 @@ class CcuContext:
                     setattr(exc, "_ccu_launched", True)
                     raise
         else:
-            self.launch(kernel_handle, args, flush_host_queue=True)
+            try:
+                self.launch(kernel_handle, args, flush_host_queue=True)
+            except Exception:
+                free_ev = getattr(self, "_free_events", None)
+                if isinstance(free_ev, list):
+                    free_ev.append((ev, ev_ptr))
+                raise
             try:
                 ev.record(self.ccu_stream)
             except Exception as exc:
                 setattr(exc, "_ccu_launched", True)
                 raise
-        return self._make_work(ev, ev_ptr, status_check_cb=status_check_cb)
+        try:
+            return self._make_work(ev, ev_ptr, status_check_cb=status_check_cb)
+        except Exception as exc:
+            pend = getattr(self, "_pending_event_recycle", None)
+            if isinstance(pend, list):
+                pend.append((ev, ev_ptr, ()))
+            setattr(exc, "_ccu_launched", True)
+            raise
 
     def sync_entry_stream(self, caller_stream: Any) -> None:
         if caller_stream.npu_stream != self.ccu_stream.npu_stream:
@@ -715,8 +732,9 @@ class CcuContext:
                 _, cls_name, msg = item
                 oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
                 peer_cls = (oom_cls if cls_name == "OutOfMemoryError" else
-                            (TypeError if cls_name == "TypeError" else
-                             (RuntimeError if cls_name == "RuntimeError" else ValueError)))
+                            (OverflowError if cls_name == "OverflowError" else
+                             (TypeError if cls_name == "TypeError" else
+                              (RuntimeError if cls_name == "RuntimeError" else ValueError))))
                 raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         for peer_r, item in enumerate(gathered):
             if not (isinstance(item, tuple) and len(item) in (2, 3) and isinstance(item[0], int)

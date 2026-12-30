@@ -2673,7 +2673,7 @@ def test_ccu_program_builder_and_mailbox_layout():
             assert _run_r15_one(s_seed, 0, 2, exp15=2) == (0, 2, 16 * chk_r15)
             assert _run_r15_one(s_seed, 1) == (mb_mod.STATUS_TIMEOUT, -102, 0)
 
-            # (d) INT64_MAX epoch exhaustion clamps cursor at -INT64_MAX without wrapping positive
+            # (d) INT64_MAX epoch exhaustion clamps cursor at -INT64_MAX without wrapping positive and rejects replay after success
             max_ep15 = (1 << 63) - 1
             for mode_sat in (mb_mod._EPOCH_MODE_AUTO, mb_mod._EPOCH_MODE_PER_STAGE, mb_mod._EPOCH_MODE_GLOBAL):
                 sa_sat = _mk_r15_state(mode_sat, seed_v15=max_ep15)
@@ -2683,11 +2683,29 @@ def test_ccu_program_builder_and_mailbox_layout():
                     ra_sat, rb_sat = _run_r15_pair_step(sa_sat, sb_sat, 0, cmt_sat, cmt_sat)
                     assert ra_sat == rb_sat == (mb_mod.STATUS_TIMEOUT, -max_ep15, 0), (
                         chk_r15,
-                        sp_r15,
+                        split_r15,
                         mode_sat,
                         step_sat,
                         ra_sat,
                     )
+                sa_rep = _mk_r15_state(mode_sat, seed_v15=max_ep15)
+                sb_rep = _mk_r15_state(mode_sat, seed_v15=max_ep15)
+                assert _run_r15_pair_step(sa_rep, sb_rep, 0, max_ep15, max_ep15) == (
+                    (0, max_ep15, 16 * chk_r15),
+                    (0, max_ep15, 16 * chk_r15),
+                )
+                assert _run_r15_pair_step(sa_rep, sb_rep, 0, max_ep15, max_ep15) == (
+                    (mb_mod.STATUS_TIMEOUT, -max_ep15, 0),
+                    (mb_mod.STATUS_TIMEOUT, -max_ep15, 0),
+                )
+            for auto_seq15 in ([(0, 1), (1, 2), (0, max_ep15), (0, max_ep15)], [(0, 1), (1, 1), (0, max_ep15),
+                                                                                (0, max_ep15)]):
+                sa_au15 = _mk_r15_state(mb_mod._EPOCH_MODE_AUTO, seed_v15=1)
+                sb_au15 = _mk_r15_state(mb_mod._EPOCH_MODE_AUTO, seed_v15=1)
+                au_outs15 = [_run_r15_pair_step(sa_au15, sb_au15, st_a, ep_a, ep_a)[0] for st_a, ep_a in auto_seq15]
+                assert au_outs15[2] == (0, max_ep15, 16 * chk_r15)
+                assert au_outs15[3] == (mb_mod.STATUS_TIMEOUT, -max_ep15, 0), (chk_r15, split_r15, auto_seq15,
+                                                                               au_outs15)
 
     for ws_ch15, sl_ch15, nch_15, mu_15 in ((16, 4, 2, False), (128, 4, 2, False), (32, 16, 1, True)):
         c_ch15 = _MockMailboxCtx(ws_ch15)
@@ -3000,6 +3018,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round25_regressions()
     _check_round26_regressions()
     _check_round27_regressions()
+    _check_round28_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -8499,6 +8518,253 @@ def _check_round27_regressions() -> None:
     assert _run_r27_pair("split_bool") == (["TypeError", "TypeError"], [1, 1], [0, 0])
     assert _run_r27_pair("moe_nc_ok") == (["ok", "ok"], [1, 1], [1, 1])
     assert _run_r27_pair("moe_oom") == (["OutOfMemoryError", "OutOfMemoryError"], [1, 1], [0, 0])
+
+
+def _check_round28_regressions() -> None:
+    """Verify Round 28 MoE combine DLPack parent version tracking, flush/stream-safe expected_epoch rollback, pre-dispatch _make_work construction, fractional split rejection, and GEMM scalar range agreement."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    import contextlib
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    mb_m = import_module(".mailbox", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    src_txt28 = Path(__file__).read_text()
+    ns28: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd28 in ast.walk(ast.parse(src_txt28)):
+        if getattr(nd28, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt28, nd28)), ns28)
+    _MockMbCtx28 = ns28["_MockMailboxCtx"]
+
+    # 1. `_make_work` failure after dispatch marks `_ccu_launched=True`, advances `_launch_seq`, and isolates in-flight status slot
+    seen_woom: list[tuple[int, int]] = []
+    c_woom = object.__new__(ctx_m.CcuContext)
+    c_woom.ext = SimpleNamespace(
+        has_record_event=lambda: True,
+        launch=lambda *_a: (seen_woom.append((_a[2][-1], _a[2][-3])) or True),
+    )
+    c_woom._make_work = lambda *_a, **_kw: (_ for _ in ()).throw(MemoryError("work creation failed"))
+    c_woom._events_since_flush = 0
+    c_woom.ccu_stream = c_woom._ccu_stream_ptr = 1
+    c_woom.thread_handle = 1
+    c_woom._free_events = [(1, 2), (3, 4)]
+    c_woom._pending_event_recycle = []
+    mb_woom = object.__new__(mb_m.CcuPipelinedMailbox)
+    mb_woom.ctx = c_woom
+    mb_woom.num_stages = mb_woom.stages_per_launch = 1
+    mb_woom._launch_status_pool = [1234]  # type: ignore[assignment]
+    mb_woom._free_status_slots = [0]
+    mb_woom._launch_status_base_ptr = 700
+    mb_woom._err_meta_ptr = 710
+    mb_woom._launch_seq = 0
+    mb_woom._err_ring_slots = 64
+    mb_woom._peer_err_base_ptr = 800
+    mb_woom._peer_err_tok = 4
+    mb_woom._stage_args = [(0, )]
+    mb_woom._kernel_handle = 321
+    mb_woom._stage_status_owners = {}
+    for step_w in range(2):
+        with pytest.raises(MemoryError, match="work creation failed") as ei_w:
+            mb_woom.prelaunch(0)
+        assert bool(getattr(ei_w.value, "_ccu_launched", False)) is True
+        assert mb_woom._launch_seq == step_w + 1
+    assert seen_woom == [(700, 0), (708, 64)]
+    assert len(c_woom._pending_event_recycle) == 2
+
+    # 2. Explicit `expected_epoch` rollback survives `_flush_host_task_queue` exceptions and caller/ccu stream interleaving
+    c_ff = _MockMbCtx28(2)
+    c_ff.device, c_ff.parent_group, c_ff.ccu_stream = "cpu", None, SimpleNamespace(npu_stream=2)
+    c_ff.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+    c_ff.exchange_tensor_handles = lambda t, **_kw: [c_ff.tensor_ptr_and_token(t)] * 2
+    with patch.object(torch.Tensor, "record_stream", lambda *_a: None):
+        mb_ff = mb_m.CcuPipelinedMailbox(c_ff, torch.ones(2), torch.zeros(2), num_local_slots=1)
+
+    def _fail_flush_once(_dev):
+        c_ff._flush_host_task_queue = None
+        raise RuntimeError("host task drain failed after stage-gen write")
+
+    c_ff._flush_host_task_queue = _fail_flush_once
+    c_ff.launch = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("before launch"))
+    with pytest.raises(RuntimeError, match="host task drain failed"):
+        mb_ff.prelaunch(0, record_event=False, expected_epoch=100)
+    assert int(mb_ff.ctrl_tensor[0, mb_ff.ctrl_stage_words - 1].item()) == 0
+    assert mb_ff._launch_seq == 0
+
+    class _DefStream28:
+
+        def __init__(self):
+            self.pending: list = []
+
+        def drain(self):
+            while self.pending:
+                self.pending.pop(0)()
+
+    s_cal28, s_ccu28 = _DefStream28(), _DefStream28()
+    act28 = [s_cal28]
+
+    @contextlib.contextmanager
+    def _stream_ctx28(st):
+        prev = act28[0]
+        act28[0] = st
+        try:
+            yield
+        finally:
+            act28[0] = prev
+
+    class _DefCtrl28:
+        val = 0
+
+        def __getitem__(self, _k):
+            return self
+
+        def __setitem__(self, _k, v):
+
+            def _wr():
+                self.val = v.val if isinstance(v, _DefCtrl28) else int(v)
+
+            act28[0].pending.append(_wr)
+
+        def clone(self):
+            cp = _DefCtrl28()
+            act28[0].pending.append(lambda: setattr(cp, "val", self.val))
+            return cp
+
+    c_rc = SimpleNamespace(
+        ccu_stream=s_ccu28,
+        device_index=0,
+        _flush_host_task_queue=lambda _d: act28[0].drain(),
+        launch=lambda *_a, **_kw: (s_cal28.drain(), (_ for _ in ()).throw(RuntimeError("before dispatch"))),
+    )
+    mb_rc = object.__new__(mb_m.CcuPipelinedMailbox)
+    mb_rc.__dict__.update(
+        ctx=c_rc,
+        num_stages=4,
+        stages_per_launch=1,
+        ctrl_stage_words=136,
+        ctrl_tensor=_DefCtrl28(),
+        _launch_status_pool=[1],
+        _launch_status_base_ptr=10,
+        _free_status_slots=[0],
+        _err_meta_ptr=32,
+        _peer_err_base_ptr=111,
+        _peer_err_tok=555,
+        _err_ring_slots=64,
+        _launch_seq=0,
+        _kernel_handle=1,
+        _stage_args=[()],
+        _stage_status_owners={},
+    )
+    with patch.object(torch.npu, "stream", _stream_ctx28), patch.object(torch.npu, "Stream", _DefStream28):
+        with pytest.raises(RuntimeError, match="before dispatch"):
+            mb_rc.prelaunch(0, expected_epoch=100, record_event=False)
+    assert mb_rc.ctrl_tensor.val == 0 and mb_rc._launch_seq == 0 and mb_rc._free_status_slots == [0]
+
+    # 3. Two-rank collective checks: MoE combine DLPack parent `_version`, fractional splits, `overlap_threshold`, and `num_chunks`
+    def _run_r28_pair(case28: str):
+        tls28 = threading.local()
+        gate28 = threading.Barrier(2, timeout=2.5)
+        gathers28: list[list] = [[], []]
+        launches28 = [0, 0]
+        s_dum28 = SimpleNamespace(npu_stream=1)
+
+        def _gather28(dst, payload, group=None):
+            rk = tls28.rk
+            idx = len(gathers28[rk])
+            gathers28[rk].append(payload)
+            gate28.wait()
+            dst[:] = [lst[idx] for lst in gathers28]
+
+        def _worker28(rk: int):
+            tls28.rk = rk
+            c28 = object.__new__(ctx_m.CcuContext)
+            c28.__dict__.update(
+                world_size=2,
+                rank=rk,
+                ordered_peers=[1 - rk],
+                device="cpu",
+                device_index=0,
+                ccu_stream=s_dum28,
+                parent_group=None,
+                _workspaces={},
+                _k_p2p_multi=1,
+                _k_reduce_fp32=1,
+                _k_gm_a2av=1,
+                tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 55),
+                write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+                exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c28),
+                validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c28),
+                get_workspace=ctx_m.CcuContext.get_workspace.__get__(c28),
+                mark_workspace_used=lambda *_a, **_kw: None,
+                record_completion=lambda *_a: SimpleNamespace(wait=lambda *_w: None),
+                launch_gm_a2av=lambda *_a, **_kw: launches28.__setitem__(rk, launches28[rk] + 1),
+                launch_p2p_multi=lambda *_a, **_kw: launches28.__setitem__(rk, launches28[rk] + 1),
+                launch_write_reduce=lambda *_a, **_kw: launches28.__setitem__(rk, launches28[rk] + 1),
+            )
+            tls28.ctx = c28
+            x28, w28 = torch.ones(4, 4), torch.eye(4)
+            a28, b28 = torch.tensor([1.0, 2.0]), torch.zeros(2)
+            try:
+                if case28 == "moe_alias":
+                    p28 = torch.nn.Parameter(torch.arange(30.0, dtype=torch.float32).view(5, 6))
+                    saved28 = p28.square().sum()
+                    send28 = p28[:4:2]
+                    recv28 = torch.from_dlpack(p28.detach()[4:].view(2, 3))
+                    with torch.no_grad():
+                        ops_m.moe_shared_expert_overlap(lambda: torch.zeros(()), send28, recv28, combine_reduce=True)
+                    assert int(p28._version) >= 1
+                    saved28.backward()
+                elif case28 == "frac_split":
+                    co_m.ccu_all_to_all_single(b28, a28, [0, 1] if rk == 0 else [1, 1],
+                                               [-0.5, 1.75] if rk == 0 else [1, 1])  # type: ignore[list-item]
+                elif case28 == "frac_func_a2a":
+                    ops_m.all_to_all(a28, [-0.5, 1.75] if rk == 0 else [1, 1], [1, 1])  # type: ignore[list-item]
+                elif case28 == "ag_inf_thresh":
+                    ops_m.allgather_matmul(x28, w28, ag_buffer=torch.empty(8, 4),
+                                           overlap_threshold=float("inf") if rk == 0 else 1)  # type: ignore[arg-type]
+                elif case28 == "ag_bool_thresh":
+                    ops_m.allgather_matmul(x28, w28, overlap_threshold=True if rk == 0 else 1)  # type: ignore[arg-type]
+                elif case28 == "rs_overflow_chunks":
+                    ops_m.matmul_reduce_scatter(x28, w28, num_chunks=(1 << 63) if rk == 0 else 1)
+                elif case28 == "rs_str_chunks":
+                    ops_m.matmul_reduce_scatter(x28, w28, num_chunks="foo" if rk == 0 else 1)  # type: ignore[arg-type]
+                elif case28 == "rs_direct_str_chunks":
+                    ops_m.matmul_reduce_scatter(x28, w28, rs_output=torch.empty(2, 4),
+                                                num_chunks="foo" if rk == 0 else 1)  # type: ignore[arg-type]
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        with patch.object(ctx_m.CcuContext, "get", side_effect=lambda *_a, **_kw: tls28.ctx), \
+             patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", lambda *_a, **_kw: 2), \
+             patch.object(dist, "all_gather_object", _gather28), \
+             patch.object(torch.npu, "current_stream", lambda: s_dum28), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a, **_kw: None), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res28 = list(pool.map(_worker28, (0, 1)))
+        return res28, [len(g) for g in gathers28], launches28
+
+    tr_mod28 = sys.modules.get("triton")
+    is_stub_tr28 = tr_mod28 is not None and not hasattr(tr_mod28, "Config")
+    saved_tr28 = {k: sys.modules.pop(k) for k in ("triton", "triton.language") if is_stub_tr28 and k in sys.modules}
+    try:
+        assert _run_r28_pair("moe_alias") == (["RuntimeError", "RuntimeError"], [1, 1], [1, 1])
+        assert _run_r28_pair("frac_split") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+        assert _run_r28_pair("frac_func_a2a") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+        assert _run_r28_pair("ag_inf_thresh") == (["OverflowError", "OverflowError"], [1, 1], [0, 0])
+        assert _run_r28_pair("ag_bool_thresh") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+        assert _run_r28_pair("rs_overflow_chunks") == (["OverflowError", "OverflowError"], [1, 1], [0, 0])
+        assert _run_r28_pair("rs_str_chunks") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+        assert _run_r28_pair("rs_direct_str_chunks") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+    finally:
+        sys.modules.update(saved_tr28)
 
 
 if __name__ == "__main__":

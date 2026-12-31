@@ -112,7 +112,7 @@ def triton_tanh_large_block(in_ptr0, out_ptr0, N: tl.constexpr):
 
 @pytest.mark.skipif(
     not target.arch.startswith(("Ascend910B", "Ascend910_93")),
-    reason="A3 large-block tanh workspace regression",
+    reason="A3 large-block tanh UB regression",
 )
 def test_tanh_fp32_large_block_a3():
     n = 16384
@@ -122,8 +122,15 @@ def test_tanh_fp32_large_block_a3():
 
     compiled = triton_tanh_large_block.warmup(x0, y_cal, N=n, grid=(1, ))
     ttir = compiled.asm.get("ttir", "")
-    assert "__hmf_tanh_fp32" in ttir
-    assert "extra_buffers_sizes = [6144]" in ttir
+    # __hmf_tanhf lowers to an in-place linalg.map on A3, avoiding the separate
+    # output and workspace buffers that overflow UB in large fused kernels.
+    assert "__hmf_tanhf" in ttir
+    assert "extra_buffers_sizes" not in ttir
+
+    small = triton_tanh_large_block.warmup(x0[:2048], y_cal[:2048], N=2048, grid=(1, ))
+    small_ttir = small.asm.get("ttir", "")
+    assert "__hmf_tanh_fp32" in small_ttir
+    assert "extra_buffers_sizes = [2048]" in small_ttir
 
     triton_tanh_large_block[(1, )](x0, y_cal, N=n)
     test_common.validate_cmp("float32", y_cal, y_ref)

@@ -359,10 +359,18 @@ def tanh(arg0, high_precision=False, _semantic=None):
     if not isinstance(high_precision, bool):
         raise TypeError("libdevice.tanh high_precision must be a bool argument")
 
-    if _is_a3_target(_semantic) and original_dtype == core.dtype("fp32"):
+    is_a3_fp32 = _is_a3_target(_semantic) and original_dtype == core.dtype("fp32")
+    if is_a3_fp32 and (not arg0.type.is_block() or arg0.type.numel <= 6144):
         res = _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_tanh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic, max_workspace_row_size=6144)
+    elif is_a3_fp32:
+        # __hmf_tanh_fp32 allocates a separate output buffer; above the capped
+        # workspace this can overflow A3 UB in large fused kernels. __hmf_tanhf
+        # lowers to an in-place linalg.map and avoids the extra buffer.
+        res = core.extern_elementwise("", "", [arg0], {
+            (core.dtype("fp32"), ): ("__hmf_tanhf", core.dtype("fp32")),
+        }, is_pure=True, _semantic=_semantic)
     else:
         if _is_a5_target(_semantic) and original_dtype == core.dtype("fp32"):
             symbol = "__hmf_tanh_fp32" if high_precision else "__hmf_fast_tanh_fp32"

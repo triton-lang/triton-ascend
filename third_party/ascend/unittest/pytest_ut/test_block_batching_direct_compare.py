@@ -1,7 +1,5 @@
 """Functional coverage of direct comparisons against a prepared Vector limit."""
-from functools import partial
 import sys
-from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -9,9 +7,12 @@ from test_block_batching_small_grid import host, jit_source, assign_npu  # noqa:
 
 
 def direct(host, cores=56):
-    tail = lambda *a, **k: host.namespace["_run_jit_tail"](host.fn, *a, **k)
-    fallback = partial(host.batching.get_launch_handler().run, host.fn, backend=host.backend, jit_tail=tail)
-    return host.batching._bind_small_grid_launch(tail, fallback, cores)
+    host.fn.device_caches[0][1]["block_auto_vector_cores"] = cores
+
+    def tail(*args, **kwargs):
+        return host.namespace["_run_jit_tail"](host.fn, *args, **kwargs)
+
+    return host.batching.get_launch_handler().bind(host.fn, host.backend, tail, host.fn.device_caches[0][1])
 
 
 @pytest.mark.parametrize("grid", [(1, ), (28, ), (56, ), (28, 1, 1), (2, 7, 4)])
@@ -43,12 +44,13 @@ def test_boundary_grid_switch_and_changed_options(host):
 
 @pytest.mark.parametrize("grid", [(), (-1, ), (True, ), (1.0, ), (2147483648, ), (1, 1, 1, 1), ([1], )])
 def test_invalid_or_unsupported_grid_retains_fallback(host, monkeypatch, grid):
-    handler = host.batching.get_launch_handler()
-    called = Mock(return_value="validated by original path")
-    monkeypatch.setattr(handler, "run", called)
+    monkeypatch.setattr(host.batching, "_prepare_launch", Mock(side_effect=AssertionError("invalid grid")))
     run = direct(host)
-    assert run((), {}, grid, False, 0, 42) == "validated by original path"
-    called.assert_called_once()
+    if grid:
+        assert run((host.tensor, 4096), {}, grid, False, 0, 42).function is False
+    else:
+        with pytest.raises(IndexError):
+            run((host.tensor, 4096), {}, grid, False, 0, 42)
 
 
 @pytest.mark.parametrize("grid", [(0, ), (0, 1), (4, 0, 2)])
@@ -73,25 +75,24 @@ def test_empty_grid_skips_policy_before_and_after_binding(host, monkeypatch, gri
 
 
 @pytest.mark.parametrize("factor", [2, 4, 64])
-def test_manual_factor_retains_fallback(host, monkeypatch, factor):
-    handler = host.batching.get_launch_handler()
-    called = Mock(return_value="manual")
-    monkeypatch.setattr(handler, "run", called)
-    assert direct(host)((), {"block_batching_factor": factor}, (28, ), False, 0, 42) == "manual"
-    called.assert_called_once()
+def test_manual_factor_uses_the_same_grid_threshold(host, factor):
+    run = direct(host)
+    args = (host.tensor, 4096)
+    baseline = run(args, {}, (28, ), False, 0, 42)
+    assert run(args, {"block_batching_factor": factor}, (56, ), False, 0, 42) is baseline
+    host.backend.prepare_block_compile_options.assert_not_called()
+    assert run(args, {"block_batching_factor": factor}, (57, ), False, 0, 42).baseline is baseline
 
 
-def test_reuse_and_argument_name_conflict_retain_original_owner(host, monkeypatch):
-    handler = host.batching.get_launch_handler()
-    called = Mock(return_value="original")
-    monkeypatch.setattr(handler, "run", called)
-    config = sys.modules[host.batching.__package__ + ".reuse.config"]
-    monkeypatch.setattr(config, "enabled", lambda: True)
-    assert host.run((28, )) == "original"
-    monkeypatch.setattr(config, "enabled", lambda: False)
+def test_factor_name_collision_keeps_user_argument(host, monkeypatch):
     host.fn.arg_names.append("block_batching_factor")
-    assert host.run((28, ), device=1, block_batching_factor=1) == "original"
-    assert called.call_count == 2
+    bind = Mock(wraps=host.fn.device_caches[0][4])
+    host.fn.device_caches[0][4] = bind
+    host.state.abort = True
+    host.fn._do_compile = Mock(return_value=None)
+    host.run((256, ), block_batching_factor=4)
+    assert bind.call_args.kwargs["block_batching_factor"] == 4
+    host.backend.prepare_block_compile_options.assert_not_called()
 
 
 def test_callable_grid_once_and_list_mutation(host):
@@ -137,5 +138,6 @@ def test_cleared_key_cache_rebinds_before_explicit_f1_repopulates_it(host, monke
     monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
     host.properties.return_value = dict(num_aicore=8, num_vectorcore=16)
     host.run((28, ), block_batching_factor=1)
-    assert host.run((28, )).function is True
+    assert host.run((28, )).function is False  # F1 primed this ordinary entry.
+    assert host.run((28, ), num_warps=2).function is True
     assert host.properties.call_count == 2

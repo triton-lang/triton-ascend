@@ -917,6 +917,116 @@ TEST(PtrAnalysisShape, RegroupingReshapeKeepsExactOffsetsForAddPtr) {
   EXPECT_TRUE(succeeded(verify(*module)));
 }
 
+TEST(PtrAnalysisShape, GroupedReshapeRetainsUnknownSubAxes) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module { tt.func @group(%x:tensor<4x2x4xi64>) {
+      %r="tt.reshape"(%x) {tag="reshape"} :
+        (tensor<4x2x4xi64>) -> tensor<8x4xi64>
+      tt.return
+    } })mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder b(&context);
+  PtrAnalysis analysis(b);
+  auto input = buildOffsetInfo(f.getArgument(0), b);
+  ASSERT_TRUE(succeeded(input));
+  input->scalarOffset = b.getIndexAttr(0);
+  input->axes[0] = AxisInfo(AxisKind::Unknown, b.getIndexAttr(0));
+  input->axes[0].subAxes = {{2, b.getIndexAttr(128)},
+                            {2, b.getIndexAttr(1)}};
+  input->axes[1] = AxisInfo(AxisKind::Structured, b.getIndexAttr(64));
+  input->axes[2] = AxisInfo(AxisKind::Structured, b.getIndexAttr(1));
+  ASSERT_TRUE(succeeded(
+      analysis.setInfo(f.getArgument(0), PtrInfo{{}, std::move(*input)})));
+
+  auto result = test::getOffsets(analysis.analyze(tagged(f, "reshape")));
+  ASSERT_TRUE(succeeded(result));
+  ASSERT_EQ(result->axes.size(), 2u);
+  EXPECT_EQ(result->axes[0].kind, AxisKind::Unknown);
+  ASSERT_EQ(result->axes[0].subAxes.size(), 3u);
+  EXPECT_EQ(result->axes[0].subAxes[0].shape, 2);
+  EXPECT_EQ(result->axes[0].subAxes[1].shape, 2);
+  EXPECT_EQ(result->axes[0].subAxes[2].shape, 2);
+  EXPECT_EQ(result->axes[1].kind, AxisKind::Structured);
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisShape, GroupedReshapeRetainsZeroStrideDigit) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module { tt.func @repeat(%x:tensor<2x2x4xi64>) {
+      %r="tt.reshape"(%x) {tag="reshape"} :
+        (tensor<2x2x4xi64>) -> tensor<4x4xi64>
+      tt.return
+    } })mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder b(&context);
+  PtrAnalysis analysis(b);
+  auto input = buildOffsetInfo(f.getArgument(0), b);
+  ASSERT_TRUE(succeeded(input));
+  input->scalarOffset = b.getIndexAttr(0);
+  input->axes[0] = AxisInfo(AxisKind::Invariant, b.getIndexAttr(0));
+  input->axes[0].subAxes = {{2, b.getIndexAttr(0)}};
+  input->axes[1] = AxisInfo(AxisKind::Structured, b.getIndexAttr(1));
+  input->axes[2] = AxisInfo(AxisKind::Structured, b.getIndexAttr(1));
+  ASSERT_TRUE(succeeded(
+      analysis.setInfo(f.getArgument(0), PtrInfo{{}, std::move(*input)})));
+
+  auto result = test::getOffsets(analysis.analyze(tagged(f, "reshape")));
+  ASSERT_TRUE(succeeded(result));
+  ASSERT_EQ(result->axes.size(), 2u);
+  EXPECT_EQ(result->axes[0].kind, AxisKind::Unknown);
+  ASSERT_EQ(result->axes[0].subAxes.size(), 2u);
+  EXPECT_TRUE(isConstantIntValue(result->axes[0].subAxes[0].stride, 0));
+  EXPECT_TRUE(isConstantIntValue(result->axes[0].subAxes[1].stride, 1));
+  EXPECT_EQ(result->axes[1].kind, AxisKind::Structured);
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisShape, GroupedReshapeSplitsAtSubAxisBoundary) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module { tt.func @split(%x:tensor<4x4xi64>) {
+      %r="tt.reshape"(%x) {tag="reshape"} :
+        (tensor<4x4xi64>) -> tensor<2x8xi64>
+      tt.return
+    } })mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder b(&context);
+  PtrAnalysis analysis(b);
+  auto input = buildOffsetInfo(f.getArgument(0), b);
+  ASSERT_TRUE(succeeded(input));
+  input->scalarOffset = b.getIndexAttr(0);
+  input->axes[0] = AxisInfo(AxisKind::Unknown, b.getIndexAttr(0));
+  input->axes[0].subAxes = {{2, b.getIndexAttr(128)},
+                            {2, b.getIndexAttr(4)}};
+  input->axes[1] = AxisInfo(AxisKind::Structured, b.getIndexAttr(1));
+  ASSERT_TRUE(succeeded(
+      analysis.setInfo(f.getArgument(0), PtrInfo{{}, std::move(*input)})));
+
+  auto result = test::getOffsets(analysis.analyze(tagged(f, "reshape")));
+  ASSERT_TRUE(succeeded(result));
+  ASSERT_EQ(result->axes.size(), 2u);
+  ASSERT_EQ(result->axes[0].subAxes.size(), 1u);
+  EXPECT_EQ(result->axes[0].subAxes.front().shape, 2);
+  EXPECT_TRUE(isConstantIntValue(result->axes[0].subAxes.front().stride, 128));
+  EXPECT_EQ(result->axes[0].kind, AxisKind::Structured);
+  ASSERT_EQ(result->axes[1].subAxes.size(), 2u);
+  EXPECT_EQ(result->axes[1].subAxes[0].shape, 2);
+  EXPECT_EQ(result->axes[1].subAxes[1].shape, 4);
+  EXPECT_EQ(result->axes[1].kind, AxisKind::Structured);
+  EXPECT_TRUE(succeeded(verify(*module)));
+}
+
 TEST(PtrAnalysisShape, UniformReshapeRemainsInvariant) {
   MLIRContext context;
   load(context);

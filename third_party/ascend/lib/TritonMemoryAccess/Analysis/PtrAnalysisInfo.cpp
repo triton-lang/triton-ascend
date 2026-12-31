@@ -569,6 +569,88 @@ tryReshapeContiguousAxes(const OffsetInfo &sourceInfo,
   return result;
 }
 
+// Re-group source axes at proven sub-axis boundaries. This preserves
+// mixed-radix subAxes, including an Unknown residual or a repeated zero-stride
+// digit, without inventing a coordinate map for a target axis that cuts
+// through a source digit.
+static std::optional<SmallVector<AxisInfo>> tryReshapeGroupedAxes(
+    const OffsetInfo &sourceInfo, RankedTensorType sourceType,
+    RankedTensorType targetType, OpBuilder &builder) {
+  if (!sourceType.hasStaticShape() || !targetType.hasStaticShape() ||
+      sourceType.getEncoding() != targetType.getEncoding())
+    return std::nullopt;
+
+  SmallVector<unsigned> sourceAxes;
+  for (auto [axis, size] : llvm::enumerate(sourceType.getShape())) {
+    if (size <= 0)
+      return std::nullopt;
+    if (size != 1)
+      sourceAxes.push_back(axis);
+  }
+
+  // Flatten only at proven sub-axis boundaries. A target dimension may cut a
+  // source axis between two digits, but never through one digit. This keeps
+  // the mixed-radix coordinate map exact while still handling cases such as
+  // (2x2)x4 -> 2x8.
+  SmallVector<SubAxisInfo> digits;
+  SmallVector<int64_t> digitExtents;
+  digits.reserve(sourceAxes.size());
+  digitExtents.reserve(sourceAxes.size());
+  bool hasGroupedSourceAxis = false;
+  for (unsigned axis : sourceAxes) {
+    const auto &info = sourceInfo.axes[axis];
+    if (info.subAxes.empty()) {
+      if (info.kind == AxisKind::Unknown)
+        return std::nullopt;
+      digits.push_back({sourceType.getDimSize(axis), info.stride});
+      digitExtents.push_back(sourceType.getDimSize(axis));
+      continue;
+    }
+    hasGroupedSourceAxis = true;
+    int64_t product = 1;
+    for (const auto &sub : info.subAxes) {
+      if (sub.shape <= 0 || __builtin_mul_overflow(product, sub.shape,
+                                                  &product))
+        return std::nullopt;
+    }
+    if (product != sourceType.getDimSize(axis))
+      return std::nullopt;
+    for (const auto &sub : info.subAxes) {
+      digits.push_back(sub);
+      digitExtents.push_back(sub.shape);
+    }
+  }
+  if (!hasGroupedSourceAxis)
+    return std::nullopt;
+
+  SmallVector<AxisInfo> result;
+  result.reserve(targetType.getRank());
+  unsigned sourceCursor = 0;
+  for (int64_t targetSize : targetType.getShape()) {
+    if (targetSize == 1) {
+      result.push_back(makeInvariantAxisInfo(builder));
+      continue;
+    }
+    if (targetSize <= 0)
+      return std::nullopt;
+    int64_t product = 1;
+    SmallVector<SubAxisInfo> targetDigits;
+    while (sourceCursor < digits.size() && product < targetSize) {
+      if (__builtin_mul_overflow(product, digitExtents[sourceCursor],
+                                 &product) || product > targetSize)
+        return std::nullopt;
+      targetDigits.push_back(digits[sourceCursor]);
+      ++sourceCursor;
+    }
+    if (product != targetSize || targetDigits.empty())
+      return std::nullopt;
+    result.push_back(buildAxisInfo(std::move(targetDigits), builder));
+  }
+  if (sourceCursor != digits.size())
+    return std::nullopt;
+  return result;
+}
+
 OffsetInfo reshapeOffsetInfo(OpFoldResult complete, RankedTensorType targetType,
                              const OffsetInfo &sourceInfo, OpBuilder &builder) {
   auto fromType = cast<RankedTensorType>(sourceInfo.valueType);
@@ -607,6 +689,12 @@ OffsetInfo reshapeOffsetInfo(OpFoldResult complete, RankedTensorType targetType,
         info.axes.push_back(sourceInfo.axes[sourceAxis++]);
       }
     }
+    return info;
+  }
+
+  if (auto axes = tryReshapeGroupedAxes(sourceInfo, fromType, targetType,
+                                        builder)) {
+    info.axes = std::move(*axes);
     return info;
   }
 

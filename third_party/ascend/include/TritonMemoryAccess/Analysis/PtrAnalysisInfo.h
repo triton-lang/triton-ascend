@@ -196,8 +196,8 @@ PtrInfo refineDivRem(Value value, const PtrInfo &lhsInfo,
 // Offset shape transformations.
 /// Source facts must match the source value, and shape parameters must follow
 /// the verified operation. Reshape preserves uniformity, contiguous affine
-/// axes, and axes changed only by inserting or removing unit dimensions. Other
-/// axis facts remain unknown while fullOffsets stays exact.
+/// axes, and sub-axis digits that are only regrouped at their boundaries.
+/// Other axis facts remain unknown while fullOffsets stays exact.
 OffsetInfo reshapeOffsetInfo(OpFoldResult complete, RankedTensorType targetType,
                              const OffsetInfo &sourceInfo, OpBuilder &builder);
 /// Slice keeps complete offsets and known origin/stride facts for dynamic

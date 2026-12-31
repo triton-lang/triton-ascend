@@ -48,6 +48,7 @@ API                           AVE op
 ``ppack`` / ``punpack``        ``ave.hir.preg.pack`` / ``ave.hir.preg.unpack``
 ``pintlv`` / ``pdintlv``       ``ave.hir.preg.interleave`` / ``ave.hir.preg.deinterleave``
 ``vselr``                     ``ave.hir.vselr`` (bitwise register gather)
+``vcumminloc``                ``ave.hir.vselr`` / ``ave.hir.vmin``
 ``vcgadd/max/min``            ``ave.hir.group_reduction`` (Ascend950 only)
 ============================  ==========================================
 
@@ -169,6 +170,7 @@ __all__ = [
     "vcadd",
     "vcmax",
     "vcmin",
+    "vcumminloc",
     "vcmp",
     "vpack",
     "vreduce_min",
@@ -3444,6 +3446,67 @@ def vselr(src, index, mask=None, mode=MODE.ZEROING, _semantic=None):
     _check_mode(mode)
     mask = _mask_for(mask, lanes, _semantic)
     return vector(_semantic.builder.create_simd_vselr(src.handle, index.handle, mask.handle), src.type)
+
+
+@builtin
+def vcumminloc(src: vector, segment_size: tl.constexpr = 64, _semantic=None) -> tuple[vector, vector]:
+    """
+    Inclusive prefix minimum and its rightmost index in each segment.
+
+    Each consecutive group of ``segment_size`` lanes starts a new scan.
+    Equal values, including signed zeros, select the later lane. NaNs take
+    precedence over numbers and the latest NaN wins. The selected float32
+    bits are preserved.
+
+    :param src: Full 64-lane float32 or int32 register.
+    :param segment_size: Compile-time power of two in [1, 64].
+    :return: Pair of minimum values (same type as ``src``) and zero-based
+        int32 indices relative to the start of each segment.
+    """
+    _require_vector(src, "src")
+    if src.type.lanes != 64 or src.dtype not in (tl.float32, tl.int32):
+        raise ValueError(f"vcumminloc requires a 64-lane float32 or int32 register, got {src.type}")
+    size = _unwrap_if_constexpr(segment_size)
+    if type(size) is not int or size not in (1, 2, 4, 8, 16, 32, 64):
+        raise ValueError("vcumminloc segment_size must be a compile-time power of two in [1, 64]")
+    if size == 1:
+        return src, vdup(0, tl.int32, _semantic=_semantic)
+
+    lane = vci(0, _semantic=_semantic)
+    if size == 64:
+        start = vdup(0, tl.int32, _semantic=_semantic)
+    else:
+        # Clear the low log2(size) bits to get each lane's segment start.
+        start = vand(lane, vdup(-size, tl.int32, _semantic=_semantic), _semantic=_semantic)
+
+    key = src
+    if src.dtype == tl.float32:
+        # Signed magnitude maps both zeros to 0 and leaves INT32_MIN below -inf for all NaNs.
+        bits = vbitcast(src, "int32", _semantic=_semantic)
+        magnitude = vand(bits, vdup(0x7fffffff, tl.int32, _semantic=_semantic), _semantic=_semantic)
+        negative = vcmps(bits, 0, op=CMP.LT, _semantic=_semantic)
+        key = vsel(negative, vmuls(magnitude, -1, _semantic=_semantic), magnitude, _semantic=_semantic)
+        isnan = vcmps(magnitude, 0x7f800000, op=CMP.GT, _semantic=_semantic)
+        key = vsel(isnan, vdup(-(1 << 31), tl.int32, _semantic=_semantic), key, _semantic=_semantic)
+
+    # Double the covered prefix each round. Clamp gathers to the segment
+    # start and keep the newer (right) window on ties.
+    index = lane
+    for step in range(size.bit_length() - 1):
+        left = vmax(vadds(lane, -(1 << step), _semantic=_semantic), start, _semantic=_semantic)
+        perm = vbitcast(left, "uint32", _semantic=_semantic)
+        left_key = vselr(key, perm, _semantic=_semantic)
+        left_index = left if step == 0 else vselr(index, perm, _semantic=_semantic)
+        keep = vcmp(key, left_key, op=CMP.LE, _semantic=_semantic)
+        key = vmin(key, left_key, _semantic=_semantic)
+        index = vsel(keep, index, left_index, _semantic=_semantic)
+
+    values = key
+    if src.dtype == tl.float32:
+        values = vselr(src, vbitcast(index, "uint32", _semantic=_semantic), _semantic=_semantic)
+    if size != 64:
+        index = vsub(index, start, _semantic=_semantic)
+    return values, index
 
 
 def _group_reduce_native(kind, src, mask, mode, _semantic):

@@ -271,15 +271,37 @@ def _last(sem):
 def test_exports_and_module_mode_constants():
     for name in ("MODE", "POS", "vdiv", "vmax", "vmin", "vmaxs", "vexp", "vdup", "vdups", "vdupv", "vabs", "vneg",
                  "vnot", "vrelu", "vsqrt", "vabsdif", "vexpdif", "vpack", "vshl", "vshls", "vshr", "vshrs", "vlrelu",
-                 "vprelu"):
+                 "vprelu", "vcumminloc"):
         assert name in simd.__all__, f"{name} missing from simd.__all__"
         assert hasattr(simd, name), f"{name} missing from simd"
     assert simd.MODE.ZEROING == "MODE_ZEROING"
     assert simd.MODE.MERGING == "MODE_MERGING"
 
 
+@pytest.mark.parametrize(
+    "size",
+    [-1, 0, 3, 63, 128, True, 2.0, "8", None,
+     tl.constexpr(6), tl.tensor(_Handle("n"), tl.int32)])
+def test_vcumminloc_invalid_segment_size(size):
+    with pytest.raises(ValueError, match="vcumminloc segment_size"):
+        simd.vcumminloc(_vec(64, tl.float32), size, _semantic=_NoBuilder())
+
+
+def test_vcumminloc_invalid_source():
+    with pytest.raises(TypeError, match="src must be a tla.vector"):
+        simd.vcumminloc(1, _semantic=_NoBuilder())
+    for src in (_vec(32, tl.float32), _vec(64, tl.uint32), _vec(128, tl.float16), _mask(64)):
+        with pytest.raises(ValueError, match="64-lane float32 or int32"):
+            simd.vcumminloc(src, _semantic=_NoBuilder())
+
+
 def test_signatures_match_api_list():
     import inspect
+
+    p = inspect.signature(simd.vcumminloc).parameters
+    assert list(p) == ["src", "segment_size", "_semantic"]
+    assert p["segment_size"].default == 64
+    assert _triton_is_builtin(simd.vcumminloc)
 
     p = inspect.signature(simd.vdiv).parameters
     assert list(p) == ["src0", "src1", "mask", "mode", "precision", "_semantic"]

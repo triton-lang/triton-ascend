@@ -2069,7 +2069,7 @@ void init_tla_builder(py::module &&m) {
           [](TLABuilder &self, Value src, Value dst, bool isTransposed) {
             checkDmaBuffers(src, dst);
             self.create<hivm::LoadMXScaleOp>(TypeRange{}, src, dst,
-                                             isTransposed);
+                                             isTransposed, mlir::UnitAttr{});
           },
           py::arg("src"), py::arg("dst"), py::arg("is_transposed") = false)
       .def("create_scope_op",

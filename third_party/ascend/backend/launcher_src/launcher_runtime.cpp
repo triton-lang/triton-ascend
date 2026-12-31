@@ -226,7 +226,26 @@ static cann_error execute(Invocation &call) {
   return ret;
 }
 
-static int enqueue(std::shared_ptr<Invocation> call) {
+class ScopedGilRelease {
+public:
+  explicit ScopedGilRelease(bool fromPython) {
+    if (fromPython)
+      state = PyEval_SaveThread();
+  }
+
+  ~ScopedGilRelease() {
+    if (state)
+      PyEval_RestoreThread(state);
+  }
+
+  ScopedGilRelease(const ScopedGilRelease &) = delete;
+  ScopedGilRelease &operator=(const ScopedGilRelease &) = delete;
+
+private:
+  PyThreadState *state = nullptr;
+};
+
+static int enqueue(std::shared_ptr<Invocation> call, bool fromPython = false) {
   if (!call->grid.logicalBlocks)
     return 0;
   const auto &spec = call->plan->spec;
@@ -256,6 +275,8 @@ static int enqueue(std::shared_ptr<Invocation> call) {
         return static_cast<cann_error>(1);
       }
     };
+    // Let Python callbacks run while TorchNPU waits for queue space.
+    ScopedGilRelease gilRelease(fromPython);
     submit(std::move(handler), call->name.c_str());
     return 0;
   }
@@ -642,7 +663,7 @@ PyObject *launch(PyObject *self, PyObject *const *args, Py_ssize_t count) {
     }
     if (!launchHook(args[7], args[6]))
       return nullptr;
-    int ret = enqueue(std::move(call));
+    int ret = enqueue(std::move(call), /*fromPython=*/true);
     if (ret) {
       PyErr_Format(PyExc_RuntimeError, "CANN launch failed with error 0x%x",
                    ret);

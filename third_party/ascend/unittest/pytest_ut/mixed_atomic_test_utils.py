@@ -4,11 +4,15 @@ from triton.backends.ascend.utils import AscendArchGen, arch_generation
 
 
 def xfail_nested_atomic_error(error, *, floating_point):
-    if error.stage_name != "ConvertLinalgIRToBinary":
+    stage = getattr(error, "stage_name", "")
+    message = str(error)
+    # Some compiler installations omit stage_name while retaining the stage
+    # marker in the formatted diagnostic. Keep the same binary-stage scope in
+    # either representation.
+    if stage != "ConvertLinalgIRToBinary" and "[ConvertLinalgIRToBinary]" not in message:
         return
 
-    arch = triton.runtime.driver.active.get_current_target().arch
-    message = str(error)
+    arch = str(triton.runtime.driver.active.get_current_target().arch)
     # TODO: Remove these checks once NPU IR fixes the two failures seen in 1223.
     # On A2/A3, TileCubeVectorLoop exposes a pointer_cast to NormalizeToTensorOp.
     # NPU IR has emitted both "unexpected value" and "unexpected defOp" for

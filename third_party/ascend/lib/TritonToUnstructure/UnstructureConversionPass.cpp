@@ -959,9 +959,12 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   int64_t sizeInByte = getTypeSizeInByte(resultElementType);
 
   int64_t continuousSize = sizeInByte;
+  unsigned innerStructuredBegin = 0;
   for (int i = rank - 1; i >= 0; i--) {
-    if (!structuredAxes[i])
+    if (!structuredAxes[i]) {
+      innerStructuredBegin = i + 1;
       break;
+    }
     continuousSize *= resultShape[i];
   }
 
@@ -971,9 +974,15 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
       discreteSize *= resultShape[i];
   }
 
-  // Force scalarize if memory is not aligned
+  // Keep only the trailing structured segment when continuousSize is not a
+  // multiple of 32 bytes.
   if (continuousSize % 32 != 0) {
-    llvm::fill(structuredAxes, false);
+    std::fill(structuredAxes.begin(),
+              structuredAxes.begin() + innerStructuredBegin, false);
+    // The retained segment contains no axis with extent greater than one, so
+    // a partially structured access would still hold a single element.
+    if (innerStructuredBegin > 0 && continuousSize == sizeInByte)
+      llvm::fill(structuredAxes, false);
   }
 
   LLVM_DEBUG({

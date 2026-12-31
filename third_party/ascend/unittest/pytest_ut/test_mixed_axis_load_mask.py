@@ -174,3 +174,68 @@ def test_mixed_axis_row_gate(lower, upper, equality, gate):
     _mixed_axis_row_gate[(1, )](source.npu(), output, lower, upper, width, gate, equality, multibuffer=False)
     torch.npu.synchronize()
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
+def _gather_rows(src_ptr, index_ptr, out_ptr, num_out_rows, num_src_rows, hidden, ROWS: tl.constexpr,
+                 BLOCK_H: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    row_mask = rows < num_out_rows
+    index = tl.load(index_ptr + rows, mask=row_mask, other=-1).to(tl.int64)
+    valid = (index >= 0) & (index < num_src_rows)
+    for start in range(0, hidden, BLOCK_H):
+        columns = start + tl.arange(0, BLOCK_H)
+        mask = row_mask[:, None] & (columns[None, :] < hidden)
+        values = tl.load(src_ptr + index[:, None] * hidden + columns[None, :], mask=mask & valid[:, None], other=0.0)
+        tl.store(out_ptr + rows[:, None] * hidden + columns[None, :], values, mask=mask)
+
+
+def test_gather_rows_masked_indices():
+    hidden = 128
+    # Guard rows keep even the masked indices -1 and 5 inside the physical allocation.
+    backing = torch.arange(1, 7 * hidden + 1, dtype=torch.float16).reshape(7, hidden)
+    source = backing.npu()[1:-1]
+    indices = torch.tensor([4, -1, 2, 0, 3, 5, 1, -1], dtype=torch.int32)
+    expected = torch.zeros((len(indices), hidden), dtype=torch.float16)
+    valid = (indices >= 0) & (indices < len(source))
+    expected[valid] = backing[1:-1][indices[valid].long()]
+    output = torch.full_like(expected, -7.0, device="npu")
+    _gather_rows[(2, )](source, indices.npu(), output, len(indices), len(source), hidden, ROWS=4, BLOCK_H=128)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
+def _gather_batched_rows(src, ids, dst, num_src, num_out, width):
+    batch0 = tl.arange(0, 2).to(tl.int64)
+    batch1 = tl.arange(0, 2).to(tl.int64)
+    batch = batch0[:, None, None, None] * 2 + batch1[None, :, None, None]
+    row = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
+    in_output = row < num_out
+    index = tl.load(ids + row, mask=in_output, other=-1).to(tl.int64)
+    valid = (index >= 0) & (index < num_src)
+    for start in range(0, width, 64):
+        col = start + tl.arange(0, 64)
+        columns = col[None, None, None, :]
+        bounds = in_output[None, None, :, None] & (col < width)[None, None, None, :]
+        src_offset = batch * num_src * width + index[None, None, :, None] * width + columns
+        value = tl.load(src + src_offset, mask=bounds & valid[None, None, :, None], other=0.)
+        dst_offset = batch * num_out * width + row[None, None, :, None] * width + columns
+        tl.store(dst + dst_offset, value, mask=bounds)
+
+
+def test_batched_gather_rows_shared_indices():
+    num_src, width = 5, 93
+    ids = torch.tensor([4, -1, 0, 5, 2, 1, -1], dtype=torch.int32)
+    backing = torch.arange((4 * num_src + 2) * width, dtype=torch.float32).to(torch.float16).view(-1, width)
+    tables = backing[1:-1].view(2, 2, num_src, width)
+    expected = torch.zeros((2, 2, len(ids), width), dtype=tables.dtype)
+    valid = (ids >= 0) & (ids < num_src)
+    expected[:, :, valid] = tables[:, :, ids[valid].long()]
+
+    # Keep the masked source rows in the backing allocation and check the output tail.
+    src = backing.npu()[1:-1]
+    output = torch.full((4 * len(ids) + 4, width), -7., dtype=tables.dtype, device="npu")
+    _gather_batched_rows[(triton.cdiv(len(ids), 4), )](src, ids.npu(), output, num_src, len(ids), width)
+    result = output.cpu()
+    torch.testing.assert_close(result[:4 * len(ids)].view_as(expected), expected, rtol=0, atol=0)
+    assert torch.all(result[4 * len(ids):] == -7.)

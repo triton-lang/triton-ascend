@@ -490,24 +490,30 @@ private:
 
     int64_t run = contiguousRun(access.info, tile);
     const bool maskedTile = supportsMaskedTile(op, access, target, isVolatile);
-    // Use the ordinary i32/i64 address contract. Explicitly narrower
-    // arithmetic can lose its apparent pitch before sign extension.
-    const bool groupRows =
+    // Keep the existing masked-transfer route for every non-wrapping tile.
+    // Only the new bounds rewrite is limited to the exact capped-row mask
+    // understood by MaskAnalysis. Other residual predicates retain their
+    // original template, slice, or lane selection.
+    const bool maskedTransferCandidate =
         maskedTile && ptr::detail::hasNonWrappingAccessOffsets(
                           access.info.offsets.fullOffsets, /*addressWidth=*/32);
-    // Only refine before dispatch if it can unlock a whole transfer.
-    // Otherwise the template decision must see the original predicate.
-    auto refineRows = [&] {
+    const bool rowBoundsCandidate =
+        maskedTransferCandidate && access.mask.residual &&
+        access.mask.canFoldCappedRows();
+    const bool wholeLayout =
+        maskedTransferCandidate && access.hasBlockLayout();
+    auto applyRowBounds = [&]() {
       auto &builder = analysis.getBuilder();
       OpBuilder::InsertionGuard guard(builder);
       builder.setInsertionPointAfterValue(op.getMask());
-      access.mask.foldCappedRows(op.getLoc(), builder);
+      if (!access.mask.foldCappedRows(op.getLoc(), builder))
+        return false;
+      return true;
     };
-    const bool wholeLayout = groupRows && access.hasBlockLayout();
-    if (wholeLayout && access.mask.residual)
-      refineRows();
-    const bool whole =
-        wholeLayout ? !access.mask.residual : canCopyWhole(op, access);
+    if (wholeLayout && rowBoundsCandidate)
+      applyRowBounds();
+    const bool whole = wholeLayout ? !access.mask.residual
+                                   : canCopyWhole(op, access);
     // Keep unit dimensions on indexed table loads, including their
     // single-row fallback. A regular tile with a per-row predicate still
     // uses its original vector views.
@@ -546,7 +552,7 @@ private:
     if (whole)
       return emitSIMDAccess();
     axes = getSIMDCopyAxes(op, access, target, isVolatile, run,
-                           table && groupRows);
+                           table && maskedTransferCandidate);
     if constexpr (std::is_same_v<Op, LoadOp>) {
       if (target.requiresCube) {
         int64_t width = axes.empty() ? 1 : run;
@@ -566,8 +572,8 @@ private:
         supportsIndirectTemplate(op, access, isVolatile) &&
         preferIndirectTemplate(op, access, axes, run, parallelRows))
       return emitIndirectTemplate(op, adaptor, access.info, isVolatile, rw);
-    if (table && groupRows && axes.size() == 2 && access.mask.residual)
-      refineRows();
+    if (table && rowBoundsCandidate && axes.size() == 2 && access.mask.residual)
+      applyRowBounds();
     return emitSIMDAccess();
   }
 

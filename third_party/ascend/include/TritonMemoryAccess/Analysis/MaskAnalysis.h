@@ -291,7 +291,8 @@ struct MaskDecomposition {
 
   /// Fold a capped signed comparison on the leading axis into bounds if
   /// its active lanes form one interval, including across signed wrap.
-  void foldCappedRows(Location loc, OpBuilder &builder);
+  bool canFoldCappedRows() const;
+  bool foldCappedRows(Location loc, OpBuilder &builder);
 };
 
 /// Split conjunctions, including through shape operations, and parse their

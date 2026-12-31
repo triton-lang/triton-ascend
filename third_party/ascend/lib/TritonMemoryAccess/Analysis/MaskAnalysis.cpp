@@ -1354,67 +1354,93 @@ MaskDecomposition decomposeMask(Value mask, Location loc,
   return result;
 }
 
-// A dynamic tile origin need not be aligned to the length of the range.
-// For (base + [0, n)) < min(limit, cap), a low enough cap excludes every
-// pre-wrap lane of a wrapping tile. The active lanes then form one interval
-// even when the addition crosses INT32_MAX. Keep this local to memory
-// bounds: treating the comparison as an ordinary prefix would lose its start.
-void MaskDecomposition::foldCappedRows(Location loc, OpBuilder &builder) {
-  auto tile = residual ? dyn_cast<RankedTensorType>(residual.getType())
-                       : RankedTensorType();
+namespace {
+struct CappedRowsMatch {
+  Value base;
+  Value upper;
+  int64_t size;
+  int64_t lastSafe;
+};
+
+std::optional<CappedRowsMatch>
+matchCappedRows(const MaskDecomposition &decomposition) {
+  auto tile = decomposition.residual
+                  ? dyn_cast<RankedTensorType>(decomposition.residual.getType())
+                  : RankedTensorType();
   if (!tile || !tile.hasStaticShape() || tile.getRank() == 0)
-    return;
-  Value pred = residual;
+    return std::nullopt;
   int64_t n = tile.getDimSize(0);
   if (n < 2 || n > INT32_MAX ||
-      (bounds && (!isConstantIntValue(bounds->offsets[0], 0) ||
-                  !isConstantIntValue(bounds->dims[0], n))))
-    return;
+      (decomposition.bounds &&
+       (!isConstantIntValue(decomposition.bounds->offsets[0], 0) ||
+        !isConstantIntValue(decomposition.bounds->dims[0], n))))
+    return std::nullopt;
+  Value pred = decomposition.residual;
   // An expansion at axis zero would move the compared range off the row axis.
   while (auto *op = pred.getDefiningOp()) {
     if (auto expand = dyn_cast<ExpandDimsOp>(op); expand && !expand.getAxis())
-      return;
+      return std::nullopt;
     if (!isa<BroadcastOp, ExpandDimsOp>(op))
       break;
     pred = op->getOperand(0);
   }
   auto cmp = pred.getDefiningOp<arith::CmpIOp>();
   if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+      !isa<RankedTensorType>(pred.getType()) ||
       cast<RankedTensorType>(pred.getType()).getRank() != 1)
-    return;
+    return std::nullopt;
   auto upper = cmp.getRhs().getDefiningOp<SplatOp>();
   if (!upper || !upper.getSrc().getType().isInteger(32))
-    return;
-  Value origin;
-  auto range = ptr::detail::matchShiftedUnitRange(cmp.getLhs(), origin);
+    return std::nullopt;
+  Value base;
+  auto range = ptr::detail::matchShiftedUnitRange(cmp.getLhs(), base);
   if (!range || range.getStartAttr().getInt() != 0 ||
       range.getEndAttr().getInt() != n)
-    return;
-  auto base = origin.getDefiningOp<SplatOp>();
+    return std::nullopt;
+  auto baseSplat = base.getDefiningOp<SplatOp>();
   auto limit = upper.getSrc().getDefiningOp<arith::MinSIOp>();
-  if (!base || !limit)
-    return;
+  if (!baseSplat || !limit)
+    return std::nullopt;
   int64_t lastSafe = INT32_MAX - (n - 1);
   if (llvm::none_of(limit->getOperands(), [&](Value operand) {
         auto cap = getConstantIntValue(operand);
         return cap && *cap <= lastSafe;
       }))
-    return;
+    return std::nullopt;
+  return CappedRowsMatch{baseSplat.getSrc(), upper.getSrc(), n, lastSafe};
+}
+} // namespace
 
+bool MaskDecomposition::canFoldCappedRows() const {
+  return matchCappedRows(*this).has_value();
+}
+
+// A dynamic tile origin need not be aligned to the length of the range.
+// For (base + [0, n)) < min(limit, cap), a low enough cap excludes every
+// pre-wrap lane of a wrapping tile. The active lanes then form one interval
+// even when the addition crosses INT32_MAX. Keep this local to memory
+// bounds: treating the comparison as an ordinary prefix would lose its start.
+bool MaskDecomposition::foldCappedRows(Location loc, OpBuilder &builder) {
+  auto match = matchCappedRows(*this);
+  if (!match)
+    return false;
+  auto tile = residual ? dyn_cast<RankedTensorType>(residual.getType())
+                       : RankedTensorType();
   auto constant = [&](int64_t value) -> Value {
     return builder.create<arith::ConstantIntOp>(loc, value, 32);
   };
-  Value first = base.getSrc();
+  Value first = match->base;
   Value wraps = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
-                                              first, constant(lastSafe));
+                                              first, constant(match->lastSafe));
   Value skip = builder.create<arith::SubIOp>(loc, constant(INT32_MIN), first);
   Value start = builder.create<arith::SelectOp>(loc, wraps, skip, constant(0));
   first = builder.create<arith::AddIOp>(loc, first, start);
-  Value end = builder.create<arith::MaxSIOp>(loc, first, upper.getSrc());
+  Value end = builder.create<arith::MaxSIOp>(loc, first, match->upper);
   // The distance from INT32_MIN can exceed INT32_MAX. Clip it as unsigned
   // before the index cast. Only start and count are used for addressing.
   Value distance = builder.create<arith::SubIOp>(loc, end, first);
-  Value remaining = builder.create<arith::SubIOp>(loc, constant(n), start);
+  Value remaining =
+      builder.create<arith::SubIOp>(loc, constant(match->size), start);
   Value count = builder.create<arith::MinUIOp>(loc, distance, remaining);
   if (!bounds) {
     bounds.emplace();
@@ -1430,6 +1456,7 @@ void MaskDecomposition::foldCappedRows(Location loc, OpBuilder &builder) {
   bounds->dims[0] = index(count);
   residual = {};
   residualInvariantAxes.clear();
+  return true;
 }
 
 bool isExactAccessMask(Value mask) {

@@ -29,9 +29,23 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import sysconfig
 
 _EXT_MOD = None
+
+
+def _resolve_python_include() -> str:
+    for candidate in (
+            sysconfig.get_path("include"),
+            sysconfig.get_config_var("INCLUDEPY"),
+            sysconfig.get_config_var("CONFINCLUDEPY"),
+            str(Path(sys.base_prefix) / "Headers"),
+            str(Path(sys.prefix) / "Headers"),
+    ):
+        if candidate and (Path(candidate) / "Python.h").is_file():
+            return str(candidate)
+    return str(sysconfig.get_path("include") or "")
 
 
 def _find_cpp_source() -> Path:
@@ -79,7 +93,7 @@ def load_ccu_ext():
             try:
                 if not so_path.is_file():
                     tmp_so = cache_dir / f"_C_ascend_ccu_{digest}.tmp.{os.getpid()}{ext_suffix}"
-                    py_inc = sysconfig.get_path("include")
+                    py_inc = _resolve_python_include()
                     cmd = [
                         _resolve_cxx(),
                         "-O3",

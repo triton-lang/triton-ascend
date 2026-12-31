@@ -113,6 +113,18 @@ class CcuProgramBuilder:
     def args(self, count: int) -> tuple[int, ...]:
         return tuple(self.arg(i) for i in range(count))
 
+    def bind_arg_subset(self, total_args: int, used_indices: list[int] | tuple[int, ...]) -> dict[int, int]:
+        """Load ``0 .. total_args - 1`` in ascending order, sharing one sink XN across unused indices."""
+        used_map: dict[int, int] = {int(idx): self._ext.var_alloc() for idx in dict.fromkeys(used_indices)}
+        sink_var: int | None = self._ext.var_alloc() if len(used_map) < int(total_args) else None
+        for idx in range(int(total_args)):
+            dst = used_map.get(idx)
+            if dst is None:
+                assert sink_var is not None
+                dst = sink_var
+            self._ext.load_arg(dst, idx)
+        return used_map
+
     def event(self) -> int:
         return self._ext.event_alloc()
 
@@ -197,11 +209,14 @@ class CcuProgramBuilder:
     def notify_wait(self, channel: int, slot: int = CCU_NOTIFY_DONE, val: int = 1) -> None:
         self._ext.notify_wait(channel, int(slot), int(val))
 
-    def barrier_all(self, channels: tuple[int, ...] | list[int], slot: int = CCU_NOTIFY_DONE) -> None:
+    def barrier_all(self, channels: tuple[int, ...] | list[int], slot: int = CCU_NOTIFY_DONE, mask: int = 1) -> None:
+        mask_i = int(mask)
+        if not (1 <= mask_i <= 0xFFFF):
+            raise ValueError(f"CCU notify mask must be in [1, 0xFFFF], got {mask}")
         for ch in channels:
-            self._ext.notify_record(ch, int(slot), 1)
+            self._ext.notify_record(ch, int(slot), mask_i)
         for ch in channels:
-            self._ext.notify_wait(ch, int(slot), 1)
+            self._ext.notify_wait(ch, int(slot), mask_i)
 
     @contextmanager
     def if_block(self, var: int, imm: int, cond: int = CCU_COND_EQ, label: str | None = None):
@@ -218,7 +233,13 @@ class CcuProgramBuilder:
         timeout_iters: int = 50_000_000,
         reset_to_zero: bool = True,
     ) -> int:
-        """Spin in IO-Die CCU hardware until ``*flag_ptr_var != 0`` via coherent L2."""
+        """Spin in IO-Die CCU hardware until ``*flag_ptr_var != 0`` via coherent L2.
+
+        Returns ``v_flag`` (``1`` on normal producer wakeup, ``2`` if ``timeout_iters``
+        expired). When ``reset_to_zero`` is True, normal wakeup resets ``*flag_ptr_var``
+        to ``0`` while a timeout writes ``2`` back to ``*flag_ptr_var`` so host error
+        checks can distinguish timeout from normal completion.
+        """
         v_flag = self.var(0)
         v_cnt = self.var(0)
         v_one = self.var(1)
@@ -228,13 +249,18 @@ class CcuProgramBuilder:
         self._ext.dowhile_begin(spin_lbl)
         self.load_gm(flag_ptr_var, v_flag, 1)
         self.add(v_cnt, v_one, dst_var=v_cnt)
-        with self.if_block(v_cnt, int(timeout_iters), CCU_COND_EQ, label=tmo_lbl):
-            self.assign_imm(v_flag, 2)
+        with self.if_block(v_flag, 0, CCU_COND_EQ, label=self._next_label("l2chk")):
+            with self.if_block(v_cnt, int(timeout_iters), CCU_COND_EQ, label=tmo_lbl):
+                self.assign_imm(v_flag, 2)
         self._ext.dowhile_end(v_flag, 0, CCU_COND_EQ, spin_lbl)
 
         if reset_to_zero:
             v_zero = self.var(0)
-            self.store_gm(flag_ptr_var, v_zero, 1)
+            v_two = self.var(2)
+            with self.if_block(v_flag, 1, CCU_COND_EQ, label=self._next_label("l2ok")):
+                self.store_gm(flag_ptr_var, v_zero, 1)
+            with self.if_block(v_flag, 2, CCU_COND_EQ, label=self._next_label("l2err")):
+                self.store_gm(flag_ptr_var, v_two, 1)
         return v_flag
 
 

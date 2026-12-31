@@ -34,7 +34,6 @@ jobs:
       contents: read
     env:
       PYTHON: python3.12
-      PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
 
     steps:
       - name: Checkout

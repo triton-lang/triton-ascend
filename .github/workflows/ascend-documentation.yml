@@ -163,7 +163,6 @@ jobs:
           - {name: a5, runs_on: linux-amd64-a5-2, cann_version: '9.1.0', chip_type: '950', os: ubuntu22.04, python_version: '3.12'}
     env:
       PYTHON: "python${{ matrix.config.python_version }}"
-      PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
 
     steps:
       - name: Checkout

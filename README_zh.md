@@ -85,15 +85,11 @@ pip install triton-ascend
 
 ### Nightly包安装
 
-我们提供每周更新的Nightly测试包，安装命令如下：
+从[Nightly包列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中选择并指定版本，避免pip选择正式版。以下命令以`3.6.1.dev2`为例。
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
-
-> 注意：若已安装正式版`triton-ascend`，pip可能提示`Requirement already satisfied`并保留旧版本。请先执行`pip uninstall -y triton-ascend triton`，或在命令中显式指定nightly版本。
-
-所有Nightly包可在[历史列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中查看。
 
 > 注意：Nightly包为测试版本，不建议生产环境使用。
 
@@ -120,7 +116,7 @@ pip install ninja cmake wheel pybind11 # build-time dependencies
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 git checkout main
-pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
+pip install -e .
 ```
 
 > 提示：`pip install`传入`--no-build-isolation`参数，可加快无变更构建速度。

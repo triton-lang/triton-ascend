@@ -90,7 +90,7 @@ pip install ninja cmake wheel pybind11 # build-time dependencies
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 git checkout main
-pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
+pip install -e .
 ```
 
 > Tip: Pass `--no-build-isolation` to `pip install` to make nop builds faster.
@@ -386,13 +386,12 @@ python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
 
-**Note**: The gated test cases in `pytest_ut` keep evolving as features are developed, and some cases cover features not yet supported by the release version, so they are expected to fail on release versions. To run the full unit test suite, install the latest Nightly (daily build) test package first:
+**Note**: The gated test cases in `pytest_ut` keep evolving as features are developed, and some cases cover features not yet supported by the release version, so they are expected to fail on release versions.
+
+To run the full suite, choose a recent build from the [nightly package list](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/) and pin it explicitly so pip does not select a stable release. The following example installs `3.6.1.dev2`.
 
 ```bash
-# If a release version is already installed, uninstall it first (otherwise pip may keep the old version)
-pip uninstall -y triton-ascend triton
-# Install the latest Nightly package
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
 In addition, some test cases depend on third-party Python packages (such as `einops` and `scipy`); without them the corresponding cases cannot run, so install them as needed, for example: `pip install einops scipy`.
@@ -401,14 +400,15 @@ In addition, some test cases depend on third-party Python packages (such as `ein
 
 ## Installation FAQ
 
-### Question 1: An error "ERROR: No matching distribution found for torch==2.7.1+cpu" is reported when installing TorchNPU
+### Question 1: An error "ERROR: No matching distribution found for torch==2.10.0+cpu" is reported when installing TorchNPU
 
 **Solution:**
 
-You can try installing Torch manually first and then installing TorchNPU:
+On x86_64, install the CPU build of PyTorch before installing TorchNPU.
 
 ```bash
-pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+pip install torch_npu==2.10.0.post8
 ```
 
 ### Question 2: When compiling and installing Triton Ascend, if GCC < 9.4.0, the error "ld.lld: error: unable to find library -lstdc++fs" may be reported
@@ -436,7 +436,7 @@ Uninstall the corrupted Triton Ascend and reinstall it. Taking version 3.2.1 as 
 
 ```bash
 pip uninstall triton-ascend triton
-pip install triton-ascend==3.2.1
+pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 ### Question 4: Why does Triton Ascend 3.2.1 add a dependency on Triton?

@@ -47,7 +47,6 @@ jobs:
     env:
       PYTHON: "python3.10"
       PROTON_SKIP_PC_SAMPLING_TEST: 1
-      PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
     steps:
       # ── Checkout triton-ascend (full history + tags + submodules) ──────────
       - name: Checkout triton-ascend

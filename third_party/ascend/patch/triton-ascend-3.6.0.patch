@@ -513,7 +513,7 @@ index a3cf0ff0c..df22d9fe9 100644
      "void": 0,
  }
 diff --git a/python/triton/compiler/code_generator.py b/python/triton/compiler/code_generator.py
-index c572f81e3..4b4332368 100644
+index c572f81e3..fa25ec426 100644
 --- a/python/triton/compiler/code_generator.py
 +++ b/python/triton/compiler/code_generator.py
 @@ -10,8 +10,16 @@ from dataclasses import dataclass
@@ -661,7 +661,25 @@ index c572f81e3..4b4332368 100644
                  args[i] = language.core.constexpr(arg)
          args_cst = find_paths_if(args, lambda _, x: _is_constexpr(x))
          args_cst = {path: get_iterable_path(args, path) for path in args_cst}
-@@ -1340,6 +1394,11 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1305,12 +1359,11 @@ class CodeGenerator(ast.NodeVisitor):
+                 for arg in args
+             ]
+             prototype = ASTFunction([], arg_types, args_cst, dict())
+-            generator = CodeGenerator(self.context, prototype, fn.get_capture_scope(), module=self.module, jit_fn=fn,
+-                                      function_name=fn_name, function_types=self.function_ret_types,
+-                                      noinline=fn.noinline, file_name=file_name, begin_line=begin_line,
+-                                      options=self.builder.options, codegen_fns=self.builder.codegen_fns,
+-                                      module_map=self.builder.module_map, caller_context=caller_context,
+-                                      is_gluon=self.is_gluon)
++            generator = type(self)(self.context, prototype, fn.get_capture_scope(), module=self.module, jit_fn=fn,
++                                   function_name=fn_name, function_types=self.function_ret_types, noinline=fn.noinline,
++                                   file_name=file_name, begin_line=begin_line, options=self.builder.options,
++                                   codegen_fns=self.builder.codegen_fns, module_map=self.builder.module_map,
++                                   caller_context=caller_context, is_gluon=self.is_gluon)
+             try:
+                 generator.visit(fn.parse())
+             except Exception as e:
+@@ -1340,6 +1393,11 @@ class CodeGenerator(ast.NodeVisitor):
              return self.call_JitFunction(fn, args, kws)
          if (hasattr(fn, '__self__') and _is_triton_value(fn.__self__)) or language.core.is_builtin(fn) or isinstance(
                  fn, ConstexprFunction):
@@ -673,7 +691,7 @@ index c572f81e3..4b4332368 100644
              extra_kwargs = dict()
  
              if isinstance(fn, ConstexprFunction):
-@@ -1355,6 +1414,9 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1355,6 +1413,9 @@ class CodeGenerator(ast.NodeVisitor):
                  # builtin functions return plain tuples for readability
                  if isinstance(ret, tuple):
                      ret = language.tuple(ret)
@@ -683,7 +701,7 @@ index c572f81e3..4b4332368 100644
                  return ret
              except Exception as e:
                  if knobs.compilation.front_end_debugging:
-@@ -1594,6 +1656,7 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1594,6 +1655,7 @@ class CodeGenerator(ast.NodeVisitor):
          ttgl.static_print: static_executor(print),
          int: static_executor(int),
          len: static_executor(len),

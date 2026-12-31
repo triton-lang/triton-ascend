@@ -884,6 +884,29 @@ void DataDependencyAnalysisPass::analyzeExternalInputs(
   LOG_DEBUG("External input analysis complete.\n");
 }
 
+// Return the consumer core type for a use of a value. A loop init use is
+// classified by its tied yielded operand, not by the loop's result slots.
+static StringRef getUseCoreType(OpOperand &use) {
+  Operation *user = use.getOwner();
+  if (isa<scf::YieldOp>(user))
+    return getCoreTypeWithIndex(user, use.getOperandNumber());
+
+  if (isa<scf::ForOp, scf::WhileOp>(user)) {
+    auto loopOp = dyn_cast<LoopLikeOpInterface>(user);
+    BlockArgument iterArg = loopOp.getTiedLoopRegionIterArg(&use);
+    OpOperand *yielded =
+        iterArg ? loopOp.getTiedLoopYieldedValue(iterArg) : nullptr;
+    if (!yielded) {
+      LOG_DEBUG("Warning: [c->v] loop init operand has no tied yield.\n");
+      return "";
+    }
+    return getCoreTypeWithIndex(yielded->getOwner(),
+                                yielded->getOperandNumber());
+  }
+
+  return getCoreTypeWithIndex(user, 0);
+}
+
 // Analyze C->V
 void DataDependencyAnalysisPass::analyzeExternalOutputs(
     DataDependencyInfo &info) {
@@ -924,18 +947,10 @@ void DataDependencyAnalysisPass::analyzeExternalOutputs(
       auto [isAllTranspoesd, transposedYieldOp] =
           isAllTransposedInVector(output);
 
-      for (mlir::Operation *user : output.getUsers()) {
-        int outputIndex = 0;
-        if (isa<scf::YieldOp>(user)) {
-          for (unsigned i = 0; i < user->getNumOperands(); ++i) {
-            if (user->getOperand(i) == output) {
-              outputIndex = i;
-              break;
-            }
-          }
-        }
-        auto userCoreType = getCoreTypeWithIndex(user, outputIndex);
-        if ((userCoreType == "")) {
+      for (OpOperand &use : output.getUses()) {
+        Operation *user = use.getOwner();
+        StringRef userCoreType = getUseCoreType(use);
+        if (userCoreType == "") {
           LOG_DEBUG(
               "Warning: [c->v] Input value has no core type attribute.\n");
           continue;

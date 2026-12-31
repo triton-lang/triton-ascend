@@ -207,6 +207,8 @@ class CcuPipelinedMailbox:
         stages_per_launch: int = 1,
     ):
         import torch
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
 
         self.ctx = ctx
         if type(num_chunks) is not int or not 1 <= num_chunks <= 8:

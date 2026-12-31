@@ -136,6 +136,7 @@ def get_device_interface():
 @backend_strategy_registry.register("torch_npu", "get_device_interface")
 def get_device_interface():
     import torch
+    import torch_npu  # noqa: F401
     return torch.npu
 
 
@@ -148,6 +149,7 @@ def get_empty_tensor(size):
 @backend_strategy_registry.register("torch_npu", "get_empty_tensor")
 def get_empty_tensor(size):
     import torch
+    import torch_npu
     return torch.empty(size, dtype=torch.int32, device='npu')
 
 

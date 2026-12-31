@@ -107,6 +107,8 @@ def ccu_all_to_all_single(
     out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
+    if not hasattr(torch, "npu"):
+        import torch_npu  # noqa: F401
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
 
@@ -160,6 +162,8 @@ def ccu_all_to_all_v_gm(
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
     desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
 
+    if not hasattr(torch, "npu"):
+        import torch_npu  # noqa: F401
     caller_stream = torch.npu.current_stream()
     ctx.sync_entry_stream(caller_stream)
 
@@ -197,6 +201,8 @@ def ccu_all_gather_into_tensor(
     out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
+    if not hasattr(torch, "npu"):
+        import torch_npu  # noqa: F401
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
     did_aten_copy = False
@@ -240,6 +246,8 @@ def ccu_reduce_scatter_tensor(
     out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
+    if not hasattr(torch, "npu"):
+        import torch_npu  # noqa: F401
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
     in_view = input.view(w, -1)
@@ -283,6 +291,8 @@ def ccu_all_to_all_reduce(
     out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(peer_inputs)
 
+    if not hasattr(torch, "npu"):
+        import torch_npu  # noqa: F401
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
     if initialize_from_self:
@@ -335,6 +345,8 @@ def ccu_all_reduce(
     output.view(-1).copy_(pad_out[:numel])
     if async_op:
         ev = ctx.next_async_event()
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
         cs = torch.npu.current_stream()
         ev.record(cs)
         return CcuWork(cs, ev)

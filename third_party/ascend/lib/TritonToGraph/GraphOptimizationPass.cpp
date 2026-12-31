@@ -20,6 +20,7 @@
  * THE SOFTWARE.
  */
 
+#include "Rules/FoldDivRem.h"
 #include "Rules/FoldHistogramParking.h"
 #include "Rules/NarrowUnsignedTensor.h"
 #include "TritonToGraph/GraphOptimizationContext.h"
@@ -597,6 +598,11 @@ void GraphOptimizePass::runOnOperation() {
     rowPlans.clear();
     context.invalidate();
   }
+
+  // Keep the original uses visible to ConvertModuloToMask. Unwrapping an
+  // inner dynamic remainder can change lanes observed by an unmasked store.
+  for (triton::FuncOp function : module.getOps<triton::FuncOp>())
+    foldDivRemRecompositions(function);
 }
 
 } // namespace

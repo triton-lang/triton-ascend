@@ -249,9 +249,12 @@ public:
 
 private:
   Graph graph_;
+  llvm::DenseMap<int, Region *> blockRegion_;
 
   /// Builds edges representing execution order between blocks on the same core.
-  /// Adjacent participating blocks of the same core type follow IR order.
+  /// Only blocks in one control-flow region are ordered: a loop body can
+  /// execute zero times and a branch can be skipped, so textual block order
+  /// across regions is not an unconditional handshake.
   void buildIntraCoreExecutionOrderEdges(DataDependencyInfo &info,
                                          ModuleOp module) {
     llvm::DenseSet<int> cubeBlockSet;
@@ -273,32 +276,36 @@ private:
       addCrossCoreBlocks(dep);
     }
 
-    llvm::SmallVector<int> cubeBlockIds;
-    llvm::SmallVector<int> vectorBlockIds;
+    llvm::DenseMap<Region *, int> lastCubeBlock;
+    llvm::DenseMap<Region *, int> lastVectorBlock;
     llvm::DenseSet<int> seenBlockIds;
     module.walk<WalkOrder::PreOrder>([&](Operation *op) {
       auto blockId = CVPipeline::getOpBlockId(op);
-      if (!blockId || !seenBlockIds.insert(*blockId).second) {
+      if (!blockId) {
+        return;
+      }
+      blockRegion_.try_emplace(*blockId, op->getParentRegion());
+      if (!seenBlockIds.insert(*blockId).second) {
         return;
       }
       if (isa<scf::ForOp, scf::WhileOp>(op)) {
         return;
       }
+      auto connectInRegion = [&](llvm::DenseMap<Region *, int> &lastByRegion) {
+        Region *region = op->getParentRegion();
+        auto [it, inserted] = lastByRegion.try_emplace(region, *blockId);
+        if (!inserted) {
+          addEdge(it->second, *blockId);
+          it->second = *blockId;
+        }
+      };
       if (cubeBlockSet.contains(*blockId)) {
-        cubeBlockIds.push_back(*blockId);
+        connectInRegion(lastCubeBlock);
       }
       if (vectorBlockSet.contains(*blockId)) {
-        vectorBlockIds.push_back(*blockId);
+        connectInRegion(lastVectorBlock);
       }
     });
-
-    auto connectAdjacentBlocks = [&](const llvm::SmallVector<int> &blockIds) {
-      for (size_t i = 1; i < blockIds.size(); ++i) {
-        addEdge(blockIds[i - 1], blockIds[i]);
-      }
-    };
-    connectAdjacentBlocks(cubeBlockIds);
-    connectAdjacentBlocks(vectorBlockIds);
   }
 
   /// Builds edges representing dependencies between different cores and keeps
@@ -466,6 +473,13 @@ private:
     for (const auto &entry : graph_) {
       for (const Edge &edge : entry.second) {
         if (!edge.dependency || edge.dependency->loopDepth > 0) {
+          continue;
+        }
+        Region *producerRegion =
+            blockRegion_.lookup(edge.dependency->producerBlockId);
+        Region *consumerRegion =
+            blockRegion_.lookup(edge.dependency->consumerBlockId);
+        if (!producerRegion || producerRegion != consumerRegion) {
           continue;
         }
         bool isRedundant = false;

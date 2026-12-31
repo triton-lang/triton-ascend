@@ -299,6 +299,26 @@ def test_dynamic_cv_pipeline_is_enabled_only_on_a5(arch, requested, expected):
     assert options.enable_dynamic_cv_pipeline is expected
 
 
+def test_memory_access_pipeline_exposes_replayable_stages():
+    context = ir.context()
+    pm = ir.pass_manager(context)
+    compiler.ascend.passes.ttir.add_triton_memory_access(pm, True, "simd", True)
+
+    pipeline = pm.get_pipeline_str()
+    stages = pipeline.split("(", 1)[1].rsplit(")", 1)[0].split(",")
+    assert [stage.split("{", 1)[0].strip() for stage in stages] == [
+        "triton-decompose-pointers",
+        "triton-optimize-memory-access",
+        "triton-canonicalize-memory-access",
+        "triton-convert-memory-access",
+    ]
+    for stage in (stages[1], stages[3]):
+        options = stage.partition("{")[2].rstrip("}").split()
+        assert "compile-on-910-95=true" in options
+        assert "compile-mode=simd" in options
+        assert "force-explicit-load-transpose=true" in options
+
+
 def test_text_pipeline_uses_ttadapter_directly(backend, monkeypatch):
     options = backend.parse_options({})
     stages = {}
@@ -508,7 +528,7 @@ _load_metadata_by_callback = getattr(compiler, "__load_metadata_by_callback")
 
 
 class _FakeCallback:
-    """Stand in for a ctypes function pointer returning an int64 constant."""
+    """Stand in for a ctypes function pointer returning a constant."""
 
     def __init__(self, value):
         self.value = value
@@ -541,6 +561,11 @@ def test_metadata_is_read_before_the_callback_library_is_unloaded(monkeypatch):
     _load_metadata_by_callback("/nonexistent/libkernel.so", metadata)
 
     assert metadata == {"kernel_name": "triton_add", **_CALLBACK_METADATA}
+    for postfix in _CALLBACK_SYMBOLS:
+        symbol = getattr(lib, "triton_add" + postfix)
+        expected = compiler.ctypes.c_uint8 if postfix == "_infer_task_type_function" else compiler.ctypes.c_int64
+        assert symbol.restype is expected
+        assert symbol.argtypes == []
     assert len(closed) == 1
     handle, metadata_at_close = closed[0]
     # The handle must still be the one dlopen reported, and every callback must

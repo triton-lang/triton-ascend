@@ -1,5 +1,5 @@
-// RUN: triton-opt "--triton-to-linalg=compile-on-910-95=true" %s | FileCheck %s --check-prefix=CHECK
-// RUN: triton-opt "--triton-to-linalg=compile-on-910-95=false" %s | FileCheck %s --check-prefix=A2A3 --implicit-check-not=inplace_outs
+// RUN: triton-opt --triton-memory-access=compile-on-910-95=true --triton-to-linalg=compile-on-910-95=true %s | FileCheck %s --check-prefix=CHECK
+// RUN: triton-opt --triton-memory-access=compile-on-910-95=false --triton-to-linalg=compile-on-910-95=false %s | FileCheck %s --check-prefix=A2A3 --implicit-check-not=inplace_outs
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // CHECK-LABEL: func.func @tanh_single_use

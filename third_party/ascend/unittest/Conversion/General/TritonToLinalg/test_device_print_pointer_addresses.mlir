@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s -verify-each | FileCheck %s --implicit-check-not='!tt.ptr'
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s -verify-each | FileCheck %s --implicit-check-not='!tt.ptr'
 
 // A runtime element offset must contribute to the printed byte address.
 // CHECK-LABEL: func.func @pointer_dynamic_offset(

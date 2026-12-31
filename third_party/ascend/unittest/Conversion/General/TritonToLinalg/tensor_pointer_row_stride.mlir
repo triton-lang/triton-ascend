@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg %s | FileCheck %s
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // CHECK-LABEL: func.func @copy_row

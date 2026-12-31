@@ -783,11 +783,39 @@ def test_895_legacy_memory_access_core_sources_are_mechanical_relocations(source
     sources = {
         "axis": "third_party/ascend/lib/TritonToGraph/LegacyMemoryAccess/StridedAxisCoalescing.cpp",
         "chunk": "third_party/ascend/lib/TritonToGraph/LegacyMemoryAccess/ChunkCoalescing.cpp",
-        "sls": "third_party/ascend/lib/TritonToGraph/LegacyMemoryAccess/StridedLoadStoreRewrite.cpp",
         "row": "third_party/ascend/lib/TritonToGraph/LegacyMemoryAccess/RowCoalescing.cpp",
     }
-    for name, target_path in sources.items():
-        baseline = _rebase_base_source(target_path)
-        target = _source_text(root / target_path)
+    for name, source_path in sources.items():
+        baseline = _rebase_base_source(source_path)
         expected = _expected_row_rebase_core(baseline) if name == "row" else baseline
+        target = _source_text(root / source_path)
         assert target == expected, name
+
+
+def test_895_static_stride_inputs_routes_and_template_abis(source_pairs):
+    """Keep the original SLS inputs and final FileCheck contracts across conversion changes."""
+    del source_pairs
+    path = "third_party/ascend/unittest/Conversion/950PR/TritonToLinalg/indirect_load_rewrite.mlir"
+
+    def stride_cases(source):
+        cases = {}
+        for case in source.split("// -----"):
+            checks = [line for line in case.splitlines() if line.startswith("// CHECK")]
+            if not checks:
+                continue
+            name = checks[0].split("@", 1)[1]
+            if name.startswith(("addptr_", "mtpt_")):
+                cases[name] = (case.split("module attributes", 1)[1].strip(), checks)
+        return cases
+
+    baseline = stride_cases(_rebase_base_source(path))
+    target = stride_cases(_source_text(_repo_root() / path))
+    assert baseline and baseline.keys() <= target.keys()
+    for name, (source, checks) in baseline.items():
+        actual_source, actual_checks = target[name]
+        assert actual_source == source, name
+        # A check for memref.copy can also constrain the copied subview.
+        remaining = iter(actual_checks)
+        for check in checks:
+            assert any(line == check or (check == "// CHECK: memref.copy" and line.startswith(check + " "))
+                       for line in remaining), (name, check)

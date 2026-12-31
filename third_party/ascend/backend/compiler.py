@@ -564,8 +564,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             Path(src_path).write_text(ttir_code)
         triton_adapter_opt_path = _get_triton_adapter_opt_path()
 
-        # Select analysis is a fixed lowering policy, not a user compile option.
-        enable_select_analysis = True
         compile_on_910_95 = metadata["compile_on_910_95"]
         force_explicit_load_transpose = getattr(opt, "force_explicit_load_transpose", False)
         compile_mode = opt.compile_mode
@@ -591,22 +589,14 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
-        ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
-        ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        # Purely discrete gather masks are faster on the SIMT template path
-        # unless bishengir metaop optimization is on (--enable-optimized-metaop).
-        keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
-        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
-                                                     keep_pure_discrete_gather_on_simt)
+        ascend.passes.ttir.add_triton_memory_access(pm, compile_on_910_95, compile_mode, force_explicit_load_transpose)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)
         ascend.passes.ttir.add_bubble_up_operation(pm, compile_on_910_95)
-        ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_mark_redundant_reduce_index(pm)
-        ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, False, enable_select_analysis, compile_on_910_95,
-                                                compile_mode)
+        ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, False, compile_on_910_95)
         # MergeConcatLoadBuffer is A5-only; A6 must not be enabled by its register-based flag.
         if _is_a5_target_arch(getattr(metadata.get("target"), "arch", None)):
             ascend.passes.ttir.add_merge_concat_load_buffer(pm)
@@ -715,11 +705,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         return linalg_text
 
 
-def __get_metadata_attr_by_callback(lib, postfix: str, metadata, meta_key: str):
+def __get_metadata_attr_by_callback(lib, postfix: str, metadata, meta_key: str, restype=ctypes.c_int64):
     func_symbol = metadata["kernel_name"] + postfix
     if hasattr(lib, func_symbol):
         callback_func = getattr(lib, func_symbol)
-        callback_func.restype = ctypes.c_int64
+        callback_func.restype = restype
         callback_func.argtypes = []
         metadata[meta_key] = callback_func()
 
@@ -731,7 +721,8 @@ def __load_metadata_by_callback(callback_path: str, metadata):
     # vm.max_map_count in long running processes that JIT many kernels.
     lib = ctypes.CDLL(callback_path)
     try:
-        __get_metadata_attr_by_callback(lib, "_infer_task_type_function", metadata, "bs_task_type")
+        # Task type is returned as i8. Upper bits of the return register are unspecified.
+        __get_metadata_attr_by_callback(lib, "_infer_task_type_function", metadata, "bs_task_type", ctypes.c_uint8)
         __get_metadata_attr_by_callback(lib, "_infer_workspace_shape_function", metadata, "workspace_size")
         __get_metadata_attr_by_callback(lib, "_infer_sync_block_lock_num_function", metadata, "sync_block_lock_layout")
         __get_metadata_attr_by_callback(lib, "_infer_sync_block_lock_init_function", metadata, "lock_init_val")
@@ -761,8 +752,8 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
 
     DISABLE_AUTO_TILE_AND_BIND_SUBBLOCK_REGEX = r'hivm.disable_auto_tile_and_bind_subblock'
 
-    # Inserted by DiscreteMaskAccessConversionPass / MemOpConverter when discrete
-    # masked stores need cross-block exclusion (e.g. hivm.sync_block_lock).
+    # MemoryOpConverter uses a cross-block lock around atomic old-value copies
+    # and their updates (hivm.sync_block_lock).
     SYNC_BLOCK_LOCK_REGEX = r'\bsync_block_lock\b'
 
     # Example: mix_mode = "aiv" -> aiv
@@ -1693,7 +1684,6 @@ class NPUOptions:
     enable_linearize: Optional[bool] = field(default=None, init=False)
     enable_mask_fallback_conversion: bool = field(default=False, init=False)
     enable_nd2nz_on_vector: bool = field(default=False, init=False)
-    enable_select_analysis: bool = field(default=True, init=False)
     enable_simt_reorder_instruction: bool = field(default=False, init=False)
     enable_sync_block_lock: Optional[bool] = field(default=None, init=False)
     enable_ub_refine_opt: bool = field(default=False, init=False)

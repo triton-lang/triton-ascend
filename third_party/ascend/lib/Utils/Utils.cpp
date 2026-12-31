@@ -49,6 +49,7 @@
 #include "triton/Dialect/Triton/IR/Types.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -71,6 +72,9 @@
 #include <variant>
 
 #define DEBUG_TYPE "TritonNPU-Utils"
+
+thread_local int nd2nzFlag = 0;
+thread_local bool compileOn91095Flag = false;
 
 namespace mlir {
 
@@ -205,7 +209,10 @@ Value getScalarValue(Value operand, Location loc,
                   if (auto shapedType = dyn_cast<ShapedType>(resType)) {
                     resType = shapedType.getElementType();
                   }
-                  return rewriter.create<arith::TruncFOp>(loc, resType, src);
+                  auto trunc = cast<arith::TruncFOp>(op);
+                  return rewriter.create<arith::TruncFOp>(
+                      loc, resType, src, trunc.getRoundingmodeAttr(),
+                      trunc.getFastmathAttr());
                 })
                 .Default([](Operation *op) {
                   llvm_unreachable("unsupported op in generating ");
@@ -482,50 +489,58 @@ getBoundarySizes(llvm::ArrayRef<int32_t> boundaryCheck, Value ptr,
 }
 
 static std::optional<Value> getRootPointer(Value ptr) {
+  // Follow every incoming loop value. A backedge can replace the original
+  // pointer, even if the body never writes through the initial argument.
+  SmallVector<Value, 4> worklist{ptr};
   llvm::SmallPtrSet<Value, 8> visited;
-  while (true) {
-    if (!visited.insert(ptr).second) {
-      return std::nullopt;
-    }
+  std::optional<Value> root;
+  while (!worklist.empty()) {
+    ptr = worklist.pop_back_val();
+    if (!visited.insert(ptr).second)
+      continue;
 
     if (auto blockArg = dyn_cast<BlockArgument>(ptr)) {
-      // A loop-carried pointer block argument is still rooted at its init
-      // value unless the loop updates it through an unsupported cycle.
+      // A CFG successor may receive a different address on each edge. Only
+      // function entry arguments identify independent roots here.
+      if (!blockArg.getOwner()->isEntryBlock())
+        return std::nullopt;
       Operation *parentOp = blockArg.getOwner()->getParentOp();
+      if (isa_and_present<FunctionOpInterface>(parentOp)) {
+        if (root && *root != ptr)
+          return std::nullopt;
+        root = ptr;
+        continue;
+      }
       if (auto whileOp = dyn_cast_or_null<scf::WhileOp>(parentOp);
           whileOp && whileOp.getAfterBody() == blockArg.getOwner()) {
         auto argNum = blockArg.getArgNumber();
         auto conditionArgs = whileOp.getConditionOp().getArgs();
-        if (argNum < conditionArgs.size()) {
-          ptr = conditionArgs[argNum];
-          continue;
-        }
+        if (argNum >= conditionArgs.size())
+          return std::nullopt;
+        worklist.push_back(conditionArgs[argNum]);
+        continue;
       }
 
-      if (auto loopOp = dyn_cast_or_null<LoopLikeOpInterface>(parentOp)) {
-        if (OpOperand *initArgOperand = loopOp.getTiedLoopInit(blockArg)) {
-          ptr = initArgOperand->get();
-          continue;
-        }
-      }
-
-      return ptr;
+      auto loop = dyn_cast_or_null<LoopLikeOpInterface>(parentOp);
+      if (!loop)
+        return std::nullopt;
+      auto *init = loop.getTiedLoopInit(blockArg);
+      auto *yield = loop.getTiedLoopYieldedValue(blockArg);
+      if (!init || !yield)
+        return std::nullopt;
+      worklist.push_back(init->get());
+      worklist.push_back(yield->get());
+      continue;
     }
 
     auto *defOp = ptr.getDefiningOp();
-    if (!defOp) {
-      return ptr;
-    }
-
+    if (!defOp)
+      return std::nullopt;
     auto nextPtr =
         llvm::TypeSwitch<Operation *, std::optional<Value>>(defOp)
             .Case<triton::AddPtrOp>(
                 [](auto op) -> std::optional<Value> { return op.getPtr(); })
-            .Case<triton::SplatOp>(
-                [](auto op) -> std::optional<Value> { return op.getSrc(); })
-            .Case<triton::BroadcastOp>(
-                [](auto op) -> std::optional<Value> { return op.getSrc(); })
-            .Case<triton::ExpandDimsOp>(
+            .Case<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(
                 [](auto op) -> std::optional<Value> { return op.getSrc(); })
             .Case<triton::MakeTensorPtrOp>(
                 [](auto op) -> std::optional<Value> { return op.getBase(); })
@@ -550,8 +565,9 @@ static std::optional<Value> getRootPointer(Value ptr) {
     if (!nextPtr) {
       return std::nullopt;
     }
-    ptr = *nextPtr;
+    worklist.push_back(*nextPtr);
   }
+  return root;
 }
 
 struct WritePointerInfo {
@@ -619,7 +635,7 @@ static bool mayWriteRoot(Operation *op, Value loadRootPtr) {
 
     auto rootPtr = getRootPointer(value);
     if (rootPtr) {
-      if (*rootPtr == loadRootPtr) {
+      if (!loadRootPtr || *rootPtr == loadRootPtr) {
         return true;
       }
       continue;
@@ -631,17 +647,9 @@ static bool mayWriteRoot(Operation *op, Value loadRootPtr) {
   return false;
 }
 
-// Keep an indirect load volatile unless its root pointer is proven to have no
-// possible prior write. The analysis scans ordered predecessors in the same
-// and enclosing blocks, nested writes in predecessor structured-control-flow
-// ops, and loop-carried writes where a later store in the loop body may feed a
-// following iteration.
-bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp) {
-  auto loadRootPtr = getRootPointer(srcPtr);
-  if (!loadRootPtr) {
-    return true;
-  }
-
+// At each nesting level, check the block prefix and all CFG predecessors,
+// including writes nested in their regions.
+static bool hasPriorWrite(Value loadRootPtr, Operation *loadOp) {
   auto opMayWriteRoot = [&](Operation *op) {
     // Device-side diagnostics are modeled as GlobalMemory writes in Triton,
     // but they do not write through user GM pointers and must not affect the
@@ -661,14 +669,15 @@ bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp) {
     if (memRefWriteTarget) {
       auto rootPtr = getRootPointer(memRefWriteTarget);
       if (rootPtr) {
-        return *rootPtr == *loadRootPtr;
+        return !loadRootPtr || *rootPtr == loadRootPtr;
       }
       return !isLocalMemRef(memRefWriteTarget);
     }
 
     auto writePtr = getKnownWritePointer(op);
     if (writePtr.isWrite) {
-      return !writePtr.rootPtr || *writePtr.rootPtr == *loadRootPtr;
+      return !loadRootPtr || !writePtr.rootPtr ||
+             *writePtr.rootPtr == loadRootPtr;
     }
 
     // For structured control flow, look through regions instead of using the
@@ -680,7 +689,7 @@ bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp) {
 
     // Unknown side-effecting ops are conservative: they may write through an
     // alias that is no longer recoverable as a Triton root.
-    return mayWriteRoot(op, *loadRootPtr);
+    return mayWriteRoot(op, loadRootPtr);
   };
 
   auto nestedMayWriteRoot = [&](Operation *container) {
@@ -698,23 +707,37 @@ bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp) {
     return found;
   };
 
-  Operation *current = loadOp;
+  auto blockMayWriteRoot = [&](Block *block, Block::iterator end) {
+    while (end != block->begin()) {
+      Operation *op = &*--end;
+      if ((op->getNumRegions() > 0 && nestedMayWriteRoot(op)) ||
+          opMayWriteRoot(op)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
+  Operation *current = loadOp;
   while (current) {
     Block *block = current->getBlock();
     if (!block) {
       return true;
     }
 
-    // First scan operations that are ordered before the current op in this
-    // block. When such an operation owns regions, its nested writes are also
-    // considered ordered before this load.
-    for (auto it = Block::iterator(current); it != block->begin();) {
-      --it;
-      Operation *op = &*it;
-      if ((op->getNumRegions() > 0 && nestedMayWriteRoot(op)) ||
-          opMayWriteRoot(op)) {
-        return true;
+    if (blockMayWriteRoot(block, Block::iterator(current)))
+      return true;
+
+    if (!block->hasNoPredecessors()) {
+      // Start at incoming edges. Only a cycle can bring us back to this
+      // block, where a later write can feed the next iteration's load.
+      llvm::SmallSetVector<Block *, 8> predecessors;
+      predecessors.insert_range(block->getPredecessors());
+      for (unsigned i = 0; i < predecessors.size(); ++i) {
+        Block *pred = predecessors[i];
+        if (blockMayWriteRoot(pred, pred->end()))
+          return true;
+        predecessors.insert_range(pred->getPredecessors());
       }
     }
 
@@ -735,6 +758,16 @@ bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp) {
   }
 
   return false;
+}
+
+bool mayReadAfterWrite(Value srcPtr, Operation *loadOp) {
+  return hasPriorWrite(getRootPointer(srcPtr).value_or(Value{}), loadOp);
+}
+
+bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp) {
+  // Template eligibility also requires a unique root.
+  auto root = getRootPointer(srcPtr);
+  return !root || hasPriorWrite(*root, loadOp);
 }
 
 SmallVector<int64_t> getBroadcastDims(RankedTensorType src,

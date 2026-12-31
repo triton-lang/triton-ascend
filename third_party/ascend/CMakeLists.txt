@@ -62,6 +62,8 @@ if(TRITON_BUILD_TD)
                    ${TRITON_DISTRIBUTED_ASCEND_BINARY_DIR}/include/TritonDistributed)
   add_subdirectory(${TRITON_DISTRIBUTED_ASCEND_SRC_DIR}/lib
                    ${TRITON_DISTRIBUTED_ASCEND_BINARY_DIR}/lib)
+  # The distributed consume_token lowering calls rewriteBlockPtrBaseOps.
+  target_link_libraries(TritonDistributedToHIVM PUBLIC TritonMemoryAccess)
 
   if(TRITON_BUILD_PYTHON_MODULE)
     set(PYTHON_DIST_SRC_PATH ${TRITON_DISTRIBUTED_ASCEND_SRC_DIR}/python/src)

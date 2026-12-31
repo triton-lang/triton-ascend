@@ -20,9 +20,9 @@
  * THE SOFTWARE.
  */
 
-#include "TritonMemoryAccess/PtrAnalysis.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "PtrAnalysisTestUtils.h"
-#include "TritonMemoryAccess/Utils.h"
+#include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Diagnostics.h"
@@ -99,6 +99,36 @@ TEST(PtrAnalysis, UnsupportedInputTypesEmitErrors) {
   wideBinding.offsets.valueType = func.getArgument(3).getType();
   wideBinding.offsets.fullOffsets = func.getArgument(3);
   EXPECT_TRUE(failed(analysis.setInfo(func.getArgument(3), wideBinding)));
+}
+
+TEST(PtrAnalysis, TakeResultsKeepsOnlyRequestedCachedValues) {
+  MLIRContext context;
+  context.loadDialect<arith::ArithDialect, triton::TritonDialect>();
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module { tt.func @snapshot(%ptr: !tt.ptr<f32>, %i: i32, %unused: i32) {
+      %p = tt.addptr %ptr, %i : !tt.ptr<f32>, i32
+      tt.return
+    } }
+  )mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto func = *module->getOps<triton::FuncOp>().begin();
+  Value ptr = func.getBody().front().front().getResult(0);
+  OpBuilder builder(&context);
+  PtrAnalysis analysis(builder);
+  auto info = analysis.analyze(ptr);
+  ASSERT_TRUE(succeeded(info));
+  ASSERT_TRUE(analysis.findCached(func.getArgument(1)));
+  auto results =
+      std::move(analysis).takeResults({ptr, func.getArgument(2), ptr});
+  ASSERT_EQ(results.size(), 1u);
+  auto found = results.find(ptr);
+  ASSERT_NE(found, results.end());
+  EXPECT_EQ(found->second.base, func.getArgument(0));
+  EXPECT_EQ(found->second.offsets.fullOffsets, info->offsets.fullOffsets);
+  EXPECT_TRUE(found->second.offsets.hasStructuredForm());
+  EXPECT_FALSE(analysis.findCached(ptr));
+  EXPECT_FALSE(analysis.findCached(func.getArgument(1)));
 }
 
 TEST(PtrAnalysis, MakeRangeKeepsSignedOrigins) {
@@ -682,10 +712,10 @@ TEST(PtrAnalysis, IntegerSelectKeepsExactValuesAndSimpleUniformFacts) {
     ASSERT_TRUE(succeeded(result));
     auto &state = result->offsets;
     EXPECT_EQ(cast<Value>(state.fullOffsets), selects[k].getResult());
-    EXPECT_EQ(state.axes[0].kind, k == 1   ? AxisKind::Structured
+    EXPECT_EQ(state.axes[0].kind, k <= 1   ? AxisKind::Structured
                                   : k == 3 ? AxisKind::Invariant
                                            : AxisKind::Unknown);
-    if (k == 0 || k == 2) {
+    if (k == 2) {
       EXPECT_FALSE(state.scalarOffset);
       EXPECT_TRUE(state.axes[0].subAxes.empty());
     }
@@ -702,7 +732,7 @@ TEST(PtrAnalysis, IntegerSelectKeepsExactValuesAndSimpleUniformFacts) {
                            : k == 2 ? (lane % 2 ? lane : 3 - lane)
                                     : (condition ? 3 : 7);
         EXPECT_EQ((*actual)[lane], llvm::APInt(64, expected));
-        if (k == 1 || k == 3) {
+        if (k != 2) {
           auto c = evaluate(state.scalarOffset, env),
                s = evaluate(state.axes[0].stride, env);
           ASSERT_TRUE(c);

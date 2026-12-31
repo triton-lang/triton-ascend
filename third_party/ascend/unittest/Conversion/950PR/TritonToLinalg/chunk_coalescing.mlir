@@ -1,16 +1,19 @@
-// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
-// RUN: | FileCheck %s
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file | FileCheck %s
 
 // -----
-// Adjacent 16-f32 tiles form a small contiguous DMA. The pass should merge
-// 16 tiles per program, drop the all-true tile mask, and record the launch-grid
-// shrink metadata on the tile program-id axis.
+// A grid of 32 original programs contains two groups of 16 tiles. With
+// bound 256, the second group's 16x16 source and destination must be empty.
 // CHECK-LABEL: module attributes {hacc.coalesce_axis = 0 : i32, hacc.coalesce_factor = 16 : i32
 // CHECK-LABEL: func.func @chunk_coalesce_simple
-// CHECK: memref.reinterpret_cast
-// CHECK-SAME: sizes: [16, 16]
-// CHECK: memref.copy
+// CHECK: %[[ORIGIN:.*]] = arith.muli %arg7, %c256_i32 : i32
+// CHECK: %[[ACTIVE:.*]] = arith.cmpi slt, %[[ORIGIN]], %c256_i32 : i32
+// CHECK-DAG: {{arith.(index_castui|select)}} %[[ACTIVE]]
+// CHECK-DAG: %[[SRC:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [16, 16], strides: [16, 1]
+// CHECK: %[[SRC_PART:.*]] = memref.subview %[[SRC]][0, 0] [%[[EXT:[a-zA-Z0-9_]+]], %[[EXT]]] [1, 1]
+// CHECK: memref.copy %[[SRC_PART]],
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [16, 16], strides: [16, 1]
+// CHECK: %[[DST_PART:.*]] = memref.subview %[[DST]][0, 0] [%[[EXT]], %[[EXT]]] [1, 1]
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[DST_PART]]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @chunk_coalesce_simple(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                              %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
@@ -29,6 +32,81 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %dst_base = tt.splat %arg1 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
     %dst_ptr = tt.addptr %dst_base, %offs : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
     tt.store %dst_ptr, %val, %mask : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+// The batch offset and tile origin are independent. Unused index arithmetic
+// from layout analysis must not be lifted into the group.
+// CHECK-LABEL: module attributes {hacc.coalesce_axis = 1 : i32, hacc.coalesce_factor = 16 : i32
+// CHECK-LABEL: func.func @chunk_batch
+// CHECK-DAG: %[[ROW:.*]] = arith.muli %arg7, %c512_i32 : i32
+// CHECK-DAG: %[[TILE:.*]] = arith.muli %arg8, %c256_i32 : i32
+// CHECK-DAG: %[[R:.*]] = arith.index_cast %[[ROW]] : i32 to index
+// CHECK-DAG: %[[T:.*]] = arith.index_cast %[[TILE]] : i32 to index
+// CHECK: %[[BASE:.*]] = arith.addi %[[R]], %[[T]] : index
+// CHECK-DAG: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[BASE]]], sizes: [16, 16], strides: [16, 1]
+// CHECK-DAG: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[BASE]]], sizes: [16, 16], strides: [16, 1]
+// CHECK: %[[READ:.*]] = memref.subview %[[SRC]][0, 0] [%[[SIZE:[a-zA-Z0-9_]+]], %[[SIZE]]]
+// CHECK: memref.copy %[[READ]],
+// CHECK: %[[WRITE:.*]] = memref.subview %[[DST]][0, 0] [%[[SIZE]], %[[SIZE]]]
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[WRITE]]
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @chunk_batch(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
+    %x = tt.get_program_id x : i32
+    %y = tt.get_program_id y : i32
+    %c16 = arith.constant 16 : i32
+    %c512 = arith.constant 512 : i32
+    %end = arith.constant dense<512> : tensor<16xi32>
+    %zero = arith.constant dense<0.0> : tensor<16xf32>
+    %tile = arith.muli %y, %c16 : i32
+    %start = tt.splat %tile : i32 -> tensor<16xi32>
+    %lane = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %offsets = arith.addi %start, %lane : tensor<16xi32>
+    %mask = arith.cmpi slt, %offsets, %end : tensor<16xi32>
+    %row = arith.muli %x, %c512 : i32
+    %a = tt.addptr %src, %row : !tt.ptr<f32>, i32
+    %b = tt.addptr %dst, %row : !tt.ptr<f32>, i32
+    %aa = tt.splat %a : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %bb = tt.splat %b : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %ap = tt.addptr %aa, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %bp = tt.addptr %bb, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %value = tt.load %ap, %mask, %zero : tensor<16x!tt.ptr<f32>>
+    tt.store %bp, %value, %mask : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+// A live external index cannot be broadcast with Triton operations.
+// CHECK-LABEL: module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">}
+// CHECK-LABEL: func.func @chunk_live_index
+// CHECK: arith.addi {{.*}} : index
+// CHECK: arith.sitofp
+// CHECK: arith.addf
+// CHECK: bufferization.materialize_in_destination
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, hacc.grid_num_tiles = 32 : i32} {
+  tt.func public @chunk_live_index(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %x: i32) {
+    %y = tt.get_program_id y : i32
+    %c16 = arith.constant 16 : i32
+    %tile = arith.muli %y, %c16 : i32
+    %start = tt.splat %tile : i32 -> tensor<16xi32>
+    %lane = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %offsets = arith.addi %start, %lane : tensor<16xi32>
+    %a = tt.splat %src : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %b = tt.splat %dst : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %ap = tt.addptr %a, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %bp = tt.addptr %b, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %value = tt.load %ap : tensor<16x!tt.ptr<f32>>
+    %i = arith.index_cast %x : i32 to index
+    %j = arith.index_cast %y : i32 to index
+    %sum = arith.addi %i, %j : index
+    %n = arith.index_cast %sum : index to i32
+    %f = arith.sitofp %n : i32 to f32
+    %bias = tt.splat %f : f32 -> tensor<16xf32>
+    %result = arith.addf %value, %bias : tensor<16xf32>
+    tt.store %bp, %result : tensor<16x!tt.ptr<f32>>
     tt.return
   }
 }
@@ -126,7 +204,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-NOT: hacc.coalesce_factor
 // CHECK-LABEL: func.func @tile_chunk_reads_num_programs
 // CHECK-NOT: sizes: [16, 16]
-// CHECK: sizes: [16]
+// CHECK: %[[OFF:.*]] = arith.addi {{.*}} : tensor<16xi32>
+// CHECK: %[[GRID:.*]] = linalg.fill ins(%arg4 : i32) {{.*}}tensor<16xi32>
+// CHECK: %[[GUARD_OFF:.*]] = arith.addi %[[OFF]], %[[GRID]] : tensor<16xi32>
+// CHECK: %[[MASK:.*]] = arith.cmpi slt, %[[GUARD_OFF]], {{.*}} : tensor<16xi32>
+// CHECK: %[[ADDR:.*]] = arith.extsi %[[OFF]] : tensor<16xi32> to tensor<16xi64>
+// CHECK: %[[VAL:.*]] = call @triton_indirect_load(%arg2, %[[ADDR]], %[[MASK]], {{.*}}) {{.*}} -> tensor<16xf32>
+// CHECK: call @triton_indirect_store(%arg3, %[[ADDR]], %[[VAL]], %[[MASK]])
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @tile_chunk_reads_num_programs(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                 %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
@@ -191,7 +275,28 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-NOT: hacc.coalesce_factor
 // CHECK-LABEL: func.func @tile_chunk_skip_2d_dynamic_boundary
 // CHECK-NOT: tensor<2x256x256
-// CHECK: memref.copy
+// The dynamic pitch permits row copies. Both directions must use the
+// same masked extents, including a zero-width tail.
+// CHECK: %[[RLIMIT:.*]] = arith.minsi {{.*}}, %c256 : index
+// CHECK: %[[ROWS:.*]] = arith.maxsi %[[RLIMIT]], %c0 : index
+// CHECK: %[[CLIMIT:.*]] = arith.minsi {{.*}}, %c256 : index
+// CHECK: %[[COLS:.*]] = arith.maxsi %[[CLIMIT]], %c0 : index
+// CHECK: %[[ADDR:.*]] = arith.extsi {{.*}} : tensor<256x256xi32> to tensor<256x256xi64>
+// CHECK: linalg.fill
+// CHECK: scf.for %[[I:[^ ]+]] = %c0 to %[[ROWS]] step
+// CHECK: %[[READ:.*]] = arith.cmpi sgt, %[[COLS]], %c0 : index
+// CHECK: scf.if %[[READ]]
+// CHECK: tensor.extract %[[ADDR]][%[[I]], %c0]
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[IN:.*]] = memref.subview %[[BUF:.*]][%[[I]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[SRC]], %[[IN]]
+// CHECK: scf.for %[[J:[^ ]+]] = %c0 to %[[ROWS]] step
+// CHECK: %[[WRITE:.*]] = arith.cmpi sgt, %[[COLS]], %c0 : index
+// CHECK: scf.if %[[WRITE]]
+// CHECK: tensor.extract %[[ADDR]][%[[J]], %c0]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[OUT:.*]] = memref.subview %[[BUF]][%[[J]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[OUT]], %[[DST]]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @tile_chunk_skip_2d_dynamic_boundary(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
@@ -358,9 +463,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
-// The two same-axis program-id values are canonicalized to one launch argument
-// by the preceding Unstructure stage.  Keep the original Chunk behavior:
-// operate on that canonical single seed.
+// Separate reads of the x program ID denote the same launch coordinate.
+// Both source and destination must use the remapped group of sixteen tiles.
 // CHECK-LABEL: module attributes {hacc.coalesce_axis = 0 : i32, hacc.coalesce_factor = 16 : i32
 // CHECK-LABEL: func.func @tile_chunk_duplicate_pid
 // CHECK: memref.reinterpret_cast

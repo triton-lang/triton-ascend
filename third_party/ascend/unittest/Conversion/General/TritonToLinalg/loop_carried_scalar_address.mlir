@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s -verify-each | FileCheck %s \
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s -verify-each | FileCheck %s \
 // RUN:   --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
 
 // The tensor update is not a BlockData expression. Reducing it to an integer

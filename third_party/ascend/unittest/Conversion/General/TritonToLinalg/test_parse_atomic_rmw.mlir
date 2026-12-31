@@ -1,12 +1,20 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @test_parse_atomic_rmw
 // CHECK: %[[C8_I32:.*]] = arith.constant 8 : i32
 // CHECK: %[[FILL:.*]] = linalg.fill ins(%[[C8_I32]] : i32)
-// CHECK: hivm.hir.store ins(%[[FILL]] : tensor<1xi32>) outs(%{{.*}} : memref<1xi32, strided<[1]>>) atomic = <add>
-// CHECK: %[[EXTRACTED:.*]] = tensor.extract %{{.*}}[%{{.*}}] : tensor<1xi32>
-// CHECK: %[[IDX_CAST:.*]] = arith.index_cast %[[EXTRACTED]] : i32 to index
-// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[IDX_CAST]]], sizes: [8], strides: [1]
+// CHECK: %[[LOCK:.*]] = hivm.hir.create_sync_block_lock
+// CHECK: hivm.hir.sync_block_lock {{.*}}lock_var(%[[LOCK]]
+// CHECK: memref.copy %[[COUNTER:.*]], %[[OLD_BUFFER:.*]] :
+// CHECK: %[[OLD:.*]] = bufferization.to_tensor %[[OLD_BUFFER]]
+// CHECK: hivm.hir.store ins(%[[FILL]] : tensor<1xi32>) outs(%[[COUNTER]] : memref<1xi32, strided<[1]>>) {already_sync} atomic = <add>
+// CHECK: hivm.hir.sync_block_unlock {{.*}}lock_var(%[[LOCK]]
+// CHECK: %[[OFFSET:.*]] = tensor.extract %[[OLD]][%c0] : tensor<1xi32>
+// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFFSET]] : i32 to index
+// CHECK: %[[DEST:.*]] = memref.reinterpret_cast %arg4 to offset: [%[[INDEX]]], sizes: [8], strides: [1]
+// CHECK: %[[VALUE:.*]] = tensor.extract_slice {{.*}}[0] [%[[EXTENT:.*]]] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[DEST]][0] [%[[EXTENT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[VALUE]] in writable %[[DST]]
 
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {

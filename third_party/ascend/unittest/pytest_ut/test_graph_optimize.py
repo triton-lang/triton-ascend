@@ -58,10 +58,8 @@ def graph_optimize_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr):
 
 @triton.jit
 def graph_optimize_legacy_memory_isolation_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr):
-    # This is deliberately a strided AddPtr load/store shape.  It is eligible
-    # for the legacy T2L StridedLoadStoreRewrite, but must remain untouched by
-    # the early generic graph-optimize pass even when its default mask carries
-    # all seven rule identities.
+    # This stride-three pair is eligible for template conversion. The early
+    # graph pass must leave it untouched even with rule bit 64 enabled.
     offsets = tl.arange(0, BLOCK) * 3
     value = tl.load(x_ptr + offsets)
     tl.store(y_ptr + offsets, value)
@@ -112,7 +110,7 @@ def wrapped_tile_copy_kernel(src_ptr, dst_ptr, n, BLOCK_K: tl.constexpr, BLOCK_N
 
 @triton.jit
 def constexpr_wrapped_tile_copy_kernel(src_ptr, dst_ptr, N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr):
-    # Same shape with a compile-time bound.  TritonToStructured can keep this
+    # Same shape with a compile-time bound.  TritonMemoryAccess can keep this
     # wrap and re-express it as a strided access, which is exactly equivalent,
     # so ConvertModuloToMask must leave it alone.
     pid = tl.program_id(0)
@@ -321,13 +319,10 @@ def test_default_graph_mask_enables_iat_ptsm_and_atomic_lock_removal():
 
 
 def test_default_generic_graph_mask_excludes_legacy_memory_compatibility(tmp_path, ):
-    """The 8/16/32/64 identities are enabled by default, not generic rules.
+    """The default mask preserves the 8/16/32/64 identities.
 
-    The generic GraphOptimizePass runs at early TTIR.  Row, Axis, Chunk, and
-    StridedLoadStoreRewrite retain their original compatibility-pass slots, so
-    this strided memory shape must not acquire either coalescing metadata or
-    an indirect-memory op merely because the default mask carries the native
-    bundle plus the #2686 Rule A/B pair.
+    The early graph pass must leave this access intact for the later layout
+    optimizations and the stride matcher in memory conversion.
     """
     options = NPUOptions(arch="Ascend910_95", enable_graph_optimize=True)
     default_result = make_ttir(
@@ -342,6 +337,11 @@ def test_default_generic_graph_mask_excludes_legacy_memory_compatibility(tmp_pat
     assert "hacc.coalesce_grid_ceil_div" not in text
     assert "tt.indirect_load" not in text
     assert "tt.indirect_store" not in text
+    assert "ascend.indirect_load" not in text
+    assert "ascend.indirect_store" not in text
+    assert "ascend.stride_load" not in text
+    assert "ascend.stride_store" not in text
+    assert "InspectedByStridedLoadStoreRewrite" not in text
     assert_reparseable(default_result, tmp_path, "generic-legacy-memory-isolation")
 
 
@@ -825,7 +825,7 @@ def make_wrapped_tile_ttir(options, block_k=8, block_n=16, bound=None, rule_mask
 def test_convert_modulo_to_mask_linearizes_wrapped_tile():
     """The wrap gives way to a linear offset plus a boundary mask on the load.
 
-    The point of the rewrite is the address form: TritonToStructured can turn a
+    The point of the rewrite is the address form: TritonMemoryAccess can turn a
     linear masked access into one contiguous transfer, while it has no way to
     keep a wrapped address contiguous.
     """
@@ -850,7 +850,7 @@ def test_convert_modulo_to_mask_is_gated_by_its_rule_bit():
 
 
 def test_convert_modulo_to_mask_leaves_compile_time_bounds_alone():
-    """A constant divisor belongs to TritonToStructured, which stays equivalent.
+    """A constant divisor belongs to TritonMemoryAccess, which stays equivalent.
 
     visitOperandRem re-expresses such a wrap as a strided access instead of
     discarding it, so claiming this candidate would trade an exact rewrite for
@@ -893,7 +893,7 @@ def test_convert_modulo_to_mask_numerical_equivalence(monkeypatch, tmp_path):
     bound = 20
     # The wrapped lanes now address past the last row instead of folding back
     # into the tensor, so the allocation carries one tile of slack.  Whether the
-    # lowered transfer actually stops at the mask is a TritonToStructured
+    # lowered transfer actually stops at the mask is a TritonMemoryAccess
     # property, asserted structurally by the tests above.
     source = torch.rand(block_k * bound + block_n, dtype=torch.float32, device="npu")
     expected = source[:block_k * bound].cpu()

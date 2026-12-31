@@ -1,38 +1,44 @@
-// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
-// RUN: | FileCheck %s
-// RUN: triton-opt %s --mlir-print-ir-after-all \
-// RUN:                --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file 2>&1 \
-// RUN: | FileCheck %s --check-prefix=SLS-INSPECT
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file | FileCheck %s
+// RUN: triton-opt %s --mlir-print-ir-after-all '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file 2>&1 | FileCheck %s --check-prefix=SLS-INSPECT \
+// RUN:   --implicit-check-not=StrideTemplateRewritePass --implicit-check-not=InspectedByStridedLoadStoreRewrite \
+// RUN:   --implicit-check-not=RewrittenByStridedLoadStoreRewrite --implicit-check-not=ascend.stride_ --implicit-check-not=ascend.indirect_
 
-// The static stride-4 AddPtr below is deliberately inspected but cannot be
-// converted to an indirect load.  The trace locks down the original greedy
-// protocol: mark it after the Chunk/SLS stage, retain the mark through T2L's
-// in-place CSE/Canonicalizer cleanup, then lower it through memref.copy.
-// SLS-INSPECT: IR Dump After {{.*}}LayoutMemoryCompatibilityPass{{.*}}
+// All ordinary accesses reach Convert as TTIR, without a nested rewrite or
+// handoff attributes. The unmasked power-of-two stride remains a DMA copy.
+// SLS-INSPECT: IR Dump After TritonOptimizeMemoryAccess
 // SLS-INSPECT: tt.func public @addptr_stride4_1d
-// SLS-INSPECT: tt.load {{.*}} {InspectedByStridedLoadStoreRewrite}
-// SLS-INSPECT: IR Dump After CSE
+// SLS-INSPECT: IR Dump After TritonCanonicalizeMemoryAccess
 // SLS-INSPECT: tt.func public @addptr_stride4_1d
-// SLS-INSPECT: tt.load {{.*}} {InspectedByStridedLoadStoreRewrite}
-// SLS-INSPECT: IR Dump After Canonicalizer
+// SLS-INSPECT: tt.load
+// SLS-INSPECT: IR Dump After TritonConvertMemoryAccess
 // SLS-INSPECT: tt.func public @addptr_stride4_1d
-// SLS-INSPECT: tt.load {{.*}} {InspectedByStridedLoadStoreRewrite}
+// SLS-INSPECT-NOT: call @triton_indirect_load
+// SLS-INSPECT: memref.copy
 // SLS-INSPECT: IR Dump After TritonToLinalg
 // SLS-INSPECT: func.func @addptr_stride4_1d
 // SLS-INSPECT-NOT: call @triton_indirect_load
 // SLS-INSPECT: memref.copy
 
-// The masked stride-4 variant follows the indirect branch.  Keep this trace
-// separate from the inspect/no-rewrite case above so both greedy outcomes are
-// covered at the Graph compatibility boundary.
-// SLS-INSPECT: IR Dump After {{.*}}LayoutMemoryCompatibilityPass{{.*}}
+// A masked single tile needs the exact predicate passed to Indirect.
+// SLS-INSPECT: IR Dump After TritonCanonicalizeMemoryAccess
 // SLS-INSPECT: tt.func public @addptr_stride4_masked_single_tile
-// SLS-INSPECT: ascend.indirect_load {{.*}} {RewrittenByStridedLoadStoreRewrite, isVolatile = false}
+// SLS-INSPECT: tt.load
+// SLS-INSPECT: IR Dump After TritonConvertMemoryAccess
+// SLS-INSPECT: tt.func public @addptr_stride4_masked_single_tile
+// SLS-INSPECT: call @triton_indirect_load
 // SLS-INSPECT: IR Dump After TritonToLinalg
 // SLS-INSPECT: func.func @addptr_stride4_masked_single_tile
 // SLS-INSPECT: call @triton_indirect_load
+
+// A non-power-of-two stride selects the static template in the same conversion.
+// SLS-INSPECT: IR Dump After TritonCanonicalizeMemoryAccess
+// SLS-INSPECT: tt.func public @addptr_stride3_1d
+// SLS-INSPECT: tt.load
+// SLS-INSPECT: IR Dump After TritonConvertMemoryAccess
+// SLS-INSPECT: tt.func public @addptr_stride3_1d
+// SLS-INSPECT-NOT: call @triton_indirect_load
+// SLS-INSPECT: call @triton_stride_load
+// SLS-INSPECT-SAME: : (memref<?xf32>, i64, f32, i64, i64) -> tensor<256xf32>
 
 // -----
 // V1 rank-1 miss (AddPtr, static power-of-two stride 4):
@@ -90,12 +96,16 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
-// V1 guard (AddPtr, static power-of-two stride 4, masked single tile):
-// This otherwise indirect-eligible load was already handled by
-// ImplicitPermute.  SLS must leave it on the normal memref.copy lowering path.
+// ImplicitPermuteHandled keeps the masked stride-four DMA view.
+// The same active extent limits the source and destination.
 // CHECK-LABEL: func.func @addptr_stride4_masked_implicit_permute_handled
 // CHECK-NOT: call @triton_indirect_load
-// CHECK: memref.copy
+// CHECK: %[[OFF:.*]] = arith.muli {{.*}}, %c4 : index
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFF]]], sizes: [1024], strides: [4]
+// CHECK: %[[PART:.*]] = memref.subview %[[SRC]][0] [%[[COUNT:[a-zA-Z0-9_]+]]] [1]
+// CHECK: memref.copy %[[PART]],
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [1024], strides: [1]
+// CHECK: memref.subview %[[DST]][0] [%[[COUNT]]] [1]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @addptr_stride4_masked_implicit_permute_handled(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32},
                                                                  %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
@@ -435,7 +445,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 // V1 miss (make_tensor_ptr, permuted - ImplicitPermute should handle, V1 must stay out):
 // strides=[1, 8], order=[0,1] -> permuted; ImplicitPermute rewrites with tt.trans,
-// V1 sees ImplicitPermuteHandledTAG and bails.
+// The contiguous inner dimension needs no strided template.
 // CHECK-LABEL: func.func @mtpt_permuted
 // CHECK-NOT: call @triton_indirect_load
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
@@ -730,6 +740,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
+// Residual ne masks select indirect accesses from facts for the volatility cases.
 // CHECK-LABEL: func.func @indirect_load_without_prior_same_ptr_store
 // CHECK: call @triton_indirect_load(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xi32>, tensor<128xi64>, tensor<128xi1>, tensor<128xi32>) -> tensor<128xi32>
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
@@ -737,13 +748,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
                                                              %arg1: !tt.ptr<i32>) {
     %zero = arith.constant dense<0> : tensor<128xi32>
     %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<128xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<128xi32>
     %src_splat = tt.splat %arg0 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
     %dst_splat = tt.splat %arg1 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
-    %value = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
+    %value = tt.load %src_ptr, %mask, %zero : tensor<128x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<128x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -757,14 +768,14 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %one = arith.constant dense<1> : tensor<128xi32>
     %zero = arith.constant dense<0> : tensor<128xi32>
     %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<128xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<128xi32>
     %src_splat = tt.splat %arg0 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
     %dst_splat = tt.splat %arg1 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
-    tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    %value = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
+    tt.store %src_ptr, %one, %mask : tensor<128x!tt.ptr<i32>>
+    %value = tt.load %src_ptr, %mask, %zero : tensor<128x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<128x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -780,13 +791,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %base = tt.int_to_ptr %base_i64 : i64 -> !tt.ptr<i32>
     %zero = arith.constant dense<0> : tensor<128xi32>
     %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<128xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<128xi32>
     %src_splat = tt.splat %base : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
     %dst_splat = tt.splat %arg0 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
-    %value = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
+    %value = tt.load %src_ptr, %mask, %zero : tensor<128x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<128x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -805,20 +816,20 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %offsets = arith.muli %range, %c3 : tensor<16xi32>
     %src_base = tt.splat %arg0 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_base, %offsets : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     scf.if %cond1 {
       %one = arith.constant dense<1> : tensor<16xi32>
-      tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      tt.store %src_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
     }
     %value = scf.if %cond2 -> tensor<16xi32> {
-      %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
       scf.yield %loaded : tensor<16xi32>
     } else {
       scf.yield %zero : tensor<16xi32>
     }
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<16x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -837,22 +848,22 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %offsets = arith.muli %range, %c3 : tensor<16xi32>
     %src_base = tt.splat %arg0 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_base, %offsets : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     %other_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %other_ptr = tt.addptr %other_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     scf.if %cond1 {
       %one = arith.constant dense<1> : tensor<16xi32>
-      tt.store %other_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      tt.store %other_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
     }
     %value = scf.if %cond2 -> tensor<16xi32> {
-      %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
       scf.yield %loaded : tensor<16xi32>
     } else {
       scf.yield %zero : tensor<16xi32>
     }
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<16x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -873,13 +884,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %src_ptr = tt.addptr %src_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     scf.for %i = %c0_i32 to %trip step %c1_i32 : i32 {
-      tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      tt.store %src_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
     }
     scf.for %j = %c0_i32 to %trip step %c1_i32 : i32 {
-      %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
-      tt.store %dst_ptr, %loaded, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
+      tt.store %dst_ptr, %loaded, %mask : tensor<16x!tt.ptr<i32>>
     }
     tt.return
   }
@@ -902,12 +913,12 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %src_ptr = tt.addptr %src_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     scf.for %i = %c0_i32 to %outer step %c1_i32 : i32 {
       scf.for %j = %c0_i32 to %inner step %c1_i32 : i32 {
-        %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
-        tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
-        tt.store %dst_ptr, %loaded, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+        %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
+        tt.store %src_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
+        tt.store %dst_ptr, %loaded, %mask : tensor<16x!tt.ptr<i32>>
       }
     }
     tt.return
@@ -928,7 +939,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %zero_f = arith.constant dense<0.000000e+00> : tensor<16xf32>
     %c3 = arith.constant dense<3> : tensor<16xi32>
     %range = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     %gm_base = tt.splat %arg0 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
     %gm_ptr = tt.addptr %gm_base, %range : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
     %src_base = tt.splat %arg1 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
@@ -937,20 +948,32 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %dst_base = tt.splat %arg2 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
     scf.for %i = %c0_i32 to %trip step %c1_i32 : i32 {
-      %local = tt.load %gm_ptr, %mask, %zero_f {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
+      %local = tt.load %gm_ptr, %mask, %zero_f : tensor<16x!tt.ptr<f32>>
       tt.assert %mask, "mask must be true" : tensor<16xi1>
-      %indirect = tt.load %src_ptr, %mask, %zero_f {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
+      %indirect = tt.load %src_ptr, %mask, %zero_f : tensor<16x!tt.ptr<f32>>
       %sum = arith.addf %local, %indirect : tensor<16xf32>
-      tt.store %gm_ptr, %sum, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
-      tt.store %dst_ptr, %indirect, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
+      tt.store %gm_ptr, %sum, %mask : tensor<16x!tt.ptr<f32>>
+      tt.store %dst_ptr, %indirect, %mask : tensor<16x!tt.ptr<f32>>
     }
     tt.return
   }
 }
 
 // -----
+// The combined pipeline decomposes both pointers just like the backend.
+// Static pitch permits a full tile. The two origins remain independent.
 // CHECK-LABEL: func.func @indirect_load_broadcast_loop_carried_different_root
-// CHECK: call @triton_indirect_load{{.*}}(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xf32>, tensor<4x8xi64>, tensor<4x8xi1>, tensor<4x8xf32>) -> tensor<4x8xf32>
+// CHECK: %[[STEP:.*]] = arith.constant 32 : index
+// CHECK: scf.for {{.*}} iter_args(%[[SRC:[^ ]+]] = {{.*}}, %[[DST:[^ ]+]] = {{.*}}) -> (index, index)
+// CHECK: %[[READ:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[SRC]]], sizes: [4, 8], strides: [8, 1]
+// CHECK: %[[WRITE:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[DST]]], sizes: [4, 8], strides: [8, 1]
+// CHECK: %[[TILE:.*]] = memref.alloc() : memref<4x8xf32>
+// CHECK: memref.copy %[[READ]], %[[TILE]]
+// CHECK: %[[V:.*]] = bufferization.to_tensor %[[TILE]]
+// CHECK: bufferization.materialize_in_destination %[[V]] in writable %[[WRITE]]
+// CHECK: %[[NEXT_SRC:.*]] = arith.addi %[[SRC]], %[[STEP]] : index
+// CHECK: %[[NEXT_DST:.*]] = arith.addi %[[DST]], %[[STEP]] : index
+// CHECK: scf.yield %[[NEXT_SRC]], %[[NEXT_DST]] : index, index
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @indirect_load_broadcast_loop_carried_different_root(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
@@ -980,7 +1003,67 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %result:2 = scf.for %i = %c0_i32 to %trip step %c1_i32
         iter_args(%src_iter = %src_ptr, %dst_iter = %dst_ptr)
         -> (tensor<4x8x!tt.ptr<f32>>, tensor<4x8x!tt.ptr<f32>>) : i32 {
-      %value = tt.load %src_iter, %mask, %zero {MixCompileDiscreteMask} : tensor<4x8x!tt.ptr<f32>>
+      %value = tt.load %src_iter, %mask, %zero : tensor<4x8x!tt.ptr<f32>>
+      tt.store %dst_iter, %value, %mask : tensor<4x8x!tt.ptr<f32>>
+      %src_next = tt.addptr %src_iter, %advance : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
+      %dst_next = tt.addptr %dst_iter, %advance : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
+      scf.yield %src_next, %dst_next : tensor<4x8x!tt.ptr<f32>>, tensor<4x8x!tt.ptr<f32>>
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// With unknown pitch the same two recurrences need separate row copies.
+// CHECK-LABEL: func.func @indirect_load_broadcast_loop_dynamic_pitch
+// CHECK: scf.for {{.*}} iter_args(%[[SRC:[^ ]+]] = {{.*}}, %[[DST:[^ ]+]] = {{.*}}) -> (index, index)
+// CHECK: arith.index_cast %[[SRC]] : index to i64
+// CHECK: arith.index_cast %[[DST]] : index to i64
+// CHECK: %[[TILE:.*]] = memref.alloc() : memref<4x8xf32>
+// CHECK: scf.for %[[I:.*]] =
+// CHECK: %[[READ:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [8], strides: [1]
+// CHECK: %[[IN:.*]] = memref.subview %[[TILE]][%[[I]], 0] [1, 8]
+// CHECK: memref.copy %[[READ]], %[[IN]]
+// CHECK: } {ExtractedLoadOrStore}
+// CHECK: scf.for %[[J:.*]] =
+// CHECK: %[[WRITE:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [8], strides: [1]
+// CHECK: %[[OUT:.*]] = memref.subview %[[TILE]][%[[J]], 0] [1, 8]
+// CHECK: memref.copy %[[OUT]], %[[WRITE]]
+// CHECK: } {ExtractedLoadOrStore}
+// CHECK: %[[NEXT_SRC:.*]] = arith.addi %[[SRC]],
+// CHECK: %[[NEXT_DST:.*]] = arith.addi %[[DST]],
+// CHECK: scf.yield %[[NEXT_SRC]], %[[NEXT_DST]] : index, index
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @indirect_load_broadcast_loop_dynamic_pitch(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+                                                                      %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+                                                                      %trip: i32, %pitch: i32) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %row_stride = tt.splat %pitch : i32 -> tensor<4x1xi32>
+    %advance = arith.constant dense<32> : tensor<4x8xi32>
+    %zero = arith.constant dense<0.000000e+00> : tensor<4x8xf32>
+    %mask = arith.constant dense<true> : tensor<4x8xi1>
+    %rows = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+    %rows_2d = tt.expand_dims %rows {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
+    %row_offsets = arith.muli %rows_2d, %row_stride : tensor<4x1xi32>
+    %cols = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+    %cols_2d = tt.expand_dims %cols {axis = 0 : i32} : tensor<8xi32> -> tensor<1x8xi32>
+    %col_offsets = tt.broadcast %cols_2d : tensor<1x8xi32> -> tensor<4x8xi32>
+    %src_base_1d = tt.splat %arg0 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+    %src_base = tt.expand_dims %src_base_1d {axis = 1 : i32} : tensor<4x!tt.ptr<f32>> -> tensor<4x1x!tt.ptr<f32>>
+    %src_rows = tt.addptr %src_base, %row_offsets : tensor<4x1x!tt.ptr<f32>>, tensor<4x1xi32>
+    %src_broadcast = tt.broadcast %src_rows : tensor<4x1x!tt.ptr<f32>> -> tensor<4x8x!tt.ptr<f32>>
+    %src_ptr = tt.addptr %src_broadcast, %col_offsets : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
+    %dst_base_1d = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+    %dst_base = tt.expand_dims %dst_base_1d {axis = 1 : i32} : tensor<4x!tt.ptr<f32>> -> tensor<4x1x!tt.ptr<f32>>
+    %dst_rows = tt.addptr %dst_base, %row_offsets : tensor<4x1x!tt.ptr<f32>>, tensor<4x1xi32>
+    %dst_broadcast = tt.broadcast %dst_rows : tensor<4x1x!tt.ptr<f32>> -> tensor<4x8x!tt.ptr<f32>>
+    %dst_ptr = tt.addptr %dst_broadcast, %col_offsets : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
+    %result:2 = scf.for %i = %c0_i32 to %trip step %c1_i32
+        iter_args(%src_iter = %src_ptr, %dst_iter = %dst_ptr)
+        -> (tensor<4x8x!tt.ptr<f32>>, tensor<4x8x!tt.ptr<f32>>) : i32 {
+      %value = tt.load %src_iter, %mask, %zero : tensor<4x8x!tt.ptr<f32>>
       tt.store %dst_iter, %value, %mask : tensor<4x8x!tt.ptr<f32>>
       %src_next = tt.addptr %src_iter, %advance : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
       %dst_next = tt.addptr %dst_iter, %advance : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
@@ -996,6 +1079,12 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-LABEL: func.func @mtpt_nested_advance_bails
 // CHECK-NOT: call @triton_indirect_load
 // CHECK-NOT: call @triton_indirect_store
+// CHECK-NOT: call @triton_stride_
+// CHECK: %[[TILE:.*]] = memref.reinterpret_cast {{.*}} to offset: [259], sizes: [4, 8], strides: [256, 3]
+// CHECK: memref.copy %[[TILE]],
+// CHECK-NOT: call @triton_stride_
+// CHECK-NOT: call @triton_indirect_
+// CHECK: return
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @mtpt_nested_advance_bails(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                             %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
@@ -1024,6 +1113,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // indirect memory ops, and the advance offsets must be folded into the
 // effective block-pointer offsets for both the load and store paths.
 // CHECK-LABEL: func.func @mtpt_advance_5d_indirect_load_store
+// CHECK-DAG: %[[SRC_ORIGIN:.*]] = arith.constant 4617 : i64
+// CHECK-DAG: %[[DST_ORIGIN:.*]] = arith.constant 3930 : i64
+// CHECK-DAG: linalg.fill ins(%[[SRC_ORIGIN]] : i64)
+// CHECK-DAG: linalg.fill ins(%[[DST_ORIGIN]] : i64)
 // CHECK: call @triton_indirect_load
 // CHECK: tensor<2x2x2x2x4xi64>
 // CHECK: call @triton_indirect_store

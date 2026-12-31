@@ -30,6 +30,13 @@
 
 namespace mlir::triton {
 
+#define GEN_PASS_DECL_BUBBLEUPOPERATION
+#include "ascend/include/TritonToLinalg/Passes.h.inc"
+
+/// Simplify numerical extract operations before computation lowering.
+std::unique_ptr<OperationPass<ModuleOp>>
+createBubbleUpOperationPass(const BubbleUpOperationOptions &options = {});
+
 #define GEN_PASS_REGISTRATION
 #include "ascend/include/TritonToLinalg/Passes.h.inc"
 

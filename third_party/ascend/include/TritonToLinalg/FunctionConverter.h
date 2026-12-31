@@ -31,6 +31,12 @@ namespace FunctionConverter {
 using namespace mlir;
 using namespace triton;
 
+LogicalResult inlineDeviceCalls(ModuleOp module);
+void populateSignaturePatterns(const TypeConverter &converter,
+                               RewritePatternSet &patterns);
+bool requiresCube(ModuleOp module);
+bool requiresSimt(ModuleOp module);
+
 class GetProgramIDConverter
     : public OpConversionPattern<triton::GetProgramIdOp> {
   using OpConversionPattern<triton::GetProgramIdOp>::OpConversionPattern;

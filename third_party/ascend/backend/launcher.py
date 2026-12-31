@@ -199,9 +199,12 @@ def make_launch_spec(metadata, npu_utils):
     if metadata.compile_on_910_95 and enable_simt:
         flags |= DYNAMIC_SHARED
     locks = int(getattr(metadata, "sync_block_lock_layout", 0))
-    ordered, unordered = locks & 0xFFFFFFFF, (locks >> 32) & 0xFFFFFFFF
-    factor = 2 if unordered and metadata.mix_mode == "mix" and getattr(metadata, "auto_tile_and_bind_subblock",
-                                                                       False) else 1
+    # The low half is the ordered region's size in i64 elements. The
+    # native launcher takes a lock count and reserves one cache line each.
+    ordered, remainder = divmod(locks & 0xFFFFFFFF, 8)
+    if remainder:
+        raise ValueError("ordered lock region must occupy whole cache lines")
+    unordered = (locks >> 32) & 0xFFFFFFFF
     task_type = 1 if metadata.mix_mode == "aiv" else 2
     encoded = int(getattr(metadata, "bs_task_type", 0))
     mix_ratio = 0
@@ -209,6 +212,14 @@ def make_launch_spec(metadata, npu_utils):
         candidate, mix_ratio = divmod(encoded, 10)
         if candidate in (1, 2, 3, 4):
             task_type = candidate
+    # Each vector participant has a ticket in every unordered lock.
+    # An explicit MIX ratio overrides the compiler's subblock heuristic.
+    factor = 1
+    if unordered and metadata.mix_mode == "mix":
+        if encoded in (31, 32):
+            factor = mix_ratio
+        elif getattr(metadata, "auto_tile_and_bind_subblock", False):
+            factor = 2
     physical = npu_utils.get_aivector_core_num() if metadata.mix_mode == "aiv" else npu_utils.get_aicore_num()
     batch = transforms if transforms is not None and transforms["version"] == 3 else None
     return LaunchSpec(

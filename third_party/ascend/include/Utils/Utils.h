@@ -23,7 +23,7 @@
 #ifndef TRITONNPU_UTILS_UTILS_H
 #define TRITONNPU_UTILS_UTILS_H
 
-#include "TritonMemoryAccess/OpFoldResultUtils.h"
+#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -45,17 +45,14 @@
 #include <optional>
 #include <string>
 
+// Target options shared by computation and memory conversion.
+extern thread_local int nd2nzFlag;
+extern thread_local bool compileOn91095Flag;
+
 namespace mlir {
 namespace ConverterUtils {
 
 const std::string GeneratedByMakeTensorPtrTAG = "GeneratedByMakeTensorPtr";
-const std::string discreteMaskAttrName = "DiscreteMask";
-const std::string axisDiscreteMaskAttrName = "AxisDiscreteMask";
-const std::string mixCompileDiscreteMaskAttrName = "MixCompileDiscreteMask";
-const std::string simdDiscreteMaskAttrName = "SimdDiscreteMask";
-const std::string explicitRouteToSIMDAttrName = "ExplicitRouteToSIMD";
-// The access must consume the actual loop mask; full-load/select is unsafe.
-const std::string runtimeLoopMaskAttrName = "RuntimeLoopMask";
 const std::string discreteAttrName = "DiscreteMemAccess";
 const std::string continuousAttrName = "ContinuousMemAccess";
 const std::string customSrcPtrIndexAttrName = "SrcPtrIndex";
@@ -95,6 +92,10 @@ std::optional<Operation *> getFullShapeOp(Value val,
 SmallVector<OpFoldResult>
 getBoundarySizes(llvm::ArrayRef<int32_t> boundaryCheck, Value ptr,
                  const Location &loc, ConversionPatternRewriter &rewriter);
+
+/// Can any earlier write reach the storage read by this load? Without a
+/// unique root, conservatively consider writes to all nonlocal storage.
+bool mayReadAfterWrite(Value srcPtr, Operation *loadOp);
 
 bool requiresVolatileIndirectLoad(Value srcPtr, Operation *loadOp);
 

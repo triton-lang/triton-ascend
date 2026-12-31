@@ -54,9 +54,8 @@ enum class GraphOptimizationRuleId : GraphOptimizationRuleMask {
   // ConvertModuloToMask linearizes wrapped tile addresses.  It runs before the
   // memory-access rules so they see the linear form.
   ConvertModuloToMask = 256,
-  // The following identities are owned by the layout/memory compatibility
-  // passes.  They deliberately are not GraphOptimizationRule candidates and
-  // are not added to GraphOptimizePass's per-function phase loop.
+  // Preserve the mask identities for the two layout passes and the stride
+  // templates in memory conversion. None runs in the per-function rule loop.
   StridedAxisCoalescing = 16,
   ChunkCoalescing = 32,
   StridedLoadStoreRewrite = 64,

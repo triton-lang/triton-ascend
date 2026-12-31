@@ -1,4 +1,4 @@
-// RUN: triton-opt "--triton-to-linalg=global-kernel=false named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access '--triton-to-linalg=global-kernel=false named-ops=True' --split-input-file %s | FileCheck %s
 
 // The precise PointerCastOp rewrite must keep the source memory space. A TLA
 // pointer entry carries a GM address space on its 1-D pointer_cast; dropping it

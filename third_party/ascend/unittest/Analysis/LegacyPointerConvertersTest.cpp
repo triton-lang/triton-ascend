@@ -23,9 +23,11 @@
 #include "TritonToLinalg/TLAToLinalgPass.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -49,7 +51,7 @@ protected:
 
   LogicalResult lower(ModuleOp module) {
     PassManager manager(&context);
-    // Exercise the unchanged caller of the context-only legacy constructors.
+    // Exercise the isolated legacy TLA memory patterns through their caller.
     manager.addPass(triton::createTLAToLinalgPass());
     manager.addPass(createCanonicalizerPass());
     return manager.run(module);
@@ -163,4 +165,39 @@ TEST_F(LegacyPointerConverters, GMViewPreservesExplicitUnitAxisStride) {
     EXPECT_FALSE((isa<triton::AddPtrOp, triton::MakeTensorPtrOp>(op)));
     EXPECT_FALSE(op->hasAttr("tla.gm_view"));
   });
+}
+
+TEST_F(LegacyPointerConverters, SingleStridedTileKeepsItsOriginalExtent) {
+  context.loadDialect<bufferization::BufferizationDialect,
+                      tensor::TensorDialect>();
+  // The 14-element source has no element at index 14. A widened 2x8 copy
+  // with pitch 7 would read that element and visit index 7 twice.
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module {
+      tt.func public @strided(%x: !tt.ptr<f32>, %out: memref<2x4xf32>) {
+        %zero = arith.constant 0 : i32
+        %two = arith.constant 2 : i64
+        %four = arith.constant 4 : i64
+        %seven = arith.constant 7 : i64
+        %p = tt.make_tensor_ptr %x, [%two, %four], [%seven, %two], [%zero, %zero]
+            {order = array<i32: 1, 0>} : <tensor<2x4xf32>>
+        %a = tt.load %p : !tt.ptr<tensor<2x4xf32>>
+        bufferization.materialize_in_destination %a in writable %out
+            : (tensor<2x4xf32>, memref<2x4xf32>) -> ()
+        tt.return
+      }
+    }
+  )mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  ASSERT_TRUE(succeeded(lower(*module)));
+  ASSERT_TRUE(succeeded(verify(*module)));
+  unsigned loads = 0;
+  module->walk([&](memref::CopyOp copy) {
+    auto type = cast<MemRefType>(copy.getSource().getType());
+    EXPECT_EQ(type.getShape(), (ArrayRef<int64_t>{2, 4}));
+    EXPECT_EQ(type.getStridesAndOffset().first, (SmallVector<int64_t>{7, 2}));
+    ++loads;
+  });
+  EXPECT_EQ(loads, 1u);
 }

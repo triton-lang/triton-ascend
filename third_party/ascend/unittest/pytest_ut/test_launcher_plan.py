@@ -100,10 +100,41 @@ def test_native_simt_configuration(policy, monkeypatch, taskqueue, pure):
 
 def test_unordered_lock_participants_and_workspace(policy):
     spec = launcher.make_launch_spec(
-        metadata(sync_block_lock_layout=(3 << 32) | 2, workspace_size=2048, mix_mode="mix", bs_task_type=32,
+        metadata(sync_block_lock_layout=(3 << 32) | 16, workspace_size=2048, mix_mode="mix", bs_task_type=32,
                  auto_tile_and_bind_subblock=True), policy)
     assert (spec.ordered_locks, spec.unordered_locks, spec.participant_factor) == (2, 3, 2)
     assert (spec.workspace_size, spec.physical_blocks, spec.task_type, spec.mix_ratio) == (2048, 20, 3, 2)
+
+
+@pytest.mark.parametrize("encoded,auto,expected", [
+    (31, True, 1),
+    (31, False, 1),
+    (32, True, 2),
+    (32, False, 2),
+    (0, True, 2),
+    (0, False, 1),
+])
+def test_mixed_lock_participants_follow_kernel_ratio(policy, encoded, auto, expected):
+    spec = launcher.make_launch_spec(
+        metadata(sync_block_lock_layout=(2 << 32) | 8, mix_mode="mix", bs_task_type=encoded,
+                 auto_tile_and_bind_subblock=auto), policy)
+    assert (spec.ordered_locks, spec.unordered_locks, spec.participant_factor) == (1, 2, expected)
+
+
+def test_one_ordered_one_unordered_lock_callback(policy):
+    # Value emitted by -hivm-insert-infer-sync-block-lock-num-and-init-func.
+    spec = launcher.make_launch_spec(metadata(sync_block_lock_layout=4294967304), policy)
+    assert (spec.ordered_locks, spec.unordered_locks) == (1, 1)
+    with pytest.raises(ValueError, match="whole cache lines"):
+        launcher.make_launch_spec(metadata(sync_block_lock_layout=(1 << 32) | 7), policy)
+
+
+@pytest.mark.parametrize("mode,layout", [("mix", 16), ("aiv", 2 << 32)])
+def test_no_mixed_unordered_lock_participants(policy, mode, layout):
+    spec = launcher.make_launch_spec(
+        metadata(sync_block_lock_layout=layout, mix_mode=mode, bs_task_type=32, auto_tile_and_bind_subblock=True),
+        policy)
+    assert spec.participant_factor == 1
 
 
 def test_empty_and_constexpr_arguments():
@@ -807,6 +838,26 @@ def native_grid_probe(tmp_path_factory):
         str(output)
     ], check=True, capture_output=True, text=True)
     return output
+
+
+@pytest.mark.parametrize("logical,factor,unordered,cap,accepted", [
+    (65535, 1, 1, 0, True),
+    (65536, 1, 1, 0, False),
+    (32767, 2, 1, 0, True),
+    (32768, 2, 1, 0, False),
+    (65536, 2, 1, 20, True),
+    (65536, 2, 0, 0, True),
+])
+def test_native_lock_participant_limit(native_grid_probe, logical, factor, unordered, cap, accepted):
+    import subprocess
+    args = [launcher.AUTO_MAP if cap else 0, cap, logical, 1, 1, 1, -1, unordered, factor]
+    result = subprocess.run([str(native_grid_probe), *map(str, args)], capture_output=True, text=True)
+    if not accepted:
+        assert result.returncode == 3 and "65535 participants" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    count = (cap or logical) * factor
+    assert list(map(int, result.stdout.split())) == [count, 8, 8 + unordered * (1 + 2 * count) * 8]
 
 
 @pytest.mark.parametrize("sequence,mode", _PROGRAM_GRID_CASES)

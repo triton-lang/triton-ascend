@@ -1,4 +1,4 @@
-// RUN: triton-opt "--triton-to-linalg=global-kernel=false named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access '--triton-to-linalg=global-kernel=false named-ops=True' --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @_triton_mrope_forward
 // CHECK: %[[CST:.*]] = arith.constant 0.000000e+00 : f32

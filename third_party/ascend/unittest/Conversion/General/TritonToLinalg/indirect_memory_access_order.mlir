@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-linalg --split-input-file | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --split-input-file | FileCheck %s
 
 // The stored value is computed after the indirect address, as in the community
 // test_conditional_store_pipeline test.
@@ -7,8 +7,7 @@
 // CHECK: scf.for
 // CHECK: scf.if
 // CHECK: %[[VALUE:.*]] = arith.addi
-// CHECK: %[[VALUES:.*]] = tensor.insert %[[VALUE]]
-// CHECK: bufferization.materialize_in_destination %[[VALUES]]
+// CHECK: memref.store %[[VALUE]],
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @conditional_store_value_after_pointer(%indices: !tt.ptr<i32>, %output: !tt.ptr<i32>, %condition: i1) {
     %c0 = arith.constant 0 : i32
@@ -38,10 +37,12 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // CHECK-LABEL: func.func @masked_store_value_after_pointer
 // CHECK: scf.if
 // CHECK: %[[VALUE:.*]] = arith.addi
-// CHECK: %[[MASK:.*]] = arith.cmpi
-// CHECK: scf.if %[[MASK]]
 // CHECK: %[[VALUES:.*]] = tensor.insert %[[VALUE]]
-// CHECK: bufferization.materialize_in_destination %[[VALUES]]
+// CHECK: %[[MASK:.*]] = arith.cmpi
+// CHECK: %[[ACTIVE_COUNT:.*]] = arith.index_castui %[[MASK]] : i1 to index
+// CHECK: scf.for %[[LANE:[^ ]+]] = %{{.*}} to %[[ACTIVE_COUNT]] step
+// CHECK: %[[ELEMENT:.*]] = tensor.extract %[[VALUES]][%[[LANE]]]
+// CHECK: memref.store %[[ELEMENT]],
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @masked_store_value_after_pointer(%indices: !tt.ptr<i32>, %output: !tt.ptr<i32>, %value: i32, %limit: i32, %condition: i1) {
     %c0 = arith.constant 0 : i32
@@ -69,11 +70,12 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // Use multiple indices so the load takes the unstructured scalar-loop path.
 // CHECK-LABEL: func.func @indirect_load_after_store
 // CHECK: bufferization.materialize_in_destination
-// CHECK: %[[LOOP:.*]] = scf.for
+// CHECK: %[[BUFFER:.*]] = memref.alloc() : memref<2xi32>
+// CHECK: scf.for %[[LANE:[^ ]+]] =
 // CHECK: %[[LOADED:.*]] = memref.load
-// CHECK: %[[VALUES:.*]] = tensor.insert %[[LOADED]]
-// CHECK: scf.yield %[[VALUES]]
-// CHECK: bufferization.materialize_in_destination %[[LOOP]]
+// CHECK: memref.store %[[LOADED]], %[[BUFFER]][%[[LANE]]]
+// CHECK: %[[VALUES:.*]] = bufferization.to_tensor %[[BUFFER]]
+// CHECK: bufferization.materialize_in_destination %[[VALUES]]
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @indirect_load_after_store(%indices: !tt.ptr<i32>, %data: !tt.ptr<i32>, %output: !tt.ptr<i32>, %value: i32) {
     %offsets = tt.make_range {start = 0 : i32, end = 2 : i32} : tensor<2xi32>

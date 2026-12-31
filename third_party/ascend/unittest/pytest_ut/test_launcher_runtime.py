@@ -326,6 +326,34 @@ def test_streams_and_queued_plan_ownership(monkeypatch):
         assert torch.equal(y.cpu(), x.cpu() + value)
 
 
+def test_unload_module_releases_binary_once_after_in_flight_launch():
+    """Releasing a kernel unloads its binary exactly once behind queued work."""
+    x = torch.arange(1024, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+
+    @triton.jit
+    def _kernel(x, y, n, value, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        data = tl.load(x + offsets, offsets < n, other=0)
+        tl.store(y + offsets, data + value, offsets < n)
+
+    compiled = _kernel.warmup(x, y, 1024, 3, BLOCK=128, grid=(8, ))
+    compiled._init_handles()
+    module = compiled.module
+    assert module, "the binary handle must be recorded before the kernel is released"
+    # The launch may still be executing when the last owner goes away.
+    _run(_native(compiled), compiled, (x, y, 1024, 3, 128), grid=(8, 1, 1))
+    del compiled, _kernel
+    gc.collect()
+
+    # CompiledKernel.__del__ already unloaded the handle; repeating the call
+    # must be skipped with a warning instead of reaching the runtime again.
+    with pytest.warns(RuntimeWarning, match="already unloaded"):
+        driver.NPUDriver().utils.unload_module(module)
+    torch.npu.synchronize()
+    assert torch.equal(y.cpu(), x.cpu() + 3)
+
+
 def test_python_argument_and_hook_errors():
     x = torch.arange(16, dtype=torch.float32, device="npu")
     y = torch.full_like(x, -1)

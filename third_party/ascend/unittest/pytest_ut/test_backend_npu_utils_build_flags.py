@@ -198,6 +198,22 @@ def test_npu_utils_load_binary_requires_explicit_mix_mode(monkeypatch, tmp_path)
         npu_utils.load_binary("vector_add_kernel", b"kernel", 1, 0)
 
 
+def test_npu_utils_unload_module_forwards_handle_to_extension(monkeypatch, tmp_path):
+    driver = _load_driver_module()
+    cached_so = tmp_path / "npu_utils.so"
+    monkeypatch.setattr(driver.NPUUtils, "_build_or_get_cached_so", lambda self: str(cached_so))
+
+    calls = []
+    fake_mod = SimpleNamespace(unload_module=lambda module: calls.append(module), )
+    npu_utils = driver.NPUUtils()
+    monkeypatch.setattr(npu_utils, "_load_mod", lambda: fake_mod)
+
+    npu_utils.unload_module(0x1234)
+    # A failed load reports a null handle; it is forwarded as-is and ignored.
+    npu_utils.unload_module(0)
+    assert calls == [0x1234, 0]
+
+
 def test_npu_utils_initialization_builds_and_caches_shared_object(monkeypatch, tmp_path):
     driver = _load_driver_module()
     cache_dir = tmp_path / "cache"

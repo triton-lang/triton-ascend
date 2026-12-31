@@ -30,6 +30,7 @@ CV_AUTO_BLOCKIFY_LOWERINGS = CV_MASKED_BATCH_LOWERINGS | _CV_CONTROL_LOWERINGS.k
     "m_concat_matmul", "n_concat_matmul", "batched_matmul", "static_integer_lanes_v1"
 }
 _MAX_GRID = 2**31 - 1
+_MAX_WARM_BINDINGS = 8
 _OPTIONS = frozenset(("block_batching_factor", "block_batching_axis", "block_batching_layout", "block_batching_grid",
                       "block_auto_contract"))
 
@@ -263,6 +264,82 @@ def _defer(pending, kernels, key, prepare, cache, task):
     pending.future.add_done_callback(failed)
 
 
+def _make_warm_binding(fn, backend, binder, args, kwargs, bound, specialization, options):
+    """Keep scalar defaults and native type decisions, never live tensors."""
+    from operator import itemgetter
+    from struct import pack
+
+    from torch import Tensor
+    from triton._C.libtriton import native_specialize_impl
+    from . import utils
+    from .compiler import NPUOptions
+
+    binder_globals = getattr(binder, "__globals__", {})
+    if (binder_globals.get("backend") is not backend
+            or binder_globals.get("specialize_impl") is not native_specialize_impl):
+        return None
+
+    fields = tuple(kwargs)
+    nargs = len(args)
+    supplied = (*fn.arg_names[:nargs], *fields)
+    params = {p.name: p for p in fn.params}
+    literals = (type(None), bool, int, float, str)
+    defaults = {name: value for name, value in bound.items() if name not in supplied}
+    if any(type(name) is not str for name in fields) or any(type(v) not in literals for v in defaults.values()):
+        return None
+    # Share the compiler's policy, including its legacy option normalization.
+    raw_options = {name: kwargs[name] for name in fields if name not in params}
+    alignment = backend.use_alignment_specialization(raw_options)
+    rules = []
+    for name, value in zip(supplied, (*args, *kwargs.values())):
+        p = params.get(name)
+        kind = type(value)
+        if p is not None and not p.is_constexpr and not p.annotation_type and kind in (Tensor, bool, int, float):
+            specialize = not p.do_not_specialize
+            flags = (p.is_const, specialize, alignment and specialize and not p.do_not_specialize_on_alignment)
+            rules.append((kind, None if kind is Tensor else value, flags, specialization[p.num]))
+        elif kind in literals:
+            rules.append((kind, value, None, None))
+        else:
+            return None
+
+    names = (*supplied, *defaults)
+    positions = tuple(names.index(name) for name in bound)
+    select = itemgetter(*positions) if len(positions) > 1 else None
+    default_values = tuple(defaults.values())
+    ordered = positions == tuple(range(len(bound)))
+    default_mode = NPUOptions.compile_mode
+    warned = utils._DEPRECATED_NPU_OPTIONS.intersection(n for n in fields if n not in params and n not in options)
+
+    def lookup(args, kwargs, current_binder):
+        if (current_binder is not binder or len(args) != nargs or tuple(kwargs) != fields
+                or NPUOptions.compile_mode is not default_mode
+                or warned and not warned.issubset(utils._WARNED_DEPRECATED_NPU_OPTIONS)):
+            return None
+        values = args + tuple(kwargs.values())
+        for value, (kind, previous, flags, expected) in zip(values, rules):
+            if type(value) is not kind:
+                return None
+            if value is previous:
+                continue
+            if flags is not None:
+                if native_specialize_impl(backend, value, *flags) != expected:
+                    return None
+            elif kind is float:
+                if pack("d", value) != pack("d", previous):
+                    return None
+            elif value != previous:
+                return None
+        values += default_values
+        if ordered:
+            values = values[:len(positions)]
+        else:
+            values = select(values) if select is not None else (values[positions[0]], )
+        return values, specialization, options
+
+    return lookup
+
+
 class _Entry:
     create_key_cache = _BatchLaunchCache
 
@@ -287,6 +364,15 @@ class _Entry:
         simple_options = _OPTIONS.isdisjoint(names)
         auto_default = "auto" if automatic else None
 
+        # Share binding rules across launch policies, never a kernel or batching decision.
+        bindings = {}
+        lookup = None
+        native = False
+        if supported and not reuse and getattr(backend, "supports_native_tensor_specialization", False):
+            from triton.compiler import CompiledKernel
+            from .compiler import AscendBackend
+            native = type(backend) is AscendBackend
+
         def compile_missing(kernels, key, plain, bound, spec, opts, grid, warmup, device, request):
             """Only the F1 creator gets options for a new auto plan."""
             ordinary = None
@@ -310,6 +396,7 @@ class _Entry:
             return base, ordinary
 
         def run(args, kwargs, grid, warmup, device, stream):
+            nonlocal lookup
             # Default and factor-only calls skip extended validation. Keep layout
             # requests on the same path when the kernel owns none of the options.
             if simple_options and "block_batching_grid" not in kwargs and "block_auto_contract" not in kwargs:
@@ -339,14 +426,34 @@ class _Entry:
                 return tail(args, plain, grid, warmup, device, stream)
 
             kernels, keys, _, _, binder = fn.device_caches[device]
-            bound, spec, opts = binder(*args, **plain)
+            can_reuse = (native and not warmup and type(grid) is tuple and 1 <= len(grid) <= 3
+                         and (request is None or request == "auto")
+                         and backend.use_alignment_specialization is backend._warm_binding_policy)
+            current = lookup if can_reuse else None
+            hit = current(args, plain, binder) if current is not None else None
+            if hit is None:
+                bound, spec, opts = binder(*args, **plain)
+            else:
+                values, spec, opts = hit
             key = compute_cache_key(keys, spec, opts)
             base = kernels.get(key)
             ordinary = None
             if base is None:
+                if hit is not None:
+                    bound, spec, opts = binder(*args, **plain)
+                    hit = None
                 base, ordinary = compile_missing(kernels, key, plain, bound, spec, opts, grid, warmup, device, request)
                 if base is None:
                     return None
+            elif can_reuse and hit is None:
+                form = key, len(args), tuple(plain)
+                binding = bindings.get(form, ...)
+                if binding is ...:
+                    if len(bindings) >= _MAX_WARM_BINDINGS:
+                        bindings.clear()
+                    binding = _make_warm_binding(fn, backend, binder, args, plain, bound, spec, opts)
+                    bindings[form] = binding
+                lookup = binding
             # A primed F1 never acquires a new automatic plan. For a small grid
             # only the live device limit matters, not the scoring policy.
             if request == "auto" and not cache.has_auto and ordinary is None and not hasattr(base, "result"):
@@ -357,6 +464,16 @@ class _Entry:
                     and env.get(b"NPU_DEVICE_LIMIT") == cache.resource[0]):
                 request = None
             dims = _grid(grid, cache, device) if request else None
+            if hit is not None:
+                # Only an ordinary launch can skip the tail. Large grids still need live guards.
+                if (not dims and type(base) is CompiledKernel and base._initialization_complete
+                        and not fn.used_global_vals):
+                    x, y, z = grid + (1, ) * (3 - len(grid))
+                    metadata = base.launch_metadata(grid, stream, *values)
+                    base.run(x, y, z, stream, base.function, base.packed_metadata, metadata,
+                             knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *values)
+                    return base
+                bound = dict(zip(fn.arg_names, values))
             if not dims:
                 return tail(args, plain, grid, warmup, device, stream, prepared=base, bound=bound)
             if warmup and fn.used_global_vals:

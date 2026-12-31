@@ -741,3 +741,41 @@ def test_ordinary_binding_reuses_rotating_specializations_and_current_arguments(
     assert key(buf, 32, grid_num_tiles=512) == expected[0]
     keys.clear()
     assert [key(buf, n) for n in sizes] == expected
+
+
+@pytest.mark.parametrize("arch,blocks", [("Ascend910_9391", 256), ("Ascend950", 4)])
+def test_warm_f1_reuses_binding_with_current_inputs(arch, blocks):
+    import torch
+    import triton
+    from triton.runtime.jit import compute_cache_key, create_function_from_signature
+
+    @triton.jit
+    def kernel(x, n, out, alpha=2):
+        pass
+
+    backend = AscendBackend(GPUTarget("npu", arch, 0))
+    entry = batching.get_launch_handler()
+    cache = entry.create_key_cache()
+    bind = create_function_from_signature(kernel.signature, kernel.params, backend)
+    binder = Mock(wraps=bind, __globals__=bind.__globals__)
+    kernel.device_caches[0] = cache.kernel_cache, cache, backend.target, backend, binder
+    launch = entry.bind(kernel, backend, lambda *args, bound, **kw: bound, cache)
+    x, out = torch.empty(64), torch.empty(64)
+    for n in (32, 1):
+        _, spec, opts = bind(x, n, out=out, compile_mode="simd")
+        cache.kernel_cache[compute_cache_key(cache, spec, opts)] = object()
+
+    def run(value, n, dst):
+        return launch((value, n), dict(out=dst, compile_mode="simd"), (blocks, ), False, 0, 0)
+
+    run(x, 32, out)
+    binder.reset_mock()
+    # A new address and a new runtime scalar can share the same specialization.
+    other, dst = torch.empty_like(x), torch.empty_like(out)
+    result = run(other, 48, dst)
+    binder.assert_not_called()
+    assert result["x"] is other and result["out"] is dst
+    assert result["n"] == 48 and result["alpha"] == 2
+    # The integer 1 specializes to a constant and needs a fresh binding.
+    assert run(other, 1, dst)["n"] == 1
+    binder.assert_called_once()

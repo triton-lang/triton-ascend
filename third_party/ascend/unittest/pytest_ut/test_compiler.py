@@ -627,11 +627,26 @@ def test_shared_mem_dynamic_size_default_depends_on_arch_and_mode(arch, compile_
     assert options.shared_mem_dynamic_size == expected
 
 
-@pytest.mark.parametrize("arch", ["Ascend960DT_968B7", "Ascend910_9581"])
-@pytest.mark.parametrize("compile_mode", ["simd_simt_template", "simt_only"])
-def test_shared_mem_dynamic_size_explicit_value_is_preserved(arch, compile_mode):
+@pytest.mark.parametrize(
+    "arch, expected",
+    [
+        ("Ascend960DT_968B7", 352256),
+        ("Ascend910_9581", 221184),
+    ],
+)
+@pytest.mark.parametrize("compile_mode", ["simd", "simd_simt_template"])
+def test_shared_mem_dynamic_size_explicit_value_is_overwritten_for_non_pure_simt(arch, compile_mode, expected):
     backend = compiler.AscendBackend(GPUTarget("npu", arch, 32))
 
     options = backend.parse_options({"compile_mode": compile_mode, "shared_mem_dynamic_size": 4096})
+
+    assert options.shared_mem_dynamic_size == expected
+
+
+@pytest.mark.parametrize("arch", ["Ascend960DT_968B7", "Ascend910_9581"])
+def test_shared_mem_dynamic_size_explicit_value_is_preserved_for_pure_simt(arch):
+    backend = compiler.AscendBackend(GPUTarget("npu", arch, 32))
+
+    options = backend.parse_options({"compile_mode": "simt_only", "shared_mem_dynamic_size": 4096})
 
     assert options.shared_mem_dynamic_size == 4096

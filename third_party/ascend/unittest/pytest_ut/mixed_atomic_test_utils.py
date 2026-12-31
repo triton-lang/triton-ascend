@@ -14,8 +14,7 @@ def xfail_nested_atomic_error(error, *, floating_point):
     # NPU IR has emitted both "unexpected value" and "unexpected defOp" for
     # this same pointer_cast check across its toolchain releases.
     if (floating_point and arch.startswith(("Ascend910B", "Ascend910_93", "Ascend910D"))
-            and "when check memref written before to_tensor" in message
-            and "hivm.hir.pointer_cast" in message):
+            and "when check memref written before to_tensor" in message and "hivm.hir.pointer_cast" in message):
         pytest.xfail("NPU IR cannot normalize the nested MIX float atomic's pointer_cast")
 
     # On 950, the MIX 1:1 transfer retains a UB destination and requests a UB-to-UB load.

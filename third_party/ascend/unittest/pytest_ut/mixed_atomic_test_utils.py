@@ -11,8 +11,10 @@ def xfail_nested_atomic_error(error, *, floating_point):
     message = str(error)
     # TODO: Remove these checks once NPU IR fixes the two failures seen in 1223.
     # On A2/A3, TileCubeVectorLoop exposes a pointer_cast to NormalizeToTensorOp.
+    # NPU IR has emitted both "unexpected value" and "unexpected defOp" for
+    # this same pointer_cast check across its toolchain releases.
     if (floating_point and arch.startswith(("Ascend910B", "Ascend910_93", "Ascend910D"))
-            and "LLVM ERROR: unexpected value when check memref written before to_tensor" in message
+            and "when check memref written before to_tensor" in message
             and "hivm.hir.pointer_cast" in message):
         pytest.xfail("NPU IR cannot normalize the nested MIX float atomic's pointer_cast")
 

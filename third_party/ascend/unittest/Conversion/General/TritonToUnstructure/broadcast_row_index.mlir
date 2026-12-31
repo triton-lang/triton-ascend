@@ -1,7 +1,86 @@
 // RUN: triton-opt %s --bubble-up-operation | FileCheck %s
 // RUN: triton-opt %s --bubble-up-operation='enable-aggressive-mode=false' | FileCheck %s
+// RUN: triton-opt %s --bubble-up-operation='compile-on-910-95=true' | FileCheck %s --check-prefix=REG
 
 module {
+  // CHECK-LABEL: tt.func @range_div_rem
+  // CHECK-DAG: %[[SHIFT:.*]] = arith.constant dense<2> : tensor<16xi32>
+  // CHECK-DAG: %[[MASK:.*]] = arith.constant dense<3> : tensor<16xi32>
+  // CHECK: arith.shrui {{.*}}, %[[SHIFT]]
+  // CHECK: arith.andi {{.*}}, %[[MASK]]
+  // CHECK: arith.divsi
+  // CHECK: arith.remsi
+  // CHECK: arith.divsi
+  // CHECK: arith.remsi
+  // REG-LABEL: tt.func @range_div_rem
+  // REG: arith.divsi
+  // REG: arith.remsi
+  tt.func @range_div_rem(%base: tensor<16xi32>) -> (tensor<16xi1>, tensor<16xi32>, tensor<16xi1>, tensor<16xi32>, tensor<16xi1>, tensor<16xi32>) {
+    %x = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+    %y = tt.make_range {start = -8 : i32, end = 8 : i32} : tensor<16xi32>
+    %four = arith.constant dense<4> : tensor<16xi32>
+    %five = arith.constant dense<5> : tensor<16xi32>
+    %aq = arith.divsi %x, %four : tensor<16xi32>
+    %slot = arith.addi %base, %aq : tensor<16xi32>
+    %a = arith.cmpi slt, %slot, %five : tensor<16xi32>
+    %b = arith.remsi %x, %four : tensor<16xi32>
+    %cq = arith.divsi %y, %four : tensor<16xi32>
+    %c = arith.cmpi slt, %cq, %five : tensor<16xi32>
+    %d = arith.remsi %y, %four : tensor<16xi32>
+    %eq = arith.divsi %x, %five : tensor<16xi32>
+    %e = arith.cmpi slt, %eq, %five : tensor<16xi32>
+    %f = arith.remsi %x, %five : tensor<16xi32>
+    tt.return %a, %b, %c, %d, %e, %f : tensor<16xi1>, tensor<16xi32>, tensor<16xi1>, tensor<16xi32>, tensor<16xi1>, tensor<16xi32>
+  }
+
+  // A short trailing broadcast must stay flat when the whole index vector
+  // survives. Scalar lookups should still read the original masked load.
+  // CHECK-LABEL: tt.func @masked_page_indices
+  // CHECK-DAG: %[[FOUR:.*]] = arith.constant 4 : index
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[ONE:.*]] = arith.constant 1 : index
+  // CHECK-DAG: %[[SIZE:.*]] = arith.constant 64 : index
+  // CHECK: %[[KEYS:.*]] = tt.load %{{.*}}, %{{.*}}, %{{.*}} : tensor<16x!tt.ptr<i32>>
+  // CHECK-NOT: linalg.broadcast
+  // CHECK-NOT: tensor.reshape
+  // CHECK: %[[OUT:.*]] = scf.for %[[I:.*]] = %[[ZERO]] to %[[SIZE]] step %[[ONE]] iter_args(%[[BUF:.*]] = {{.*}}) -> (tensor<64xi32>)
+  // CHECK: %[[PAGE:.*]] = arith.divui %[[I]], %[[FOUR]]
+  // CHECK: %[[KEY:.*]] = tensor.extract %[[KEYS]][%[[PAGE]]]
+  // CHECK: tensor.insert %[[KEY]] into %[[BUF]][%[[I]]]
+  // CHECK: } {ExtractedLoadOrStore}
+  // CHECK: tensor.extract %[[KEYS]][{{.*}}] {DiscreteMemAccess}
+  // CHECK: tt.return %[[OUT]],
+  // REG-LABEL: tt.func @masked_page_indices
+  // REG: linalg.broadcast
+  // REG: tensor.reshape
+  tt.func @masked_page_indices(%ptr: tensor<16x!tt.ptr<i32>>, %mask: tensor<16xi1>, %row: index)
+      -> (tensor<64xi32>, i32) {
+    %pad = arith.constant dense<-1> : tensor<16xi32>
+    %shape = arith.constant dense<64> : tensor<1xi64>
+    %keys = tt.load %ptr, %mask, %pad : tensor<16x!tt.ptr<i32>>
+    %init = tensor.empty() : tensor<16x4xi32>
+    %br = linalg.broadcast ins(%keys : tensor<16xi32>) outs(%init : tensor<16x4xi32>) dimensions = [1]
+    %flat = tensor.reshape %br(%shape) : (tensor<16x4xi32>, tensor<1xi64>) -> tensor<64xi32>
+    %key = tensor.extract %flat[%row] {DiscreteMemAccess} : tensor<64xi32>
+    tt.return %flat, %key : tensor<64xi32>, i32
+  }
+
+  // The validity mask may be applied only to downstream K/V loads.
+  // CHECK-LABEL: tt.func @unmasked_page_indices
+  // CHECK: tt.load
+  // CHECK-NOT: linalg.broadcast
+  // CHECK: scf.for
+  // CHECK: tensor.insert
+  // CHECK: tt.return
+  tt.func @unmasked_page_indices(%ptr: tensor<16x!tt.ptr<i32>>) -> tensor<64xi32> {
+    %shape = arith.constant dense<64> : tensor<1xi64>
+    %keys = tt.load %ptr : tensor<16x!tt.ptr<i32>>
+    %init = tensor.empty() : tensor<16x4xi32>
+    %br = linalg.broadcast ins(%keys : tensor<16xi32>) outs(%init : tensor<16x4xi32>) dimensions = [1]
+    %flat = tensor.reshape %br(%shape) : (tensor<16x4xi32>, tensor<1xi64>) -> tensor<64xi32>
+    tt.return %flat : tensor<64xi32>
+  }
+
   // A masked load feeds both row loops and a consumer of the full flat tensor.
   // CHECK-LABEL: tt.func @two_queries
   // CHECK: %[[G:.*]] = arith.constant 32 : index

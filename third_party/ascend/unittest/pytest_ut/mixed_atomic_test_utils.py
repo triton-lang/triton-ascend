@@ -17,6 +17,10 @@ def xfail_nested_atomic_error(error, *, floating_point):
             and "when check memref written before to_tensor" in message and "hivm.hir.pointer_cast" in message):
         pytest.xfail("NPU IR cannot normalize the nested MIX float atomic's pointer_cast")
 
+    if (not floating_point and arch.startswith(("Ascend910B", "Ascend910_93", "Ascend910D"))
+            and "memref.alloc" in message and "bufferization.to_tensor" in message):
+        pytest.xfail("NPU IR cannot legalize the nested MIX integer atomic buffers")
+
     # On 950, the MIX 1:1 transfer retains a UB destination and requests a UB-to-UB load.
     if (arch_generation(arch) == AscendArchGen.GEN5
             and "undefined symbol: _mlir_ciface_load_ubuf_to_ubuf_1d_float" in message):

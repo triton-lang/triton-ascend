@@ -321,8 +321,8 @@ def test_masked_table_load(width, other, per_row, index_type):
     active = ids >= 0
     expected[active, rows, :width] = table[ids[active], rows, :width]
     output = torch.empty_like(expected, device="npu")
-    _masked_table_load[(1, )](table.npu(), ids.npu(), output, width, other, per_row,
-                              compile_mode="simd_simt_template", block_batching_factor=1)
+    _masked_table_load[(1, )](table.npu(), ids.npu(), output, width, other, per_row, compile_mode="simd_simt_template",
+                              block_batching_factor=1)
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 

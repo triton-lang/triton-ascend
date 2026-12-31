@@ -30,6 +30,7 @@
 namespace mlir::triton::memory_access {
 
 struct AccessTarget;
+void populateSplitCatPatterns(RewritePatternSet &patterns);
 void populateMemoryShapePatterns(RewritePatternSet &patterns);
 
 /// Combine complementary reads, then pack disjoint writes on a single AIV.

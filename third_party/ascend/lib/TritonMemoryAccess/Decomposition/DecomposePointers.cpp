@@ -321,6 +321,14 @@ LogicalResult decomposePointers(ModuleOp module, RunPipeline run) {
     if (failed(run(cleanup, func)) || failed(rewriteSCFOffsetTensors(func)))
       return failure();
   }
+
+  // Publish one canonical address form for the next memory-access stage.
+  // OptimizeMemoryAccess may compare pointer producers from different source
+  // accesses, so this CSE must run after all decomposition rewrites finish.
+  OpPassManager cleanup(module.getOperationName());
+  cleanup.addPass(createCSEPass());
+  if (failed(run(cleanup, module)))
+    return failure();
   return success();
 }
 } // namespace mlir::triton::memory_access

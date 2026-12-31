@@ -434,11 +434,15 @@ template <typename Op> struct FoldBroadcastAccess final : OpRewritePattern<Op> {
 };
 } // namespace
 
+void populateSplitCatPatterns(RewritePatternSet &patterns) {
+  patterns.add<SplitCatAccess<triton::LoadOp>, SplitCatAccess<triton::StoreOp>>(
+      patterns.getContext());
+}
+
 void populateMemoryShapePatterns(RewritePatternSet &patterns) {
   patterns.add<FoldBroadcastAccess<triton::LoadOp>,
-               FoldBroadcastAccess<triton::StoreOp>,
-               SplitCatAccess<triton::LoadOp>, SplitCatAccess<triton::StoreOp>,
-               BroadcastAddPtr, FoldZeroStrideLoad>(patterns.getContext());
+               FoldBroadcastAccess<triton::StoreOp>, BroadcastAddPtr,
+               FoldZeroStrideLoad>(patterns.getContext());
 }
 
 } // namespace mlir::triton::memory_access

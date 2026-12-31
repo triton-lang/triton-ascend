@@ -76,6 +76,11 @@ LogicalResult optimizeMemoryAccesses(ModuleOp moduleOp,
                                  })
                                  .wasInterrupted();
   for (auto func : moduleOp.getOps<triton::FuncOp>()) {
+    RewritePatternSet splitCat(moduleOp.getContext());
+    populateSplitCatPatterns(splitCat);
+    if (failed(applyPatternsGreedily(func, std::move(splitCat))))
+      return failure();
+
     RewritePatternSet layouts(moduleOp.getContext());
     // After inlining, a statically inactive write can be the last user of
     // a dot. Remove it before choosing the MIX core ratio.

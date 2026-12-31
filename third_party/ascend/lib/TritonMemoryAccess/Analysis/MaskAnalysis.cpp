@@ -1354,6 +1354,84 @@ MaskDecomposition decomposeMask(Value mask, Location loc,
   return result;
 }
 
+// A dynamic tile origin need not be aligned to the length of the range.
+// For (base + [0, n)) < min(limit, cap), a low enough cap excludes every
+// pre-wrap lane of a wrapping tile. The active lanes then form one interval
+// even when the addition crosses INT32_MAX. Keep this local to memory
+// bounds: treating the comparison as an ordinary prefix would lose its start.
+void MaskDecomposition::foldCappedRows(Location loc, OpBuilder &builder) {
+  auto tile = residual ? dyn_cast<RankedTensorType>(residual.getType())
+                       : RankedTensorType();
+  if (!tile || !tile.hasStaticShape() || tile.getRank() == 0)
+    return;
+  Value pred = residual;
+  int64_t n = tile.getDimSize(0);
+  if (n < 2 || n > INT32_MAX ||
+      (bounds && (!isConstantIntValue(bounds->offsets[0], 0) ||
+                  !isConstantIntValue(bounds->dims[0], n))))
+    return;
+  // An expansion at axis zero would move the compared range off the row axis.
+  while (auto *op = pred.getDefiningOp()) {
+    if (auto expand = dyn_cast<ExpandDimsOp>(op); expand && !expand.getAxis())
+      return;
+    if (!isa<BroadcastOp, ExpandDimsOp>(op))
+      break;
+    pred = op->getOperand(0);
+  }
+  auto cmp = pred.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+      cast<RankedTensorType>(pred.getType()).getRank() != 1)
+    return;
+  auto upper = cmp.getRhs().getDefiningOp<SplatOp>();
+  if (!upper || !upper.getSrc().getType().isInteger(32))
+    return;
+  Value origin;
+  auto range = ptr::detail::matchShiftedUnitRange(cmp.getLhs(), origin);
+  if (!range || range.getStartAttr().getInt() != 0 ||
+      range.getEndAttr().getInt() != n)
+    return;
+  auto base = origin.getDefiningOp<SplatOp>();
+  auto limit = upper.getSrc().getDefiningOp<arith::MinSIOp>();
+  if (!base || !limit)
+    return;
+  int64_t lastSafe = INT32_MAX - (n - 1);
+  if (llvm::none_of(limit->getOperands(), [&](Value operand) {
+        auto cap = getConstantIntValue(operand);
+        return cap && *cap <= lastSafe;
+      }))
+    return;
+
+  auto constant = [&](int64_t value) -> Value {
+    return builder.create<arith::ConstantIntOp>(loc, value, 32);
+  };
+  Value first = base.getSrc();
+  Value wraps = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
+                                              first, constant(lastSafe));
+  Value skip = builder.create<arith::SubIOp>(loc, constant(INT32_MIN), first);
+  Value start = builder.create<arith::SelectOp>(loc, wraps, skip, constant(0));
+  first = builder.create<arith::AddIOp>(loc, first, start);
+  Value end = builder.create<arith::MaxSIOp>(loc, first, upper.getSrc());
+  // The distance from INT32_MIN can exceed INT32_MAX. Clip it as unsigned
+  // before the index cast. Only start and count are used for addressing.
+  Value distance = builder.create<arith::SubIOp>(loc, end, first);
+  Value remaining = builder.create<arith::SubIOp>(loc, constant(n), start);
+  Value count = builder.create<arith::MinUIOp>(loc, distance, remaining);
+  if (!bounds) {
+    bounds.emplace();
+    for (int64_t dim : tile.getShape()) {
+      bounds->offsets.push_back(builder.getIndexAttr(0));
+      bounds->dims.push_back(builder.getIndexAttr(dim));
+    }
+  }
+  auto index = [&](Value v) -> Value {
+    return builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), v);
+  };
+  bounds->offsets[0] = index(start);
+  bounds->dims[0] = index(count);
+  residual = {};
+  residualInvariantAxes.clear();
+}
+
 bool isExactAccessMask(Value mask) {
   // A rank-zero tensor has one predicate but no extent on which to
   // encode it. Expanding an empty list of bounds would lose that bit.

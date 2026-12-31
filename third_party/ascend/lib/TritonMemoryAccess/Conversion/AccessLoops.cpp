@@ -211,11 +211,18 @@ enterAccessLoops(Operation *op, const AccessInfo &access, OpFoldResult zero,
 // The row stride must cover the selected width. Outer axes can still
 // have arbitrary addresses, since each rectangle has its own origin.
 std::optional<int64_t> getRowPitch(const AccessInfo &access, unsigned axis,
-                                   int64_t run) {
+                                   int64_t run, bool allowMaskedRows) {
   auto tile = access.tile;
   if (!axis || axis + 1 != tile.getRank() || run <= 1 ||
-      run != tile.getDimSize(axis) || access.mask.residual)
+      run != tile.getDimSize(axis))
     return std::nullopt;
+  // The predicate at the first lane must cover the entire rectangle.
+  bool guarded = access.mask.residual != nullptr;
+  if (guarded) {
+    const auto &invariant = access.mask.residualInvariantAxes;
+    if (invariant.size() <= axis || !invariant[axis - 1] || !invariant[axis])
+      return std::nullopt;
+  }
   const auto &row = access.info.offsets.axes[axis - 1];
   if (row.kind != ptr::AxisKind::Structured)
     return std::nullopt;
@@ -227,12 +234,21 @@ std::optional<int64_t> getRowPitch(const AccessInfo &access, unsigned axis,
     auto start = getConstantIntValue(bounds->offsets[axis]);
     auto size = getConstantIntValue(bounds->dims[axis]);
     if (!isConstantIntValue(bounds->offsets[axis - 1], 0) || !start ||
-        *start < 0 || *start >= run || !size || *size <= 0 ||
-        *size > run - *start)
+        *start < 0 || *start >= run)
       return std::nullopt;
-    width = *size;
+    guarded |= !size;
+    // A clipped width cannot exceed the remaining columns. Only combine
+    // guarded rows when the row axis itself is complete.
+    width = size.value_or(run - *start);
+    if (width <= 0 || width > run - *start)
+      return std::nullopt;
+    if (guarded &&
+        !isConstantIntValue(bounds->dims[axis - 1], tile.getDimSize(axis - 1)))
+      return std::nullopt;
   }
   if (!pitch || *pitch < width)
+    return std::nullopt;
+  if (guarded && !allowMaskedRows)
     return std::nullopt;
   return pitch;
 }
@@ -266,7 +282,7 @@ enterCopySlice(Operation *op, const AccessInfo &access, unsigned axis,
   };
   // A matrix row can be loaded on Cube. Its predicate and row index
   // still need scalar transfers from the vector core.
-  bool onVectorCore = kind == SliceKind::Vector;
+  bool onVectorCore = kind != SliceKind::Matrix;
   auto enterGuard = [&](Value predicate) {
     auto guard = rewriter.create<scf::IfOp>(loc, predicate);
     rewriter.setInsertionPointToStart(&guard.getThenRegion().front());
@@ -301,10 +317,16 @@ enterCopySlice(Operation *op, const AccessInfo &access, unsigned axis,
                               col, loc, rewriter);
     }
   }
-  if (bounded && !pitched) {
+  // Never sample a predicate or address from an empty column interval.
+  if (bounded && (!pitched || kind == SliceKind::FullRankVector)) {
     Value nonempty = rewriter.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::sgt, index(count), index(zero));
     enterGuard(nonempty);
+    if (pitched) {
+      const auto &rows = ranges[axis - 1];
+      enterGuard(rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sgt, index(rows.end), index(rows.start)));
+    }
   }
   indices[axis] = index(col);
 
@@ -380,9 +402,21 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
            (partial && !matchPattern(other, m_PosZeroFloat()) &&
             !matchPattern(other, m_Zero()))) &&
           ConverterUtils::getScalarValue(other, loc, rewriter);
-      if (!restoreMatrixPad)
+      // A full rectangle overwrites every lane. A residual predicate may
+      // still skip arbitrary rows, even with full rectangular bounds.
+      Value scalar;
+      if (kind == SliceKind::FullRankVector && pitch && bounds &&
+          !access.mask.residual && !blockBounds)
+        scalar = ConverterUtils::getScalarValue(other, loc, rewriter);
+      if (scalar) {
+        MaskState rectangle;
+        if (failed(getAccessRectangle(bounds, rewriter, rectangle)))
+          return failure();
+        fillPartialLoad(scalar, local, rectangle.dims, rewriter);
+      } else if (!restoreMatrixPad) {
         deferredOther =
             initializeLoadBuffer(local, other, loc, rewriter, partial);
+      }
     }
   } else if (!pitch || tile.getRank() > 2) {
     local = rewriter.create<bufferization::ToMemrefOp>(loc, bufType,
@@ -399,11 +433,16 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
     auto &sizes = slice->sizes;
     auto count = sizes[copyAxis];
     auto addr = slice->address;
-    // ND2NZ changes a matrix destination from rank two to rank four.
-    // Keep the source row and its destination slice at the same logical
-    // rank so the layout conversion still sees both matrix dimensions.
     Value gm;
-    if (pitch) {
+    if (kind == SliceKind::FullRankVector) {
+      // RegBase propagates a collapse through the UB subview. Dropping
+      // unit axes here would invalidate its reassociation. Those axes
+      // never advance in GM, even for the single-row fallback.
+      SmallVector<int64_t> strides(tile.getRank(), 1);
+      if (pitch)
+        strides[copyAxis - 1] = *pitch;
+      gm = accessView(addr, sizes, strides, loc, rewriter);
+    } else if (pitch) {
       unsigned row = copyAxis - 1;
       gm = accessView(addr, {sizes[row], count}, {*pitch, 1}, loc, rewriter);
       if constexpr (std::is_same_v<Op, StoreOp>) {
@@ -416,7 +455,8 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
           return Value{};
         }
       }
-    } else if (kind != SliceKind::Vector) {
+    } else if (kind == SliceKind::Matrix) {
+      // ND2NZ needs both matrix dimensions even for a single row.
       gm = accessView(addr, sizes, {run, 1}, loc, rewriter);
     } else {
       gm = accessView(addr, {count}, {stride}, loc, rewriter);

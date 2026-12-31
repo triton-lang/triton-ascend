@@ -36,13 +36,12 @@
 
 namespace mlir::triton::memory_access {
 
-bool AccessInfo::canCopyWhole() const {
+bool AccessInfo::hasBlockLayout() const {
   // A rank-zero tensor has one lane, but its GM view is rank one. The
   // lane emitter preserves the empty index list on the tensor side.
   if (tile && tile.getRank() == 0)
     return false;
-  return isStructured() &&
-         (!tile || (!mask.residual && hasDisjointLanes(info.offsets)));
+  return isStructured() && (!tile || hasDisjointLanes(info.offsets));
 }
 
 namespace {
@@ -226,7 +225,7 @@ template <typename Op> bool canCopyWhole(Op op, const AccessInfo &access) {
 template <typename Op>
 SmallVector<unsigned, 2> getSIMDCopyAxes(Op op, const AccessInfo &access,
                                          AccessTarget target, bool isVolatile,
-                                         int64_t run) {
+                                         int64_t run, bool allowMaskedRows) {
   auto tile = access.tile;
   if (!tile || !tile.hasStaticShape() || tile.getRank() == 0 ||
       !access.info.hasScalarBase() || tile.getElementType().isInteger(1) ||
@@ -241,7 +240,8 @@ SmallVector<unsigned, 2> getSIMDCopyAxes(Op op, const AccessInfo &access,
   if (!mask.residual || (!invariant.empty() && invariant.back())) {
     if (run <= 1)
       return {};
-    if (op.getBoundaryCheck().empty() && getRowPitch(access, last, run))
+    if (op.getBoundaryCheck().empty() &&
+        getRowPitch(access, last, run, allowMaskedRows))
       return {last - 1, last};
     return {last};
   }
@@ -277,6 +277,18 @@ bool preferIndirectTemplate(Op op, const AccessInfo &access,
   }
   return getContiguousBytes(access.info.offsets, access.tile.getElementType(),
                             run) <= indirectThresholdBytes;
+}
+
+// A single RegBase vector core can consume clipped 3-D tiles without
+// changing the matrix or boundary-checked transfer contracts.
+template <typename Op>
+bool supportsMaskedTile(Op op, const AccessInfo &access, AccessTarget target,
+                        bool isVolatile) {
+  auto tile = access.tile;
+  return target.regBase && target.singleAiv() && !isVolatile && op.getMask() &&
+         op.getBoundaryCheck().empty() && tile && tile.hasStaticShape() &&
+         tile.getRank() == 3 && !tile.getElementType().isInteger(1) &&
+         access.info.hasScalarBase() && !access.info.block;
 }
 
 template <typename Op>
@@ -436,9 +448,10 @@ private:
   }
 
   LogicalResult lowerLoadStore(Op op, typename Op::Adaptor adaptor,
-                               const AccessInfo &access,
+                               AccessInfo &access,
                                ConversionPatternRewriter &rw) const {
     const bool isVolatile = volatileLoads.contains(op);
+
     auto lowerGeneral = [&](Op source) {
       return lowerGeneralAccess(source, adaptor, access, isVolatile, rw);
     };
@@ -467,7 +480,7 @@ private:
   }
 
   LogicalResult lowerGeneralAccess(Op op, typename Op::Adaptor adaptor,
-                                   const AccessInfo &access, bool isVolatile,
+                                   AccessInfo &access, bool isVolatile,
                                    ConversionPatternRewriter &rw) const {
     auto tile = access.tile;
     if constexpr (std::is_same_v<Op, LoadOp>) {
@@ -476,7 +489,30 @@ private:
     }
 
     int64_t run = contiguousRun(access.info, tile);
-    bool whole = canCopyWhole(op, access);
+    const bool maskedTile = supportsMaskedTile(op, access, target, isVolatile);
+    // Use the ordinary i32/i64 address contract. Explicitly narrower
+    // arithmetic can lose its apparent pitch before sign extension.
+    const bool groupRows =
+        maskedTile && ptr::detail::hasNonWrappingAccessOffsets(
+                          access.info.offsets.fullOffsets, /*addressWidth=*/32);
+    // Only refine before dispatch if it can unlock a whole transfer.
+    // Otherwise the template decision must see the original predicate.
+    auto refineRows = [&] {
+      auto &builder = analysis.getBuilder();
+      OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPointAfterValue(op.getMask());
+      access.mask.foldCappedRows(op.getLoc(), builder);
+    };
+    const bool wholeLayout = groupRows && access.hasBlockLayout();
+    if (wholeLayout && access.mask.residual)
+      refineRows();
+    const bool whole =
+        wholeLayout ? !access.mask.residual : canCopyWhole(op, access);
+    // Keep unit dimensions on indexed table loads, including their
+    // single-row fallback. A regular tile with a per-row predicate still
+    // uses its original vector views.
+    const bool table = std::is_same_v<Op, LoadOp> && maskedTile &&
+                       !wholeLayout && run > 1 && run == tile.getShape().back();
     SmallVector<unsigned, 2> axes;
     bool parallelRows = false;
     auto finish = [&](FailureOr<Value> result) -> LogicalResult {
@@ -502,12 +538,15 @@ private:
       int64_t width = row ? run : tile.getDimSize(axis);
       int64_t stride =
           row ? 1 : *getConstantIntValue(access.info.offsets.axes[axis].stride);
-      return finish(emitSlices(op, adaptor, access, axes, width, stride,
-                               SliceKind::Vector, parallelRows, rw));
+      SliceKind kind =
+          table && row ? SliceKind::FullRankVector : SliceKind::Vector;
+      return finish(emitSlices(op, adaptor, access, axes, width, stride, kind,
+                               parallelRows, rw));
     };
     if (whole)
       return emitSIMDAccess();
-    axes = getSIMDCopyAxes(op, access, target, isVolatile, run);
+    axes = getSIMDCopyAxes(op, access, target, isVolatile, run,
+                           table && groupRows);
     if constexpr (std::is_same_v<Op, LoadOp>) {
       if (target.requiresCube) {
         int64_t width = axes.empty() ? 1 : run;
@@ -527,6 +566,8 @@ private:
         supportsIndirectTemplate(op, access, isVolatile) &&
         preferIndirectTemplate(op, access, axes, run, parallelRows))
       return emitIndirectTemplate(op, adaptor, access.info, isVolatile, rw);
+    if (table && groupRows && axes.size() == 2 && access.mask.residual)
+      refineRows();
     return emitSIMDAccess();
   }
 

@@ -35,6 +35,10 @@ namespace mlir {
 class RewriterBase;
 }
 
+namespace mlir::triton {
+class MakeRangeOp;
+}
+
 namespace mlir::triton::ptr {
 
 /// Broadcast known axes across verified singleton dimensions.
@@ -73,11 +77,15 @@ FailureOr<llvm::APInt> getIntegerConstant(OpFoldResult value, unsigned width);
 bool isKnownMultiple(OpFoldResult operand, uint64_t divisor,
                      unsigned depth = 8);
 bool isUniformInteger(Value value);
+/// Match a uniform shift plus a unit range, without assuming no overflow.
+MakeRangeOp matchShiftedUnitRange(Value value, Value &base);
 /// Prove that the shifted lanes, and optionally their exclusive end, fit.
 bool isNonWrappingUnitRange(Value value, bool requireExclusiveEnd = true);
-/// Extra source-width proof for atomic lowering. Ordinary loads and stores
-/// use the no-overflow contract of OffsetInfo directly.
-bool hasNonWrappingAccessOffsets(OpFoldResult offsets);
+/// Prove that arithmetic narrower than the address contract cannot wrap.
+/// Atomics require the strict i64 proof. Ordinary i32/i64 addressing can
+/// still contain explicitly narrowed intermediate results.
+bool hasNonWrappingAccessOffsets(OpFoldResult offsets,
+                                 unsigned addressWidth = 64);
 /// Local sign proof for address decompositions. Add/mul follow the analysis's
 /// no-overflow assumption; narrowing casts do not preserve the proof.
 bool isKnownNonNegative(OpFoldResult operand, unsigned depth = 8);

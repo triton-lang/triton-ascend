@@ -23,6 +23,7 @@ import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import is_compile_on_910_95
 
 
 @triton.jit
@@ -290,3 +291,118 @@ def test_mixed_axis_row_gate(lower, upper, equality, gate):
     _mixed_axis_row_gate[(1, )](source.npu(), output, lower, upper, width, gate, equality, multibuffer=False)
     torch.npu.synchronize()
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit(do_not_specialize=["width"])
+def _masked_table_load(table, ids, output, width, other, PER_ROW: tl.constexpr):
+    y = tl.arange(0, 4)[:, None, None]
+    r = tl.arange(0, 8)[None, :, None]
+    x = tl.arange(0, 64)[None, None, :]
+    index = tl.load(ids + y)
+    active = index >= 0
+    if PER_ROW:
+        active = active & ((r % 2) == 0)
+    value = tl.load(table + index * 768 + r * 96 + x, active & (x < width), other=other)
+    tl.store(output + y * 512 + r * 64 + x, value)
+
+
+@pytest.mark.parametrize("index_type", [torch.int32, torch.int64])
+@pytest.mark.parametrize("per_row", [False, True])
+@pytest.mark.parametrize("width,other", [(0, -3.0), (1, 2.0), (37, 0.0), (37, -7.0), (64, 2.0)])
+def test_masked_table_load(width, other, per_row, index_type):
+    if not is_compile_on_910_95(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("requires the Ascend 950 masked table load lowering")
+
+    # Store every lane so a later masked reduction cannot hide a bad fill.
+    table = torch.arange(3 * 8 * 96, dtype=torch.float32).reshape(3, 8, 96)
+    ids = torch.tensor([2, -1, 0, 2], dtype=index_type)
+    expected = torch.full((4, 8, 64), other)
+    rows = slice(None, None, 2 if per_row else 1)
+    active = ids >= 0
+    expected[active, rows, :width] = table[ids[active], rows, :width]
+    output = torch.empty_like(expected, device="npu")
+    _masked_table_load[(1, )](table.npu(), ids.npu(), output, width, other, per_row,
+                              compile_mode="simd_simt_template", block_batching_factor=1)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
+def _masked_table_reduce(weights, ids, table, output, rows, block):
+    start = tl.program_id(0) * block
+    r = tl.arange(0, 64)[None, :, None]
+    for i in range((block + 3) // 4):
+        y = (start + i * 4 + tl.arange(0, 4))[:, None, None]
+        valid = y < min(start + block, rows)
+        for j in range(6):
+            x = (j * 64 + tl.arange(0, 64))[None, None, :]
+            mask = valid & (x < 384)
+            weight = tl.load(weights + (r + 64 * y), valid, other=0.0).to(tl.float32)
+            index = tl.load(ids + y, valid, other=0)
+            index = tl.where(index < 0, index + 3, index)
+            value = tl.load(table + (x + 384 * r + 24576 * index), mask, other=0.0)
+            total = tl.sum(tl.where(mask, weight * value, 0.0), axis=1)
+            tl.store(output + (x + 1248 * y), total[:, None, :] * 0.0625, mask)
+
+
+def test_masked_table_reduce():
+    if not is_compile_on_910_95(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("requires Ascend 950 reshape propagation")
+
+    # The nested loops and reduction expose the rank-reducing UB subview
+    # to reshape propagation. A standalone table load misses this case.
+    rows, block = 11, 7
+    ids = torch.arange(rows) % 6 - 3
+    weights = (torch.arange(rows * 64) % 7 - 3).half().reshape(rows, 64)
+    table = (torch.arange(3 * 64 * 384) % 11 - 5).float().reshape(3, 64, 384)
+    expected = torch.full((rows, 1248), -1000.0, dtype=torch.float16)
+    expected[:, :384] = (table[ids] * weights[:, :, None]).sum(dim=1) * 0.0625
+    output = torch.full_like(expected, -1000.0, device="npu")
+    _masked_table_reduce[(triton.cdiv(rows, block), )](weights.npu(), ids.npu(), table.npu(), output, rows, block,
+                                                       num_warps=1, num_stages=2, block_batching_factor=1,
+                                                       compile_mode="simd_simt_template", multibuffer=True)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit(do_not_specialize=["origin", "limit", "width"])
+def _capped_table_rows(table, ids, output, masked, origin, limit, width):
+    y = tl.arange(0, 4)
+    lane = y[:, None, None]
+    r = tl.arange(0, 8)[None, :, None]
+    x = tl.arange(0, 64)[None, None, :]
+    valid = ((origin + y) < min(limit, 7))[:, None, None]
+    index = tl.load(ids + lane, valid, other=0)
+    mask = valid & (x < width)
+    value = tl.load(table + (index * 768 + r * 96 + x), mask, other=-7.0)
+    tl.store(output + (lane * 512 + r * 64 + x), value)
+    tl.store(masked + (lane * 64 + x), index + x, mask)
+
+
+@pytest.mark.parametrize("origin,limit,width", [
+    (0, 9, 64),
+    (5, 9, 37),
+    (7, 9, 64),
+    (0, 7, 0),
+    (2**31 - 2, 7, 64),
+    (2**31 - 2, -2**31 + 1, 37),
+    (2**31 - 2, -2**31, 64),
+    (-2**31, 7, 64),
+])
+def test_capped_table_rows(origin, limit, width):
+    if not is_compile_on_910_95(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("requires the Ascend 950 masked table load lowering")
+
+    # Only the mask coordinate wraps. All source and destination addresses
+    # are ordinary in-bounds indices, including for the signed suffix.
+    active = (torch.arange(4, dtype=torch.int32) + origin) < min(limit, 7)
+    ids = torch.tensor([2, 1, 0, 2], dtype=torch.int64)
+    table = torch.arange(3 * 8 * 96, dtype=torch.float32).reshape(3, 8, 96)
+    expected = torch.full((4, 8, 64), -7.0)
+    expected[active, :, :width] = table[ids[active], :, :width]
+    written = torch.full((4, 64), -23, dtype=torch.int64)
+    written[active, :width] = ids[active, None] + torch.arange(width)
+    output = torch.full_like(expected, -13.0, device="npu")
+    masked = torch.full_like(written, -23, device="npu")
+    _capped_table_rows[(1, )](table.npu(), ids.npu(), output, masked, origin, limit, width,
+                              compile_mode="simd_simt_template", block_batching_factor=1)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(masked.cpu(), written, rtol=0, atol=0)

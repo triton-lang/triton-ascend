@@ -255,10 +255,6 @@ static bool samePaddingValue(Value left, Value right) {
 
 static void propagateWasBoolToInt8Attr(Operation *srcLoadOp, Operation *dstOp,
                                        PatternRewriter &rewriter);
-static void
-fillTensorWithOtherForMaskScenario(Value other, Value localMem,
-                                   ArrayRef<OpFoldResult> maskDim,
-                                   ConversionPatternRewriter &rewriter);
 static LogicalResult
 toTensorAndReplace(triton::LoadOp &op, RankedTensorType &tensorType,
                    Value localMem, bool mayImplicitTransposeWithLastAxis,
@@ -296,10 +292,9 @@ static void propagateWasBoolToInt8Attr(Operation *srcLoadOp, Operation *dstOp,
   }
 }
 
-static void
-fillTensorWithOtherForMaskScenario(Value other, Value localMem,
-                                   ArrayRef<OpFoldResult> maskDim,
-                                   ConversionPatternRewriter &rewriter) {
+void fillPartialLoad(Value other, Value localMem,
+                     ArrayRef<OpFoldResult> maskDim,
+                     ConversionPatternRewriter &rewriter) {
   auto loc = localMem.getLoc();
   MemRefType originalType = cast<MemRefType>(localMem.getType());
   assert(originalType.hasStaticShape() && "only support static shape");
@@ -675,8 +670,7 @@ static LogicalResult emitLoadFromViewImpl(triton::LoadOp op,
     auto padding = op.getPadding();
     if (padding.has_value()) {
       Value padVal = loadPadding(op, memRefElementType, rewriter);
-      fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
-                                         rewriter);
+      fillPartialLoad(padVal, allocOp, boundarySizes, rewriter);
     }
     auto srcSubView = mlir::ConverterUtils::makeSubViewOp(
         ptr, srcOffsets, boundarySizes, loc, rewriter);
@@ -720,8 +714,7 @@ static LogicalResult emitLoadFromViewImpl(triton::LoadOp op,
     if (scalarOther) {
       // Only disjoint slices can reuse the full allocation's padding.
       if (!samePaddingValue(reusablePadding, scalarOther))
-        fillTensorWithOtherForMaskScenario(scalarOther, allocOp, mstate.dims,
-                                           rewriter);
+        fillPartialLoad(scalarOther, allocOp, mstate.dims, rewriter);
     } else if (isa<RankedTensorType>(other.getType())) {
       tensorOtherBase = other;
     } else {

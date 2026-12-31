@@ -29,10 +29,10 @@
 
 namespace mlir::triton::memory_access {
 struct AccessInfo;
-enum class SliceKind { Vector, Matrix };
+enum class SliceKind { Vector, FullRankVector, Matrix };
 
 std::optional<int64_t> getRowPitch(const AccessInfo &access, unsigned axis,
-                                   int64_t run);
+                                   int64_t run, bool allowMaskedRows = false);
 
 /// Materialize [start, end) at the current nesting depth of a lane loop.
 std::pair<Value, Value> materializeLaneRange(const AccessInfo &access,

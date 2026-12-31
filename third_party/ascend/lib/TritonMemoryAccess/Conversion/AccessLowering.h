@@ -70,7 +70,10 @@ struct AccessInfo {
     return info.hasScalarBase() && info.offsets.hasStructuredForm();
   }
 
-  bool canCopyWhole() const;
+  bool hasBlockLayout() const;
+  bool canCopyWhole() const {
+    return (!tile || !mask.residual) && hasBlockLayout();
+  }
 };
 
 struct LaneAddress;
@@ -82,6 +85,9 @@ Value loadPadding(LoadOp op, Type element, ConversionPatternRewriter &rw);
 
 enum class MatrixLoad { Rows, DynamicPitch, DynamicInner, Gather };
 
+void fillPartialLoad(Value other, Value localMem,
+                     ArrayRef<OpFoldResult> maskDim,
+                     ConversionPatternRewriter &rewriter);
 Value initializeLoadBuffer(Value buffer, Value other, Location loc,
                            ConversionPatternRewriter &rewriter,
                            bool partialCopy = false);

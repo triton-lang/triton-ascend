@@ -130,6 +130,15 @@ LogicalResult emitBlockStore(triton::StoreOp op,
 
   auto mask = op.getMask();
   auto loc = op.getLoc();
+  // An empty interval can start at the dimension's exclusive end,
+  // which is not a valid static slice offset even for a zero-size view.
+  if (auto *bounds = access.bounds();
+      bounds && llvm::any_of(bounds->dims, [](OpFoldResult size) {
+        return isConstantIntValue(size, 0);
+      })) {
+    rewriter.eraseOp(op);
+    return success();
+  }
   insertDebugNopForMask(mask, rewriter);
   auto ptr = adaptor.getPtr();
   auto val = adaptor.getValue();

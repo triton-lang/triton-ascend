@@ -314,6 +314,21 @@ signedBounds(Value v, unsigned depth = 10) {
   return std::pair(lo, hi);
 }
 
+MakeRangeOp matchShiftedUnitRange(Value value, Value &base) {
+  auto add = value.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return {};
+  base = add.getLhs();
+  auto range = getUnitRange(add.getRhs());
+  if (!range) {
+    range = getUnitRange(base);
+    base = add.getRhs();
+  }
+  if (!range || !isUniformInteger(base))
+    return {};
+  return range;
+}
+
 // Arithmetic in a Triton offset tensor wraps at its element width. The common
 // pid * block + range(0, block) stays in one signed interval even when the
 // multiplication wrapped: its lowest log2(block) bits are zero.
@@ -327,16 +342,9 @@ bool isNonWrappingUnitRange(Value value, bool requireExclusiveEnd) {
   }
   if (getUnitRange(value))
     return true;
-  auto add = value.getDefiningOp<arith::AddIOp>();
-  if (!add)
-    return false;
-  Value base = add.getLhs();
-  auto range = getUnitRange(add.getRhs());
-  if (!range) {
-    range = getUnitRange(base);
-    base = add.getRhs();
-  }
-  if (!range || !isUniformInteger(base))
+  Value base;
+  auto range = matchShiftedUnitRange(value, base);
+  if (!range)
     return false;
   int64_t start = range.getStartAttr().getInt(),
           end = range.getEndAttr().getInt();
@@ -354,9 +362,8 @@ bool isNonWrappingUnitRange(Value value, bool requireExclusiveEnd) {
   return isKnownMultiple(splat.getSrc(), llvm::PowerOf2Ceil(span));
 }
 
-// Atomics keep their conservative source-width check. A scalar splat
-// represents a single offset regardless of how its value was computed.
-bool hasNonWrappingAccessOffsets(OpFoldResult offsets) {
+// A scalar splat represents one offset regardless of how it was computed.
+bool hasNonWrappingAccessOffsets(OpFoldResult offsets, unsigned addressWidth) {
   auto value = dyn_cast_if_present<Value>(offsets);
   if (!value)
     return true;
@@ -367,11 +374,20 @@ bool hasNonWrappingAccessOffsets(OpFoldResult offsets) {
     if (!visited.insert(v).second || !isa<RankedTensorType>(v.getType()))
       continue;
     Operation *def = v.getDefiningOp();
+    // An if result or a loop argument can hide a narrow multiply on a
+    // different incoming edge. Operand traversal alone cannot justify
+    // grouping such rows. Scalar control flow ends at the splat below.
+    if (addressWidth == 32 &&
+        (def ? def->getNumRegions() != 0
+             : isa_and_nonnull<scf::ForOp, scf::WhileOp, scope::ScopeOp>(
+                   cast<BlockArgument>(v).getOwner()->getParentOp())))
+      return false;
     if (!def || isa<SplatOp, LoadOp, MakeRangeOp, arith::ConstantOp>(def))
       continue;
     if (auto binary = dyn_cast<arith::ArithIntegerOverflowFlagsInterface>(def);
         binary &&
-        cast<RankedTensorType>(v.getType()).getElementTypeBitWidth() < 64 &&
+        cast<RankedTensorType>(v.getType()).getElementTypeBitWidth() <
+            addressWidth &&
         !binary.hasNoSignedWrap()) {
       if (isNonWrappingUnitRange(v) || signedBounds(v))
         continue;

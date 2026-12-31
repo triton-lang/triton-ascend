@@ -25,6 +25,7 @@ from the TLA repo's SIMD VF additions.  It does **not** reuse the existing
 ``al``/``bl`` general interfaces (different programming paradigm).
 
 Exports: ``alloc`` (on-chip buffer),
+``sort_pairs`` (descending UB score/index sort),
 ``fill`` (scalar fill of a contiguous UB buffer),
 explicit DMA routes, ``view`` (GM view), ``scope`` (core-mode scopes:
 ``tla.scope.simd()`` / ``tla.scope.cube()``),
@@ -74,6 +75,7 @@ from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from .alloc import alloc
+from .sort import sort_pairs
 from .fill import fill
 from .dma import (
     LoadL2CachePolicy,
@@ -212,6 +214,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "sort_pairs",
     "fill",
     "view",
     "subview",

@@ -98,8 +98,12 @@ import enum
 import triton.language as tl
 from .core import buffer, buffer_access, vector, vector_type
 from triton.language.core import builtin, tensor, _unwrap_if_constexpr
+from triton.runtime.jit import jit as _jit
 
 from . import simd_semantic as ss
+from . import sync
+from .alloc import alloc
+from .scope import scope
 
 __all__ = [
     "MODE",
@@ -172,6 +176,9 @@ __all__ = [
     "vcmp",
     "vpack",
     "vreduce_min",
+    "vbs",
+    "vmrgsort4",
+    "merge_topk",
     "vci",
     "membar",
     "ppack",
@@ -3311,6 +3318,154 @@ def vreduce_min(regs, _semantic=None) -> vector:
     and registers, broadcast to every lane.
     """
     return _reduce_across(regs, "min", _semantic)
+
+
+@builtin
+def vbs(scores, indices, dst, _semantic=None):
+    """Sort each group of 32 FP32 score/uint32 index pairs descending in UB.
+
+    ``scores`` holds N FP32 scores and ``indices`` N uint32 payload words;
+    ``dst`` receives 2*N uint32 words alternating the FP32 score *bits* and the
+    original payload.  N is a multiple of 32 in [32, 4096] -- not necessarily a
+    power of two, so the primitive only orders each 32-pair block; chain
+    :func:`vmrgsort4` to sort wider buffers.
+
+    Call inside a vector scope and outside a register SIMD scope (this is a
+    whole-UB instruction, not a VF op).  All three operands are contiguous
+    rank-one UB buffers.  ``dst`` must not overlap ``scores`` or ``indices``:
+    the frontend only sees distinct SSA values, which does *not* prove that
+    the underlying storage is disjoint, so non-aliasing is the caller's
+    responsibility.  UB bases and static offsets must be 32-byte aligned; base
+    alignment and the absence of unknown aliases are caller preconditions.
+    Contains no bounds or run-order checks beyond the shapes
+    above.  NaN scores are unsupported (a data precondition, not a frontend
+    check); equal scores may reorder (this is not a stable sort).  Returns
+    None; only ``dst`` is written and ``scores``/``indices`` are read.
+    """
+    from .sort import _check_scores
+
+    _check_scores(scores, indices, dst)
+    _semantic.builder.create_simd_vbs(scores.handle, indices.handle, dst.handle)
+
+
+@builtin
+def vmrgsort4(src, dst, run_size, _semantic=None):
+    """Merge adjacent descending runs of interleaved FP32-bits/uint32 pairs.
+
+    ``src`` and ``dst`` are equally sized contiguous rank-one UB uint32
+    buffers holding ``words`` interleaved words (FP32 score bits followed by
+    the opaque payload); both must be at most 8192 words and must not overlap.
+    A different SSA value is not proof of disjoint storage, so non-aliasing is
+    the caller's responsibility.  ``run_size`` is a compile-time int counting
+    pairs per already-sorted input run: it must be a multiple of 32 in
+    [32, words // 4] and divide the word count in half.  Each group merges
+    four runs, except that a final group of exactly two runs is allowed
+    (``runs == 2``); every other case needs a multiple of four runs.
+
+    Call inside a vector scope and outside a register SIMD scope.  The input
+    runs must already be sorted descending; that is a caller precondition, as
+    are NaN-free scores and 32-byte-aligned UB bases and static offsets.
+    Equal scores may reorder (not a stable merge).  Returns None; only
+    ``dst`` is written.
+    """
+    from .sort import _ub_vector
+
+    words = _ub_vector(src, "uint32")
+    if _ub_vector(dst, "uint32") != words:
+        raise ValueError("merge source and destination must hold the same number of words")
+    if words > 8192:
+        raise ValueError("merge buffers must hold at most 8192 words")
+    run = _unwrap_if_constexpr(run_size)
+    if type(run) is not int:
+        raise TypeError("run_size must be a compile-time int")
+    if not 32 <= run <= words // 4 or run % 32 or words % (2 * run):
+        raise ValueError("run_size must be a multiple of 32 in [32, words // 4] that divides the word count")
+    runs = words // (2 * run)
+    if runs != 2 and runs % 4:
+        raise ValueError("requires complete two-way or four-way merge groups")
+    _semantic.builder.create_simd_vmrgsort4(src.handle, dst.handle, run)
+
+
+@_jit
+def _merge_prefixes(src, workspace, RUNS: tl.constexpr, SIZE: tl.constexpr, KEEP: tl.constexpr):
+    sync.barrier(sync.PIPE.ALL)
+    if KEEP >= SIZE:
+        vmrgsort4(src, workspace, SIZE)
+        return workspace
+    else:
+        # vmrgsort4 needs equal lengths and static offsets, which subviews
+        # cannot provide. Each register moves exactly 32 complete pairs.
+        packed = alloc((2 * RUNS * KEEP, ), tl.uint32)
+        merged = alloc((2 * RUNS * KEEP, ), tl.uint32)
+        with scope.simd():
+            for i in range(RUNS):
+                # Two independent loads before either store on the Top-64 path.
+                if KEEP == 64:
+                    a = vlds(src[i * SIZE * 2])
+                    b = vlds(src[i * SIZE * 2 + 64])
+                    vsts(packed[i * 128], a, dist="NORM_B32")
+                    vsts(packed[i * 128 + 64], b, dist="NORM_B32")
+                else:
+                    for j in range(KEEP // 32):
+                        data = vlds(src[i * SIZE * 2 + j * 64])
+                        vsts(packed[i * KEEP * 2 + j * 64], data, dist="NORM_B32")
+        sync.barrier(sync.PIPE.ALL)
+        vmrgsort4(packed, merged, KEEP)
+        return merged
+
+
+@_jit
+def _merge_topk(sorted32, scratch, W: tl.constexpr, K: tl.constexpr):
+    # A merge consumes whole 32-pair blocks. Use the next real pairs as
+    # alignment padding (at most 31). They cannot outrank the K preceding
+    # pairs, and no synthetic score or payload can enter the output.
+    keep: tl.constexpr = ((K + 31) // 32) * 32
+    vmrgsort4(sorted32, scratch, 32)
+    second = _merge_prefixes(scratch, sorted32, W // 128, 128, keep)
+    if W == 512:
+        return second
+    else:
+        third = _merge_prefixes(second, scratch, 8, 4 * min(128, keep), keep)
+        return _merge_prefixes(third, sorted32, 2, 4 * min(512, keep), keep)
+
+
+@builtin
+def merge_topk(sorted32, scratch, W: tl.constexpr, K: tl.constexpr, _semantic=None, _generator=None):
+    """Merge descending 32-pair runs and return UB with the first K pairs.
+
+    Both arguments are writable, disjoint, contiguous rank-one UB buffers of
+    2*W uint32 words with static 32-byte-aligned offsets and aligned bases.
+    The caller guarantees non-aliasing and the run order. Each pair contains
+    FP32 score bits followed by an opaque uint32 index, as produced by vbs.
+    NaNs are unsupported and equal scores may reorder. W is 512 or 4096 and
+    1 <= K <= W, both compile-time integers.
+
+    Call in vector scope outside SIMD. Synchronize the input before the call
+    and the result before consuming it. Both buffers may be clobbered. Use
+    only the first 2*K words of the returned buffer, which may alias sorted32.
+    Each intermediate run carries at most 31 additional real pairs for
+    alignment. Compaction uses two temporary UB buffers per shortened stage
+    (at most 6 KiB total for W=512 or 75 KiB for W=4096, before reuse).
+    """
+    from .scope import _check_not_in_simd
+    from .sort import _ub_vector
+
+    _check_not_in_simd("merge_topk", _semantic)
+    width, k = _unwrap_if_constexpr(W), _unwrap_if_constexpr(K)
+    if type(width) is not int or width not in (512, 4096):
+        raise ValueError("merge_topk requires compile-time W of 512 or 4096")
+    if type(k) is not int or not 1 <= k <= width:
+        raise ValueError("merge_topk requires a compile-time integer K in [1, W]")
+    for value in (sorted32, scratch):
+        if _ub_vector(value, "uint32") != 2 * width:
+            raise ValueError("merge_topk requires 2 * W words per buffer")
+        if type(value.offset) is not int or value.offset < 0 or value.offset % 8:
+            raise ValueError("merge_topk requires static nonnegative 32-byte-aligned offsets")
+    if sorted32.handle is scratch.handle:
+        raise ValueError("merge_topk requires non-overlapping buffers")
+
+    # Check aliasing at the call site, before JIT arguments become distinct SSA values.
+    return _generator.call_JitFunction(_merge_topk, [sorted32, scratch, width, k], {})
 
 
 @builtin

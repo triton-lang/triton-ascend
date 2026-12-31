@@ -141,8 +141,8 @@ class CcuContext:
         self._notify_slots = int(notify_slots)
         self.thread_handle = int(self.ext.acquire_thread(self.hccl_comm, self._ccu_stream_ptr, self._notify_slots))
         self.channels = tuple(
-            int(c)
-            for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers, self._notify_slots, 0))
+            int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers,
+                                                          self._notify_slots, 0))
         self._channel_lanes: list[tuple[int, ...]] = [self.channels]
 
         self._named_buffers: dict[str, tuple[torch.Tensor, list[tuple[int, int]]]] = {}

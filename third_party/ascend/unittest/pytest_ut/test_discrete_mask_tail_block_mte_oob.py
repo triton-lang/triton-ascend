@@ -68,7 +68,7 @@ def cont_disc_oob_inplace_2d_kernel(
 
     # Continuous bound (contMask): marks the M valid rows in this tile.
     row_boundary = row_offs < (M - pid_m * BLOCK_M)
-    row_disc = (row_offs * 2) < BLOCK_M
+    row_disc = (row_offs & 1) == 0
     combined = row_boundary[:, None] & row_disc[:, None] & (col_offs < BLOCK_N)[None, :]
 
     row_start = pid_m * BLOCK_M

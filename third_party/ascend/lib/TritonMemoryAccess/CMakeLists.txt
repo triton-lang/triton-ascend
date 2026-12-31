@@ -13,6 +13,7 @@ add_triton_library(TritonMemoryAccessAnalysis
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
+  MLIRDataLayoutInterfaces
   MLIRDialectUtils
   MLIRIR
   MLIRMemRefDialect

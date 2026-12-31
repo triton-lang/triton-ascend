@@ -29,20 +29,27 @@ import pytest
 def single_disc_mask_atomic_add_kernel(
     in_ptr,
     BLOCK_N: tl.constexpr,
+    INTERLEAVED: tl.constexpr,
 ):
     col_offs = tl.arange(0, BLOCK_N)
-    disc_mask = (col_offs * 2) < BLOCK_N
+    if INTERLEAVED:
+        mask = (col_offs & 1) == 0
+    else:
+        mask = col_offs * 2 < BLOCK_N
     ptr_in = in_ptr + col_offs
-    tl.atomic_add(ptr_in, 1, mask=disc_mask)
+    tl.atomic_add(ptr_in, 1, mask=mask)
 
 
 @pytest.mark.parametrize("BLOCK_N", [8])
-def test_single_discrete_mask_atomic_add(BLOCK_N):
+@pytest.mark.parametrize("interleaved", [True, False])
+def test_single_discrete_mask_atomic_add(BLOCK_N, interleaved):
     in_tensor = torch.arange(BLOCK_N, dtype=torch.float16, device='npu')
     expected = in_tensor.clone()
-    single_disc_mask_atomic_add_kernel[(1, )](in_tensor, BLOCK_N=BLOCK_N)
+    single_disc_mask_atomic_add_kernel[(1, )](in_tensor, BLOCK_N=BLOCK_N, INTERLEAVED=interleaved)
 
-    half = BLOCK_N // 2
-    expected[:half] += 1
+    if interleaved:
+        expected[::2] += 1
+    else:
+        expected[:BLOCK_N // 2] += 1
     assert torch.allclose(in_tensor, expected), \
         f"Expected:\n{expected.cpu()}\nGot:\n{in_tensor.cpu()}"

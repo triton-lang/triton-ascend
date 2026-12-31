@@ -30,12 +30,17 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/TypeUtilities.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 
@@ -84,6 +89,118 @@ Value materializeIndexValue(const OpFoldResult &value, const Location &loc,
   if (!attr)
     return Value();
   return builder.create<arith::ConstantIndexOp>(loc, attr.getInt());
+}
+
+// A constant can appear as a dense splat or as tt.splat of a scalar.
+Value unwrapSplat(Value value) {
+  if (auto splat = value.getDefiningOp<triton::SplatOp>())
+    return splat.getSrc();
+  return value;
+}
+
+// Recognize an unchanged iter_arg or an addition by a uniform constant.
+std::optional<int64_t> getLoopIncrement(scf::ForOp loop, BlockArgument arg) {
+  if (arg.getArgNumber() == 0)
+    return std::nullopt;
+  unsigned slot = arg.getArgNumber() - 1;
+  if (slot >= loop.getYieldedValues().size())
+    return std::nullopt;
+  Value yielded = loop.getYieldedValues()[slot];
+  if (yielded == arg)
+    return 0;
+  auto add = yielded.getDefiningOp<arith::AddIOp>();
+  if (!add || (add.getLhs() != arg && add.getRhs() != arg))
+    return std::nullopt;
+  Value step = add.getLhs() == arg ? add.getRhs() : add.getLhs();
+  APInt increment;
+  if (!matchPattern(unwrapSplat(step), m_ConstantInt(&increment)) ||
+      !increment.isSignedIntN(64))
+    return std::nullopt;
+  return increment.getSExtValue();
+}
+
+enum class ProductBoundary { Lower, UpperExclusive };
+
+// For K > 1, the first x with K*x >= T is ceil(T/K). The first x with
+// K*x > T is floor(T/K)+1. Both fit even when T is INT64_MIN or INT64_MAX.
+OpFoldResult productBoundToRangeBound(OpFoldResult bound, int64_t factor,
+                                      ProductBoundary boundary,
+                                      const Location &loc, OpBuilder &builder) {
+  assert(factor > 1);
+  if (auto c = getConstantIntValue(bound)) {
+    int64_t edge = boundary == ProductBoundary::Lower
+                       ? llvm::divideCeilSigned(*c, factor)
+                       : llvm::divideFloorSigned(*c, factor) + 1;
+    return builder.getIndexAttr(edge);
+  }
+  Value t = materializeIndexValue(bound, loc, builder);
+  Value k = builder.create<arith::ConstantIndexOp>(loc, factor);
+  if (boundary == ProductBoundary::Lower)
+    return builder.create<arith::CeilDivSIOp>(loc, t, k).getResult();
+  Value floor = builder.create<arith::FloorDivSIOp>(loc, t, k);
+  return addOpFoldResult(floor, builder.getIndexAttr(1), loc, builder,
+                         builder.getIndexType());
+}
+
+// Invert a product before the ordinary sle/sgt normalization, which would
+// overflow for B == INT_MAX. The output is in lane coordinates.
+LogicalResult parseProductComparison(arith::CmpIOp cmp, const MaskState &lhs,
+                                     OpFoldResult bound, unsigned axis,
+                                     MaskState &mask, const Location &loc,
+                                     OpBuilder &builder) {
+  using Pred = arith::CmpIPredicate;
+  auto pred = cmp.getPredicate();
+  bool prefix = pred == Pred::slt || pred == Pred::sle;
+  bool suffix = pred == Pred::sge || pred == Pred::sgt;
+  if (!prefix && !suffix && pred != Pred::eq)
+    return failure();
+
+  // Scalar boundary arithmetic uses index. Avoid narrowing the comparison
+  // operands or the combined factor when materializing that arithmetic.
+  unsigned width = getElementTypeOrSelf(cmp.getLhs()).getIntOrFloatBitWidth();
+  unsigned indexWidth = DataLayout::closest(cmp)
+                            .getTypeSizeInBits(builder.getIndexType())
+                            .getFixedValue();
+  if (width > indexWidth || !llvm::isIntN(indexWidth, lhs.transform.factor))
+    return failure();
+
+  auto clipped = [&](ProductBoundary boundary) {
+    auto edge = productBoundToRangeBound(bound, lhs.transform.factor, boundary,
+                                         loc, builder);
+    auto lower = maxOpFoldResult(lhs.start, edge, loc, builder);
+    return minOpFoldResult(lhs.end, lower, loc, builder);
+  };
+  OpFoldResult start = lhs.start, end = lhs.end;
+  if (!prefix)
+    start = clipped(pred == Pred::sgt ? ProductBoundary::UpperExclusive
+                                      : ProductBoundary::Lower);
+  if (!suffix)
+    end = clipped(pred == Pred::slt ? ProductBoundary::Lower
+                                    : ProductBoundary::UpperExclusive);
+
+  auto size = subOpFoldResult(end, start, loc, builder);
+  auto offset = prefix ? builder.getIndexAttr(0)
+                       : subOpFoldResult(start, lhs.start, loc, builder);
+  if (!size || !offset)
+    return failure();
+  // A cut at the exclusive end must not become a one-past-end slice.
+  if (isConstantIntValue(size, 0)) {
+    offset = builder.getIndexAttr(0);
+  } else if (!prefix && !getConstantIntValue(offset)) {
+    auto zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+    Value empty = builder.create<arith::CmpIOp>(
+        loc, Pred::eq, materializeIndexValue(size, loc, builder), zero);
+    offset =
+        builder
+            .create<arith::SelectOp>(
+                loc, empty, zero, materializeIndexValue(offset, loc, builder))
+            .getResult();
+  }
+  mask.offsets = lhs.offsets;
+  mask.dims = lhs.dims;
+  mask.offsets[axis] = offset;
+  mask.dims[axis] = size;
+  return success();
 }
 
 enum class QuotientBoundary { Lower, Upper };
@@ -269,44 +386,11 @@ LogicalResult MaskState::parse(Value operand, const Location &loc,
         if (!forOp)
           return failure();
 
-        unsigned slot = blockArgument.getArgNumber() - 1;
-        if (slot >= forOp.getYieldedValues().size())
+        auto increment = getLoopIncrement(forOp, blockArgument);
+        if (!increment)
           return failure();
-        Value yielded = forOp.getYieldedValues()[slot];
-        if (yielded == operand) {
-          // iter_arg is unchanged across iterations: the init value is the
-          // current value, so the parsed state needs no adjustment.
+        if (*increment == 0)
           return success();
-        }
-
-        // Detect yield == iter_arg + const_tensor (or const_tensor + iter_arg).
-        auto addOp = yielded.getDefiningOp<arith::AddIOp>();
-        if (!addOp)
-          return failure();
-        Value incrementValue;
-        if (addOp.getLhs() == operand)
-          incrementValue = addOp.getRhs();
-        else if (addOp.getRhs() == operand)
-          incrementValue = addOp.getLhs();
-        else
-          return failure();
-
-        // The increment must be a splat integer constant tensor or a scalar
-        // integer constant (i.e. iteration-independent).
-        auto constOp = incrementValue.getDefiningOp<arith::ConstantOp>();
-        if (!constOp)
-          return failure();
-        int64_t increment = 0;
-        if (auto denseAttr = dyn_cast<DenseElementsAttr>(constOp.getValue())) {
-          if (!denseAttr.isSplat() ||
-              !isa<IntegerType>(denseAttr.getElementType()))
-            return failure();
-          increment = denseAttr.getSplatValue<IntegerAttr>().getInt();
-        } else if (auto intAttr = dyn_cast<IntegerAttr>(constOp.getValue())) {
-          increment = intAttr.getInt();
-        } else {
-          return failure();
-        }
 
         // The iteration count n = (iv - lb) / step relates the induction
         // variable to the per-iteration increment: current = init + n*delta.
@@ -342,14 +426,12 @@ LogicalResult MaskState::parse(Value operand, const Location &loc,
         }
 
         OpFoldResult offset =
-            mulOpFoldResult(iterCount, builder.getIndexAttr(increment), loc,
+            mulOpFoldResult(iterCount, builder.getIndexAttr(*increment), loc,
                             builder, builder.getIndexType());
         if (!offset)
           return failure();
-        if (this->division.hasDivision()) {
-          // The carried value is the result of a division, so the loop shifts
-          // its quotient by `increment` each iteration. Keep the numerator
-          // bounds and accumulate the shift on the quotient side.
+        if (this->transform.hasTransform()) {
+          // The loop shifts the transformed value by increment each iteration.
           return accumulatePostScalar(offset, /*isSubtract=*/false, loc,
                                       builder);
         }
@@ -403,6 +485,8 @@ LogicalResult MaskState::parse(Value operand, const Location &loc,
           [&](auto op) { return this->parseExpandDims(op, loc, builder); })
       .Case<arith::ExtSIOp>(
           [&](auto op) { return this->parse(op.getIn(), loc, builder); })
+      .Case<arith::MulIOp>(
+          [&](auto op) { return this->parseMul(op, loc, builder); })
       .Case<arith::DivSIOp>(
           [&](auto op) { return this->parseDiv(op, loc, builder); })
       .Case<arith::SelectOp>(
@@ -534,9 +618,8 @@ LogicalResult MaskState::addStateScalar(const MaskState &state,
                                         const OpFoldResult scalar,
                                         const Location &loc,
                                         OpBuilder &builder) {
-  this->division = state.division;
-  if (state.division.hasDivision()) {
-    // The scalar applies to the division result, not to the numerator.
+  this->transform = state.transform;
+  if (state.transform.hasTransform()) {
     if (!state.start || !state.end)
       return failure();
     start = state.start;
@@ -559,7 +642,7 @@ LogicalResult MaskState::addStateScalar(const MaskState &state,
     return getConstantIntValue(dim).value() == std::optional<int64_t>(1);
   });
   if (allDimsOne) {
-    if (state.division.hasDivision())
+    if (state.transform.hasTransform())
       return failure();
     this->scalar = this->start;
   }
@@ -594,8 +677,8 @@ LogicalResult MaskState::subStateScalar(const MaskState &state,
                                         const OpFoldResult scalar,
                                         const Location &loc,
                                         OpBuilder &builder) {
-  this->division = state.division;
-  if (state.division.hasDivision()) {
+  this->transform = state.transform;
+  if (state.transform.hasTransform()) {
     if (!state.start || !state.end)
       return failure();
     start = state.start;
@@ -615,7 +698,7 @@ LogicalResult MaskState::subStateScalar(const MaskState &state,
     return getConstantIntValue(dim).value() == std::optional<int64_t>(1);
   });
   if (allDimsOne) {
-    if (state.division.hasDivision())
+    if (state.transform.hasTransform())
       return failure();
     this->scalar = this->start;
   }
@@ -638,27 +721,85 @@ LogicalResult MaskState::subStates(const MaskState &lhsState,
   return failure();
 }
 
-// A scalar applied to the division result cannot be folded into the numerator
-// bounds: `arith.divsi` truncates towards zero, so shifting the numerator does
-// not shift the quotient by the same amount once the result crosses zero.
-// Accumulate it on the quotient side instead; parseCmp subtracts it from the
-// comparison bound.
+// parseCmp subtracts this shift before inverting the product or quotient.
 LogicalResult MaskState::accumulatePostScalar(const OpFoldResult &scalar,
                                               bool isSubtract,
                                               const Location &loc,
                                               OpBuilder &builder) {
-  if (!this->division.hasDivision() || !this->start || !this->end)
+  if (!this->transform.hasTransform() || !this->start || !this->end)
     return failure();
-  auto current = this->division.postScalar ? this->division.postScalar
-                                           : builder.getIndexAttr(0);
+  auto current = this->transform.postScalar ? this->transform.postScalar
+                                            : builder.getIndexAttr(0);
   OpFoldResult updated = isSubtract
                              ? subOpFoldResult(current, scalar, loc, builder)
                              : addOpFoldResult(current, scalar, loc, builder,
                                                builder.getIndexType());
   if (!updated)
     return failure();
-  this->division.postScalar = updated;
+  this->transform.postScalar = updated;
   return success();
+}
+
+LogicalResult MaskState::mulStateScalar(const MaskState &state,
+                                        const OpFoldResult scalar,
+                                        const Location &loc,
+                                        OpBuilder &builder) {
+  auto multiplier = getIntAttr(scalar);
+  if (!multiplier || *multiplier <= 0)
+    return failure();
+  if (!state.start || !state.end)
+    return failure();
+  if (*multiplier == 1) {
+    *this = state;
+    return success();
+  }
+  auto product = state.transform;
+  if (state.transform.hasDivision() ||
+      llvm::MulOverflow(product.factor, *multiplier, product.factor))
+    return failure();
+
+  // (x * k + c) * m = x * (k * m) + c * m.
+  product.kind = RangeTransformInfo::Kind::Mul;
+  if (product.postScalar) {
+    if (auto shift = getConstantIntValue(product.postScalar)) {
+      int64_t scaled;
+      if (llvm::MulOverflow(*shift, *multiplier, scaled))
+        return failure();
+      product.postScalar = builder.getIndexAttr(scaled);
+    } else {
+      product.postScalar =
+          mulOpFoldResult(product.postScalar, builder.getIndexAttr(*multiplier),
+                          loc, builder, builder.getIndexType());
+      if (!product.postScalar)
+        return failure();
+    }
+  }
+  *this = state;
+  transform = product;
+  return success();
+}
+
+LogicalResult MaskState::mulStates(const MaskState &lhsState,
+                                   const MaskState &rhsState,
+                                   const Location &loc, OpBuilder &builder) {
+  if (lhsState.scalar && rhsState.scalar) {
+    InFlightDiagnostic diag =
+        emitWarning(loc)
+        << "Unsupported case where both lhs and rhs are scalars";
+    return failure();
+  }
+  if (!lhsState.scalar && !rhsState.scalar) {
+    InFlightDiagnostic diag =
+        emitWarning(loc)
+        << "Unsupported scenario where neither lhs nor rhs is a scalar";
+    return failure();
+  }
+
+  if (lhsState.scalar) {
+    return mulStateScalar(rhsState, lhsState.scalar, loc, builder);
+  } else {
+    return mulStateScalar(lhsState, rhsState.scalar, loc, builder);
+  }
 }
 
 LogicalResult MaskState::divStateScalar(const MaskState &state,
@@ -670,24 +811,34 @@ LogicalResult MaskState::divStateScalar(const MaskState &state,
     return failure();
   if (!state.start || !state.end)
     return failure();
+  if (*quotient == 1) {
+    *this = state;
+    return success();
+  }
+  if (state.transform.hasMultiplication())
+    return failure();
 
   // Re-dividing a quotient that was shifted by a scalar would need
   // `trunc((q + C) / d) == trunc(q / d) + something`, which does not hold
   // when `q + C` crosses zero. Only a provably zero shift is accepted.
-  if (state.division.hasDivision() && state.division.postScalar) {
-    auto shift = getConstantIntValue(state.division.postScalar);
+  if (state.transform.hasDivision() && state.transform.postScalar) {
+    auto shift = getConstantIntValue(state.transform.postScalar);
     if (!shift || *shift != 0)
       return failure();
   }
 
   // start/end keep the bounds of the value being divided; parseCmp converts
   // a bound on the division result back to numerator bounds.
+  int64_t divisor;
+  if (llvm::MulOverflow(state.transform.factor, *quotient, divisor))
+    return failure();
   start = state.start;
   end = state.end;
   dims = state.dims;
   offsets = state.offsets;
-  division.divisor = state.division.divisor * *quotient;
-  division.postScalar = OpFoldResult();
+  transform.kind = RangeTransformInfo::Kind::Div;
+  transform.factor = divisor;
+  transform.postScalar = OpFoldResult();
   return success();
 }
 
@@ -753,28 +904,27 @@ LogicalResult MaskState::parseConstant(arith::ConstantOp constOp,
                                        OpBuilder &builder) {
   assert(this->isEmpty());
 
-  if (isa<DenseElementsAttr>(constOp.getValue())) {
-    auto attr = cast<DenseElementsAttr>(constOp.getValue());
+  if (auto attr = dyn_cast<DenseElementsAttr>(constOp.getValue())) {
     auto elementType = attr.getElementType();
-    assert(attr.isSplat() && isa<IntegerType>(elementType) &&
-           "All elements must share a single integer constant value");
+    if (!attr.isSplat() || !isa<IntegerType>(elementType))
+      return failure();
 
-    if (elementType.isInteger(1) &&
-        isa<ShapedType>(constOp.getValue().getType())) {
-      auto shapedType = cast<ShapedType>(constOp.getValue().getType());
-      auto shape = shapedType.getShape();
-      for (size_t i = 0; i < shape.size(); i++) {
-        this->dims.push_back(builder.getIndexAttr(shape[i]));
-        this->offsets.push_back(builder.getIndexAttr(0));
-      }
-    } else {
+    // Like tt.splat, a uniform multiplier can pass through expand_dims or
+    // broadcast before reaching the multiply. Keep its original rank.
+    for (auto dim : attr.getType().getShape()) {
+      dims.push_back(builder.getIndexAttr(dim));
+      offsets.push_back(builder.getIndexAttr(0));
+    }
+    if (!elementType.isInteger(1)) {
       this->scalar = builder.getIndexAttr(
           attr.getSplatValue<IntegerAttr>().getValue().getSExtValue());
     }
-  } else {
-    auto value = cast<IntegerAttr>(constOp.getValue()).getInt();
-    this->scalar = builder.getIndexAttr(value);
+    return success();
   }
+  auto integer = dyn_cast<IntegerAttr>(constOp.getValue());
+  if (!integer || !integer.getValue().isSignedIntN(64))
+    return failure();
+  scalar = builder.getIndexAttr(integer.getInt());
   return success();
 }
 
@@ -815,6 +965,21 @@ LogicalResult MaskState::parseSub(arith::SubIOp subOp, const Location &loc,
     return failure();
   }
   return this->subStates(lhsState, rhsState, loc, builder);
+}
+
+LogicalResult MaskState::parseMul(arith::MulIOp mulOp, const Location &loc,
+                                  OpBuilder &builder) {
+  assert(this->isEmpty());
+  MaskState lhsState;
+  if (failed(lhsState.parse(mulOp.getLhs(), loc, builder))) {
+    return failure();
+  }
+
+  MaskState rhsState;
+  if (failed(rhsState.parse(mulOp.getRhs(), loc, builder))) {
+    return failure();
+  }
+  return this->mulStates(lhsState, rhsState, loc, builder);
 }
 
 LogicalResult MaskState::parseDiv(arith::DivSIOp divOp, const Location &loc,
@@ -970,25 +1135,13 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
     }
   }
 
-  assert(cmpDim != -1 &&
-         "Unexpected case where no dimension has size larger than 1");
+  if (cmpDim == -1)
+    return failure();
 
-  // A bound compared against `numerator // divisor` is on the division
-  // result. Convert it back to numerator bounds: the truncating quotient is
-  // not shift-invariant (`trunc(q + C) != trunc(q) + C` when q crosses zero),
-  // so the scalar added after the division is subtracted from the bound first,
-  // and the quotient-block edge is rebuilt by quotientBoundToNumeratorBound.
-  this->offsets = lhsState.offsets;
-  this->dims = lhsState.dims;
-  const int64_t divisor = lhsState.division.divisor;
-  const bool hasDivision = lhsState.division.hasDivision();
-  auto toQuotientBound = [&](const OpFoldResult &bound) -> OpFoldResult {
-    if (!lhsState.division.postScalar)
-      return bound;
-    return subOpFoldResult(bound, lhsState.division.postScalar, loc, builder);
-  };
-  if (predicate == arith::CmpIPredicate::sle ||
-      predicate == arith::CmpIPredicate::sgt) {
+  // Products handle sle/sgt directly with floor division on the original bound.
+  const bool hasMultiplication = lhsState.transform.hasMultiplication();
+  if (!hasMultiplication && (predicate == arith::CmpIPredicate::sle ||
+                             predicate == arith::CmpIPredicate::sgt)) {
     auto rhsPlusOne = addOpFoldResult(rhsState.scalar, builder.getIndexAttr(1),
                                       loc, builder, builder.getIndexType());
     if (!rhsPlusOne)
@@ -998,20 +1151,31 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
                     ? arith::CmpIPredicate::slt
                     : arith::CmpIPredicate::sge;
   }
+
+  // Both products and quotients compare f(x) + C against B. Remove C
+  // before inverting f, assuming B - C is representable in index.
+  if (auto shift = lhsState.transform.postScalar) {
+    rhsState.scalar = subOpFoldResult(rhsState.scalar, shift, loc, builder);
+    if (!rhsState.scalar)
+      return failure();
+  }
+  if (hasMultiplication)
+    return parseProductComparison(cmpOp, lhsState, rhsState.scalar, cmpDim,
+                                  *this, loc, builder);
+
+  this->offsets = lhsState.offsets;
+  this->dims = lhsState.dims;
+  const int64_t divisor = lhsState.transform.factor;
+  const bool hasDivision = lhsState.transform.hasDivision();
   switch (predicate) {
   case arith::CmpIPredicate::slt:
   case arith::CmpIPredicate::sge: {
-    OpFoldResult bound;
-    if (!hasDivision) {
-      bound = rhsState.scalar;
-    } else {
-      auto quotientBound = toQuotientBound(rhsState.scalar);
-      if (!quotientBound)
-        return failure();
+    OpFoldResult bound = rhsState.scalar;
+    if (hasDivision) {
       // for q = trunc(v / d), q < K <=> v < Lower(K) and q >= K <=> v >=
       // Lower(K).
       bound = quotientBoundToNumeratorBound(
-          quotientBound, divisor, QuotientBoundary::Lower, loc, builder);
+          bound, divisor, QuotientBoundary::Lower, loc, builder);
     }
     if (!bound)
       return failure();
@@ -1044,14 +1208,11 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
     // `numerator // divisor == rhs` covers the whole quotient block. Intersect
     // the block with the numerator bounds so the resulting interval stays
     // inside [start, end) even when the block lies outside the range.
-    auto quotientBound = toQuotientBound(rhsState.scalar);
-    if (!quotientBound)
-      return failure();
     // for q = trunc(v / d), q == K <=> Lower(K) <= v <= Upper(K)
     auto lowerBound = quotientBoundToNumeratorBound(
-        quotientBound, divisor, QuotientBoundary::Lower, loc, builder);
+        rhsState.scalar, divisor, QuotientBoundary::Lower, loc, builder);
     auto upperInclusive = quotientBoundToNumeratorBound(
-        quotientBound, divisor, QuotientBoundary::Upper, loc, builder);
+        rhsState.scalar, divisor, QuotientBoundary::Upper, loc, builder);
     if (!lowerBound || !upperInclusive)
       return failure();
     auto upperExclusive =
@@ -1095,7 +1256,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
     return failure();
   }
   // The resulting mask state is expressed on the numerator directly again.
-  this->division = DivisionInfo();
+  this->transform = RangeTransformInfo();
   return success();
 }
 
@@ -1104,8 +1265,8 @@ LogicalResult MaskState::parseMakeRange(triton::MakeRangeOp rangeOp,
                                         OpBuilder &builder) {
   assert(this->isEmpty());
   auto shape = cast<ShapedType>(rangeOp.getType()).getShape();
-  auto start = rangeOp.getStart();
-  auto end = rangeOp.getEnd();
+  int64_t start = rangeOp.getStartAttr().getInt();
+  int64_t end = rangeOp.getEndAttr().getInt();
   auto stride = (end - start + shape[0] - 1) / shape[0];
 
   if (stride != 1) {
@@ -1140,6 +1301,12 @@ LogicalResult MaskState::parseBroadcast(triton::BroadcastOp broadcastOp,
   if (failed(parse(src, loc, builder))) {
     return failure();
   }
+  // Expanding a one-element range repeats its value. It cannot serve as
+  // the unit-stride axis of a product comparison.
+  if (start && !scalar &&
+      cast<ShapedType>(src.getType()).getNumElements() == 1 &&
+      srcShape != dstShape)
+    return failure();
   for (size_t i = 0; i < srcShape.size(); i++) {
     if (srcShape[i] == dstShape[i])
       continue;

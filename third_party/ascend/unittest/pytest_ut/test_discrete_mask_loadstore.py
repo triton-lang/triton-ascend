@@ -27,7 +27,8 @@
 #  |---------------------------------|-----------|------------|--------------|
 #  | single discrete mask            | (A)       | (B)        | -            |
 #  | single continuous mask          | (C)       | (D)        | -            |
-#  | continuous & discrete 2-way     | (E)       | (F)        | (G)          |
+#  | continuous & discrete 2-way     | (E)       | (F)        | -            |
+#  | continuous strided columns      | -         | -          | (G)          |
 #  | continuous & discrete 4-way     | -         | -          | (H)          |
 #  | broadcast(cont & disc) 2-D AND  | (I)       | -          | (J)          |
 #
@@ -50,7 +51,7 @@ def single_disc_mask_load_kernel(
     BLOCK_N: tl.constexpr,
 ):
     col_offs = tl.arange(0, BLOCK_N)
-    disc_mask = (col_offs * 2) < BLOCK_N
+    disc_mask = (col_offs & 1) == 0
     ptr_in = in_ptr + col_offs
     ptr_out = out_ptr + col_offs
     data = tl.load(ptr_in, mask=disc_mask, other=0.0)
@@ -64,9 +65,8 @@ def test_single_discrete_mask_load(BLOCK_N):
 
     single_disc_mask_load_kernel[(1, )](in_tensor, out_tensor, BLOCK_N=BLOCK_N)
 
-    half = BLOCK_N // 2
     expected = torch.zeros(BLOCK_N, dtype=torch.float16, device='npu')
-    expected[:half] = in_tensor[:half]
+    expected[::2] = in_tensor[::2]
     assert torch.allclose(out_tensor, expected), \
         f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}"
 
@@ -81,7 +81,7 @@ def single_disc_mask_store_kernel(
     BLOCK_N: tl.constexpr,
 ):
     col_offs = tl.arange(0, BLOCK_N)
-    disc_mask = (col_offs * 2) < BLOCK_N
+    disc_mask = (col_offs & 1) == 0
     ptr_in = in_ptr + col_offs
     ptr_out = out_ptr + col_offs
     data = tl.load(ptr_in)
@@ -95,9 +95,8 @@ def test_single_discrete_mask_store(BLOCK_N):
 
     single_disc_mask_store_kernel[(1, )](in_tensor, out_tensor, BLOCK_N=BLOCK_N)
 
-    half = BLOCK_N // 2
     expected = torch.full((BLOCK_N, ), -1.0, dtype=torch.float16, device='npu')
-    expected[:half] = in_tensor[:half]
+    expected[::2] = in_tensor[::2]
     assert torch.allclose(out_tensor, expected), \
         f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}"
 
@@ -178,7 +177,7 @@ def cont_disc_combined_mask_load_kernel(
     # Continuous mask
     row_boundary = row_offs < M
     # Discrete mask
-    col_stride = (col_offs * 2) < BLOCK_N
+    col_stride = (col_offs & 1) == 0
     mask = row_boundary[:, None] & col_stride[None, :]
     ptr_in = in_ptr + row_offs[:, None] * BLOCK_N + col_offs[None, :]
     ptr_out = out_ptr + row_offs[:, None] * BLOCK_N + col_offs[None, :]
@@ -193,9 +192,8 @@ def test_cont_disc_combined_mask_load(M, BLOCK_M, BLOCK_N):
 
     cont_disc_combined_mask_load_kernel[(1, )](in_tensor, out_tensor, M=M, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N)
 
-    half_n = BLOCK_N // 2
     expected = torch.zeros((BLOCK_M, BLOCK_N), dtype=torch.float16, device='npu')
-    expected[:M, :half_n] = 1.0
+    expected[:M, ::2] = 1.0
     assert torch.allclose(out_tensor, expected), \
         f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}"
 
@@ -214,7 +212,7 @@ def cont_disc_combined_mask_store_kernel(
     row_offs = tl.arange(0, BLOCK_M)
     col_offs = tl.arange(0, BLOCK_N)
     row_boundary = row_offs < M  # continuous -> contLeaf
-    col_stride = (col_offs * 2) < BLOCK_N  # discrete   -> discLeaf
+    col_stride = (col_offs & 1) == 0  # discrete   -> discLeaf
     mask = row_boundary[:, None] & col_stride[None, :]
     ptr_in = in_ptr + row_offs[:, None] * BLOCK_N + col_offs[None, :]
     ptr_out = out_ptr + row_offs[:, None] * BLOCK_N + col_offs[None, :]
@@ -227,15 +225,14 @@ def test_cont_disc_combined_mask_store(M, BLOCK_M, BLOCK_N):
     in_tensor = torch.ones((BLOCK_M, BLOCK_N), dtype=torch.float16, device='npu')
     out_tensor = torch.full((BLOCK_M, BLOCK_N), -1.0, dtype=torch.float16, device='npu')
     cont_disc_combined_mask_store_kernel[(1, )](in_tensor, out_tensor, M=M, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N)
-    half_n = BLOCK_N // 2
     expected = torch.full((BLOCK_M, BLOCK_N), -1.0, dtype=torch.float16, device='npu')
-    expected[:M, :half_n] = 1.0
+    expected[:M, ::2] = 1.0
     assert torch.allclose(out_tensor, expected), \
         f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}"
 
 
 # =============================================================================
-# (G) Continuous & discrete 2-way AND -- load + store (complex interleave, original)
+# (G) Continuous 2-way AND -- load + store (complex interleave, original)
 # =============================================================================
 @triton.jit
 def interleave_cont_disc_mask_kernel(
@@ -247,7 +244,7 @@ def interleave_cont_disc_mask_kernel(
     pid = tl.program_id(0)
     col_offs = tl.arange(0, N)
     even_col_offs = tl.arange(0, N // 2) * 2
-    even_col_mask = even_col_offs < N  # discrete: cmpi(muli(range,2), N)
+    even_col_mask = even_col_offs < N  # continuous bound on the strided column indices
     row_offs = tl.arange(0, M)
     row_mask = row_offs < M  # continuous: cmpi(range_M, M)
     in_even_ptr = in_ptr + row_offs[:, None] * N + even_col_offs[None, :]
@@ -263,7 +260,7 @@ def interleave_cont_disc_mask_kernel(
 @pytest.mark.parametrize("M", [4])
 @pytest.mark.parametrize("N", [8])
 def test_discrete_mask_load_store(M, N):
-    """Regression test: mask=row_mask & even_col_mask (continuous & discrete 2-way)"""
+    """Regression test: mask=row_mask & even_col_mask (strided columns)"""
     input_tensor = torch.arange(M * N, dtype=torch.float16, device='npu').reshape(M, N)
     output_tensor = torch.empty_like(input_tensor)
     interleave_cont_disc_mask_kernel[(1, )](input_tensor, output_tensor, M=M, N=N)
@@ -292,8 +289,8 @@ def multi_cont_disc_mask_load_store_kernel(
 
     row_boundary = row_offs < M  # continuous mask
     col_boundary = col_offs < N  # continuous mask
-    row_stride = (row_offs * 2) < BLOCK_M  # discrete mask
-    col_stride = (col_offs * 2) < BLOCK_N  # discrete mask
+    row_stride = (row_offs & 1) == 0  # discrete mask
+    col_stride = (col_offs & 1) == 0  # discrete mask
 
     mask = (row_boundary[:, None] & col_boundary[None, :] & row_stride[:, None] & col_stride[None, :])
 
@@ -314,10 +311,8 @@ def test_multi_cont_disc_mask_load_store(M, N, BLOCK_M, BLOCK_N):
 
     multi_cont_disc_mask_load_store_kernel[(1, )](in_tensor, out_tensor, M=M, N=N, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N)
 
-    half_m = BLOCK_M // 2  # = 4
-    half_n = BLOCK_N // 2  # = 4
     expected = torch.zeros((BLOCK_M, BLOCK_N), dtype=torch.float16, device='npu')
-    expected[:half_m, :half_n] = 2.0
+    expected[:M:2, :N:2] = 2.0
 
     assert torch.allclose(out_tensor, expected), (f"BLOCK=({BLOCK_M},{BLOCK_N}), valid=({M},{N})\n"
                                                   f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}")
@@ -338,7 +333,7 @@ def broadcast_cont_disc_2d_load_kernel(
     col_offs = tl.arange(0, BLOCK_N)
 
     row_boundary = row_offs < M
-    row_disc = (row_offs * 2) < BLOCK_M
+    row_disc = (row_offs & 1) == 0
     mask = row_boundary[:, None] & row_disc[:, None] & (col_offs < BLOCK_N)[None, :]
 
     ptr_in = in_ptr + row_offs[:, None] * BLOCK_N + col_offs[None, :]
@@ -355,11 +350,8 @@ def test_broadcast_cont_disc_2d_load(M, BLOCK_M, BLOCK_N):
 
     broadcast_cont_disc_2d_load_kernel[(1, )](in_tensor, out_tensor, M=M, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N)
 
-    disc_true_rows = BLOCK_M // 2
-    both_true_rows = min(M, disc_true_rows)
-
     expected = torch.zeros((BLOCK_M, BLOCK_N), dtype=torch.float16, device='npu')
-    expected[:both_true_rows, :] = 1.0
+    expected[:M:2, :] = 1.0
 
     assert torch.allclose(out_tensor, expected), (f"M={M}, BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}\n"
                                                   f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}")
@@ -380,7 +372,7 @@ def broadcast_cont_disc_2d_load_store_kernel(
     col_offs = tl.arange(0, BLOCK_N)
 
     row_boundary = row_offs < M
-    row_disc = (row_offs * 2) < BLOCK_M
+    row_disc = (row_offs & 1) == 0
 
     combined = row_boundary[:, None] & row_disc[:, None] & (col_offs < BLOCK_N)[None, :]
 
@@ -398,11 +390,8 @@ def test_broadcast_cont_disc_2d_load_store(M, BLOCK_M, BLOCK_N):
 
     broadcast_cont_disc_2d_load_store_kernel[(1, )](in_tensor, out_tensor, M=M, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N)
 
-    disc_true_rows = BLOCK_M // 2
-    both_true_rows = min(M, disc_true_rows)
-
     expected = torch.full((BLOCK_M, BLOCK_N), -1.0, dtype=torch.float16, device='npu')
-    expected[:both_true_rows, :] = 1.0
+    expected[:M:2, :] = 1.0
 
     assert torch.allclose(out_tensor, expected), (f"M={M}, BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}\n"
                                                   f"Expected:\n{expected.cpu()}\nGot:\n{out_tensor.cpu()}")

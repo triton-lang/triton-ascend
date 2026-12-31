@@ -75,3 +75,28 @@ tt.func @discrete_store(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
   tt.store %7, %8, %3 : tensor<1024x!tt.ptr<i32>>
   tt.return
 }
+
+// -----
+
+// A mixed mask can now use the scaled range as the continuous leaf.
+// MARK-LABEL: tt.func @mixed_product(
+// MARK: tt.load {{.*}} {SimdDiscreteMask}
+// CHECK-LABEL: tt.func @mixed_product(
+// CHECK: %[[PREFIX:.*]] = arith.cmpi slt
+// CHECK: %[[LOADED:.*]] = tt.load %{{[^,]+}}, %[[PREFIX]],
+// CHECK: arith.select %{{[^,]+}}, %[[LOADED]],
+tt.func @mixed_product(%src: !tt.ptr<i32>, %dst: !tt.ptr<i32>, %flags: tensor<8xi1>) {
+  %r = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+  %three = arith.constant dense<3> : tensor<8xi32>
+  %ten = arith.constant dense<10> : tensor<8xi32>
+  %scaled = arith.muli %r, %three : tensor<8xi32>
+  %prefix = arith.cmpi slt, %scaled, %ten : tensor<8xi32>
+  %mask = arith.andi %prefix, %flags : tensor<8xi1>
+  %base = tt.splat %src : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>
+  %ptrs = tt.addptr %base, %r : tensor<8x!tt.ptr<i32>>, tensor<8xi32>
+  %a = tt.load %ptrs, %mask : tensor<8x!tt.ptr<i32>>
+  %out = tt.splat %dst : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>
+  %outptrs = tt.addptr %out, %r : tensor<8x!tt.ptr<i32>>, tensor<8xi32>
+  tt.store %outptrs, %a : tensor<8x!tt.ptr<i32>>
+  tt.return
+}

@@ -4,11 +4,11 @@
 // CHECK: arith.select {{.*}} : tensor<8xi1>, tensor<8xi32>
 // CHECK: tt.atomic_rmw add, acq_rel, gpu, {{.*}} : (tensor<8x!tt.ptr<i32>>, tensor<8xi32>) -> tensor<8xi32>
 tt.func public @structured_discrete_mask_atomic_add_1d(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
-	%cst = arith.constant dense<2> : tensor<8xi32>
-	%cst_0 = arith.constant dense<8> : tensor<8xi32>
+	%cst = arith.constant dense<1> : tensor<8xi32>
+	%cst_0 = arith.constant dense<0> : tensor<8xi32>
 	%0 = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
-	%1 = arith.muli %0, %cst : tensor<8xi32>
-	%2 = arith.cmpi slt, %1, %cst_0 : tensor<8xi32>
+	%1 = arith.andi %0, %cst : tensor<8xi32>
+	%2 = arith.cmpi eq, %1, %cst_0 : tensor<8xi32>
 	%3 = tt.splat %arg0 : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>
 	%4 = tt.addptr %3, %0 : tensor<8x!tt.ptr<i32>>, tensor<8xi32>
 	%5 = tt.load %4 : tensor<8x!tt.ptr<i32>>
@@ -26,11 +26,11 @@ tt.func public @structured_discrete_mask_atomic_add_1d(%arg0: !tt.ptr<i32>, %arg
 // CHECK-NOT: scf.if
 // CHECK: tt.atomic_rmw add, acq_rel, gpu, {{.*}} : (tensor<8x!tt.ptr<i16>>, tensor<8xi16>) -> tensor<8xi16>
 tt.func public @structured_discrete_mask_atomic_add_i16_fallback(%arg0: !tt.ptr<i16>, %arg1: !tt.ptr<i16>) {
-	%cst = arith.constant dense<2> : tensor<8xi32>
-	%cst_0 = arith.constant dense<8> : tensor<8xi32>
+	%cst = arith.constant dense<1> : tensor<8xi32>
+	%cst_0 = arith.constant dense<0> : tensor<8xi32>
 	%0 = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
-	%1 = arith.muli %0, %cst : tensor<8xi32>
-	%2 = arith.cmpi slt, %1, %cst_0 : tensor<8xi32>
+	%1 = arith.andi %0, %cst : tensor<8xi32>
+	%2 = arith.cmpi eq, %1, %cst_0 : tensor<8xi32>
 	%3 = tt.splat %arg0 : !tt.ptr<i16> -> tensor<8x!tt.ptr<i16>>
 	%4 = tt.addptr %3, %0 : tensor<8x!tt.ptr<i16>>, tensor<8xi32>
 	%5 = tt.load %4 : tensor<8x!tt.ptr<i16>>

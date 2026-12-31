@@ -1,0 +1,186 @@
+name: Replay precision selection on A3
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/precision-test-simulation.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+env:
+  # Successful A3 baseline from coverage PR #4002.
+  BASELINE_RUN: '52268922441'
+  # Replay the diff and execute the tests from the same merged PR head.
+  REPLAY_PR: '3545'
+  REPLAY_SHA: 32f0c350129752faa2101e1a55307c9d56b1c566
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: triton-lang/triton-ascend
+          ref: ${{ env.REPLAY_SHA }}
+          path: subject
+          persist-credentials: false
+
+      - name: Download published coverage baseline
+        uses: actions/download-artifact@v4
+        with:
+          repository: triton-lang/triton-ascend
+          run-id: ${{ env.BASELINE_RUN }}
+          github-token: ${{ github.token }}
+          name: ascend-precision-baseline
+          path: baseline
+
+      - name: Select tests for the replayed PR
+        uses: lb-actions/precision-test@v1.1.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          repo: triton-ascend
+          github-pr: triton-lang/triton-ascend#${{ env.REPLAY_PR }}
+          repo-root: ${{ github.workspace }}/subject
+          source-dir: ${{ github.workspace }}/baseline/outputs/covstub
+          map-file: ${{ github.workspace }}/baseline/test_case_map.json
+
+      - name: Verify and summarize the selected files
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          subject = Path("subject")
+          tests = subject / "third_party/ascend/unittest"
+          candidates = {
+              path.relative_to(subject).as_posix()
+              for suite in ("pytest_ut", "autotune_ut", "reuse_ut")
+              for path in (tests / suite).rglob("test_*.py")
+              if path.is_file() and not path.is_symlink()
+          }
+          baseline = json.loads(Path("baseline/test_case_map.json").read_text())
+          baseline_count = baseline["__meta__"]["test_case_count"]
+          selected = Path("recommended_pytest_paths.txt").read_text().splitlines()
+          if not selected:
+              raise SystemExit("The selector returned no files for this replay")
+          invalid = set(selected) - candidates
+          if invalid:
+              raise SystemExit(f"Recommendations outside the three pytest suites or missing at the PR head: {sorted(invalid)}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"PR #{os.environ['REPLAY_PR']} at `{os.environ['REPLAY_SHA']}`", file=summary)
+              print(f"\nBaseline run {os.environ['BASELINE_RUN']} maps {baseline_count} test files.", file=summary)
+              print(f"Selected {len(selected)} of {len(candidates)} candidate files at the replayed commit.", file=summary)
+              for path in selected:
+                  print(f"- `{path}`", file=summary)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: precision-selected-tests
+          path: recommended_pytest_paths.txt
+          if-no-files-found: error
+
+  replay:
+    name: Run selected pytest files on A3
+    needs: select
+    runs-on: [linux-aarch64-a3-800i-4, cn12-001]
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:8.5.0-a3-ubuntu22.04-py3.11-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: triton-lang/triton-ascend
+          ref: ${{ env.REPLAY_SHA }}
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: precision-selected-tests
+          path: ${{ runner.temp }}/precision-plan
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+            ~/.triton/nvidia
+            ~/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-a3-py3.11-triton-${{ hashFiles('cmake/llvm-hash.txt', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/patch/llvm_patch_*.patch') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-a3-py3.11-triton-
+
+      - name: Install the Bisheng compiler pinned by the replayed commit
+        shell: bash
+        run: |
+          pkg=$(awk '$1 == "aarch64:" {print $2}' cmake/bisheng-version.txt)
+          digest=$(awk '$1 == "aarch64_sha256:" {print $2}' cmake/bisheng-version.txt)
+          curl -fL --retry 5 --retry-all-errors -C - \
+            "https://triton-ascend-artifacts.obs.cn-southwest-2.myhuaweicloud.com/cann/$pkg" -o "$RUNNER_TEMP/bisheng.tar.gz"
+          echo "$digest  $RUNNER_TEMP/bisheng.tar.gz" | sha256sum -c -
+          dest=/usr/local/bisheng/tools/bishengir
+          mkdir -p "$dest"
+          tar -xzf "$RUNNER_TEMP/bisheng.tar.gz" -C "$dest"
+          chmod -R a+x "$dest/bin"
+          echo "$dest/bin" >> "$GITHUB_PATH"
+
+      - name: Build and install the replayed commit
+        shell: bash
+        env:
+          TRITON_BUILD_WITH_CLANG_LLD: 'TRUE'
+          TRITON_BUILD_WITH_CCACHE: 'true'
+          TRITON_BUILD_WITH_O1: 'true'
+          TRITON_DISABLE_LINE_INFO: '1'
+          TRITON_BUILD_TD: 'ON'
+          TRITON_BUILD_PROTON: 'ON'
+          TRITON_WHEEL_NAME: triton-ascend
+          PIP_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$REPLAY_SHA"
+          source /usr/local/Ascend/cann/set_env.sh
+          cpus=$(nproc)
+          export MAX_JOBS=$(( cpus < 3 ? 1 : cpus / 3 ))
+          python3.11 setup.py bdist_wheel
+          python3.11 -m pip install --force-reinstall --no-deps dist/*.whl
+
+      - name: Execute the selected files
+        shell: bash
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          npu-smi info
+          python3.11 -c 'import torch, torch_npu; assert torch.npu.is_available(), "Expected a visible NPU"'
+          mapfile -t files < "$RUNNER_TEMP/precision-plan/recommended_pytest_paths.txt"
+          (( ${#files[@]} > 0 ))
+          python3.11 -m pytest -v --rootdir=. -o junit_family=xunit1 \
+            --junitxml="$RUNNER_TEMP/precision-junit.xml" -- "${files[@]}"
+
+      - name: Verify each selected file executed a test
+        shell: python3.11 {0}
+        run: |
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          selected = set((root / "precision-plan/recommended_pytest_paths.txt").read_text().splitlines())
+          cases = ET.parse(root / "precision-junit.xml").findall(".//testcase")
+          executed = [case for case in cases if case.find("skipped") is None]
+          files = {case.get("file") for case in executed}
+          if files != selected:
+              raise SystemExit(f"Selected files: {selected}; files with executed tests: {files}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"A3 executed {len(executed)} passing cases across {len(files)} selected files; "
+                    f"{len(cases) - len(executed)} cases skipped.", file=summary)
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: precision-a3-junit
+          path: ${{ runner.temp }}/precision-junit.xml
+          if-no-files-found: warn

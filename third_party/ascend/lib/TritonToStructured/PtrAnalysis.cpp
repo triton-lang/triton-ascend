@@ -40,6 +40,7 @@
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
@@ -60,6 +61,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
 
+#include "Utils/ArithMatchers.h"
 #include "Utils/Utils.h"
 
 #define DEBUG_TYPE "triton-to-structured-ptr-analysis"
@@ -1019,6 +1021,80 @@ LogicalResult PtrAnalysis::visitOperandMul(arith::MulIOp mulOp, PtrState &state,
   return state.mulState(lhsState, rhsState, mulOp, builder);
 }
 
+// Rows must not overlap. createAddPtrOp combines the row and column
+// offsets in i32, while separate addptr operations sign-extend each increment.
+// Check the largest offset before combining them.
+static bool isSafeRowOffset(Value row, Value quotient, int64_t extent,
+                            int64_t width) {
+  auto mul = row.getDefiningOp<arith::MulIOp>();
+  if (!mul || (mul.getLhs() != quotient && mul.getRhs() != quotient))
+    return false;
+  Value scale = mul.getLhs() == quotient ? mul.getRhs() : mul.getLhs();
+  APInt stride;
+  if (!matchPattern(scale, m_ConstantInt(&stride)))
+    return false;
+
+  int64_t step = stride.getSExtValue();
+  int64_t lastRow = extent / width - 1;
+  return step >= width && lastRow * step + width - 1 <= INT32_MAX;
+}
+
+// Seed the analysis only for base + r and base + q * stride + r. Applying
+// the same fact to every subtraction would expose split axes to operations
+// such as (q + r) / 2, where the axes cannot be divided independently.
+void PtrAnalysis::seedExpandedRemainder(Value ptr, Location loc,
+                                        OpBuilder &builder) {
+  auto addPtr = ptr.getDefiningOp<triton::AddPtrOp>();
+  if (!addPtr)
+    return;
+
+  Value base = addPtr.getPtr();
+  Value column = addPtr.getOffset();
+  Value row;
+  if (auto rows = base.getDefiningOp<triton::AddPtrOp>()) {
+    base = rows.getPtr();
+    row = rows.getOffset();
+  } else if (auto sum = column.getDefiningOp<arith::AddIOp>()) {
+    row = sum.getLhs();
+    column = sum.getRhs();
+  }
+  if (row && row.getDefiningOp<arith::SubIOp>())
+    std::swap(row, column);
+
+  auto splat = base.getDefiningOp<triton::SplatOp>();
+  auto sub = column.getDefiningOp<arith::SubIOp>();
+  if (!splat || !sub)
+    return;
+  auto expanded = matchExpandedRemSI(sub);
+  auto range = sub.getLhs().getDefiningOp<triton::MakeRangeOp>();
+  if (!expanded || !range || range.getStart() != 0 ||
+      range.getType().getEncoding())
+    return;
+
+  // Complete periods give shape [N / d, d] and strides [0, 1]. Both the
+  // product and the difference are in [0, N), even with overflow flags.
+  Value divisor = expanded->div.getRhs();
+  APInt d;
+  if (!matchPattern(divisor, m_ConstantInt(&d)) || !d.isStrictlyPositive() ||
+      range.getEnd() % d.getSExtValue() != 0)
+    return;
+  if (row &&
+      !isSafeRowOffset(row, expanded->div, range.getEnd(), d.getSExtValue()))
+    return;
+
+  PtrState remainder;
+  if (failed(
+          visitOperandRem(sub, sub.getLhs(), divisor, remainder, loc, builder)))
+    return;
+
+  // Keep the scalar base intact, including any wide scalar pointer arithmetic.
+  PtrState scalar;
+  scalar.updatePtrState({}, {}, splat.getSrc(), builder.getIndexAttr(0), loc,
+                        builder);
+  knownPtrs[splat.getSrc()] = std::move(scalar);
+  knownPtrs[column] = std::move(remainder);
+}
+
 LogicalResult PtrAnalysis::visitOperandSub(arith::SubIOp subOp, PtrState &state,
                                            const Location loc,
                                            OpBuilder &builder) {
@@ -1364,12 +1440,12 @@ LogicalResult PtrAnalysis::visitOperandExtSI(arith::ExtSIOp extOp,
   return success();
 }
 
-LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
-                                           PtrState &state, const Location loc,
-                                           OpBuilder &builder) {
+LogicalResult PtrAnalysis::visitOperandRem(Operation *op, Value dividend,
+                                           Value divisor, PtrState &state,
+                                           Location loc, OpBuilder &builder) {
   if (!state.isEmpty()) {
     LLVM_DEBUG({
-      remOp.emitError(
+      op->emitError(
           "PtrAnalysis: PtrState should be empty when visiting remsi");
     });
     return failure();
@@ -1380,33 +1456,31 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
   });
 
   PtrState rhsState;
-  if (visitOperand(remOp.getRhs(), rhsState, loc, builder).failed()) {
+  if (visitOperand(divisor, rhsState, loc, builder).failed()) {
     return failure();
   }
 
   if (!rhsState.isScalar() || rhsState.hasSource()) {
     LLVM_DEBUG({
-      remOp.emitRemark("PtrAnalysis: only support cases when rhs of remainder "
-                       "contains scalar");
+      op->emitRemark("PtrAnalysis: expected a scalar remainder divisor");
     });
     return failure();
   }
 
-  if (visitOperand(remOp.getLhs(), state, loc, builder).failed()) {
+  if (visitOperand(dividend, state, loc, builder).failed()) {
     return failure();
   }
 
   bool hasAnnotation = optimizeDynamicOffset;
 
   auto zeroAttr = builder.getIndexAttr(0);
-  auto oneAttr = builder.getIndexAttr(1);
   auto divisorAttr = rhsState.offset;
 
   auto staticOffset = getIntAttr(state.offset);
   if ((!staticOffset.has_value() || !isMultiple(state.offset, divisorAttr)) &&
       !hasAnnotation) {
     LLVM_DEBUG({
-      remOp.emitRemark(
+      op->emitRemark(
           "PtrAnalysis: dynamic offset before REMSI, adding annotation");
     });
     return failure();
@@ -1414,7 +1488,7 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
 
   if (!getIntAttr(divisorAttr).has_value()) {
     LLVM_DEBUG({
-      remOp.emitError("PtrAnalysis: do not support dynamix divisor in REMSI.");
+      op->emitError("PtrAnalysis: unsupported dynamic remainder divisor");
     });
     return failure();
   }
@@ -1423,8 +1497,7 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
   for (auto info : state.stateInfo) {
     if (!getIntAttr(info.stride).has_value()) {
       LLVM_DEBUG({
-        remOp.emitError(
-            "PtrAnalysis: do not support dynamix stride before REMSI.");
+        op->emitError("PtrAnalysis: unsupported dynamic stride before REMSI");
       });
       return failure();
     }
@@ -1432,8 +1505,7 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
     if (!isMultiple(divisorAttr, info.shape) &&
         !isMultiple(info.shape, divisorAttr)) {
       LLVM_DEBUG({
-        remOp.emitError(
-            "PtrAnalysis: do not support dynamix stride before REMSI.");
+        op->emitError("PtrAnalysis: incompatible shape and remainder divisor");
       });
     }
 
@@ -1450,8 +1522,7 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
       auto staticNonContiguousSize = getIntAttr(nonContiguousSize);
       if (!staticNonContiguousSize.has_value()) {
         LLVM_DEBUG({
-          remOp.emitError(
-              "PtrAnalysis: do not support dynamix size before REMSI.");
+          op->emitError("PtrAnalysis: unsupported dynamic size before REMSI");
         });
         return failure();
       }
@@ -1462,9 +1533,7 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
       newStateInfo.emplace_back(info.stride, contiguousSize, info.dimIndex);
     } else {
       LLVM_DEBUG({
-        remOp.emitError("PtrAnalysis: stride that are not divisible by REMSI "
-                        "are not allowed "
-                        "to precede REMSI");
+        op->emitError("PtrAnalysis: incompatible stride and remainder divisor");
       });
       return failure();
     }
@@ -1659,7 +1728,7 @@ LogicalResult PtrAnalysis::visitOperand(Value operand, PtrState &state,
   } else if (auto op = operand.getDefiningOp<arith::ConstantOp>()) {
     return visitOperandConstSplat(op, state, loc, builder);
   } else if (auto op = operand.getDefiningOp<arith::RemSIOp>()) {
-    return visitOperandRem(op, state, loc, builder);
+    return visitOperandRem(op, op.getLhs(), op.getRhs(), state, loc, builder);
   } else if (auto op = operand.getDefiningOp<arith::DivSIOp>()) {
     return visitOperandDiv(op, state, loc, builder);
   } else if (auto op = operand.getDefiningOp<arith::ExtSIOp>()) {

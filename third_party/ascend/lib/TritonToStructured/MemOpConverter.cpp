@@ -295,7 +295,10 @@ LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
 
   MemOpTransformer tf(MemOpTransformer::MemType::load, optimizeDynamicOffset);
 
-  auto newPtr = tf.createNewPtr(oldPtr, loc, rewriter);
+  // A repeated remainder is loaded once and broadcast to the original lanes.
+  bool allowBroadcast = !op.getIsVolatile() && !oldMask && !oldOther &&
+                        op.getBoundaryCheck().empty();
+  auto newPtr = tf.createNewPtr(oldPtr, loc, rewriter, allowBroadcast);
   auto newMask = tf.createNewMask(oldMask, loc, rewriter);
   auto newOther = tf.createNewOther(oldOther, loc, rewriter);
 
@@ -580,8 +583,11 @@ Value MemOpTransformer::materializeImplicitPermute(Value srcTensor,
 }
 
 Value MemOpTransformer::createNewPtr(Value oldPtr, const Location loc,
-                                     PatternRewriter &rewriter) {
+                                     PatternRewriter &rewriter,
+                                     bool enableExpandedRemainder) {
   TritonToStructured::PtrAnalysis ptrAnalysis(optimizeDynamicOffset);
+  if (enableExpandedRemainder)
+    ptrAnalysis.seedExpandedRemainder(oldPtr, loc, rewriter);
 
   LLVM_DEBUG({
     llvm::dbgs() << "----------------------------------------------\n";

@@ -216,8 +216,13 @@ jobs:
           fi
 
           ccache --zero-stats
-          NUM_PROCS=$(( $(nproc) / 3 ))
-          if [ "$NUM_PROCS" -lt 1 ]; then NUM_PROCS=1; fi
+          source .github/workflows/build/cgroup-resources.sh
+          NUM_PROCS=$(cg_cpus)
+          MEM_JOBS=$(cg_mem_bytes | awk '{print int($1 / (2500 * 1024 * 1024))}')
+          if (( NUM_PROCS > MEM_JOBS )); then NUM_PROCS=$MEM_JOBS; fi
+          if (( NUM_PROCS > 32 )); then NUM_PROCS=32; fi
+          if (( NUM_PROCS < 1 )); then NUM_PROCS=1; fi
+          echo "Building with MAX_JOBS=$NUM_PROCS"
           if [ -f setup_ascend.py ]; then
             SETUP_DIR="./"
             SETUP_PY="setup_ascend.py"

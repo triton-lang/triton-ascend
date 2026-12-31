@@ -158,6 +158,9 @@ static void simplifyRangeMask(arith::DivSIOp op) {
     return rewriter.create<arith::ConstantOp>(
         loc, DenseIntElementsAttr::get(divisor.getType(), v));
   };
+  // Select analysis needs divsi to recognize continuous masks such as
+  // base + arange(0, N) / N < bound. Only reduce a paired div/rem.
+  bool matchedRemainder = false;
   for (Operation *user : llvm::make_early_inc_range(range->getUsers())) {
     auto rem = dyn_cast<arith::RemSIOp>(user);
     if (!rem || rem.getLhs() != op.getLhs() || rem.getRhs() != op.getRhs())
@@ -165,7 +168,11 @@ static void simplifyRangeMask(arith::DivSIOp op) {
     rewriter.setInsertionPoint(rem);
     rewriter.replaceOpWithNewOp<arith::AndIOp>(
         rem, rem.getLhs(), constant(rem.getLoc(), value - 1));
+    matchedRemainder = true;
   }
+  if (!matchedRemainder)
+    return;
+
   rewriter.setInsertionPoint(op);
   rewriter.replaceOpWithNewOp<arith::ShRUIOp>(
       op, op.getLhs(), constant(op.getLoc(), APInt(32, value.logBase2())));

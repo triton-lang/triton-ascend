@@ -33,6 +33,24 @@ module {
     tt.return %a, %b, %c, %d, %e, %f : tensor<16xi1>, tensor<16xi32>, tensor<16xi1>, tensor<16xi32>, tensor<16xi1>, tensor<16xi32>
   }
 
+  // An unrelated remainder must not cause a standalone quotient to be
+  // rewritten before select analysis sees the runtime bounds check.
+  // CHECK-LABEL: tt.func @runtime_scalar_quotient
+  // CHECK: %[[Q:.*]] = arith.divsi
+  // CHECK: %[[SUM:.*]] = arith.addi {{.*}}, %[[Q]]
+  // CHECK: arith.cmpi slt, %[[SUM]],
+  // CHECK: arith.remsi
+  tt.func @runtime_scalar_quotient(%base: tensor<4xi32>, %bound: tensor<4xi32>) -> (tensor<4xi1>, tensor<4xi32>) {
+    %x = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+    %four = arith.constant dense<4> : tensor<4xi32>
+    %two = arith.constant dense<2> : tensor<4xi32>
+    %q = arith.divsi %x, %four : tensor<4xi32>
+    %sum = arith.addi %base, %q : tensor<4xi32>
+    %mask = arith.cmpi slt, %sum, %bound : tensor<4xi32>
+    %other = arith.remsi %x, %two : tensor<4xi32>
+    tt.return %mask, %other : tensor<4xi1>, tensor<4xi32>
+  }
+
   // A short trailing broadcast must stay flat when the whole index vector
   // survives. Scalar lookups should still read the original masked load.
   // CHECK-LABEL: tt.func @masked_page_indices

@@ -271,16 +271,6 @@ jobs:
             obsutil/obsutil cp -f "$f" "${OBS_DIR}"
           done
 
-          # Regenerate index.html from every .whl currently in the directory
-          # (non-recursive, short format), keeping only the basenames.
-          obsutil/obsutil ls "${OBS_DIR}" -d -s -limit=0 \
-            | grep -oE '[^/]+\.whl$' \
-            | sort -u > files.txt
-          while IFS= read -r f; do
-            printf "<a href='%s'>%s</a><br />\n" "$f" "$f"
-          done < files.txt > index.html
-          obsutil/obsutil cp index.html "${OBS_DIR}"
-
   Upload-Npuir:
     name: Extract and upload npuir payload
     # Opt-in via the upload_npuir boolean input. format() renders the input as

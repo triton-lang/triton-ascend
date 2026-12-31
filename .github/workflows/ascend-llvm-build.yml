@@ -115,6 +115,7 @@ jobs:
         fi
 
     - name: Set up Python
+      if: matrix.config.target-os == 'ubuntu'
       shell: bash
       run: |
         if command -v python3 2>/dev/null; then
@@ -128,6 +129,7 @@ jobs:
         fi
 
     - name: Install Prerequisites
+      if: matrix.config.target-os == 'ubuntu'
       shell: bash
       run: |
         python3 -m pip install cmake ninja sccache
@@ -144,8 +146,10 @@ jobs:
         apt-get install -y lld-15
         update-alternatives --install /usr/bin/lld lld /usr/bin/lld-15 100
 
-    - name: Enable Cache
-      uses: actions/cache@v4
+    - name: Restore LLVM compiler cache
+      id: sccache
+      if: matrix.config.target-os == 'ubuntu'
+      uses: actions/cache/restore@v4
       with:
         path: ${{ env.SCCACHE_DIR }}
         key: ${{ matrix.config.target-os }}-${{ matrix.config.arch }}-${{ env.short_llvm_commit_hash }}-${{ env.patch_hash }}
@@ -181,13 +185,16 @@ jobs:
 
         tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
 
-    - name: Ensure sccache dir exists
-      if: matrix.config.target-os == 'almalinux'
-      env:
-        SCCACHE_DIR_PATH: ${{ env.SCCACHE_DIR }}
-      run: |
-        mkdir -p "${SCCACHE_DIR_PATH}"
-        touch "${SCCACHE_DIR_PATH}/.gitkeep"
+    - name: Save LLVM compiler cache
+      if: >-
+        matrix.config.target-os == 'ubuntu' && github.event_name == 'push' && github.ref_type == 'branch' &&
+        (github.ref_name == github.event.repository.default_branch ||
+         startsWith(github.ref_name, 'release/') || endsWith(github.ref_name, '-dev')) &&
+        steps.sccache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.SCCACHE_DIR }}
+        key: ${{ steps.sccache.outputs.cache-primary-key }}
 
     - name: Build LLVM Image (AlmaLinux)
       if: matrix.config.target-os == 'almalinux'
@@ -205,15 +212,13 @@ jobs:
       if: matrix.config.target-os == 'almalinux'
       shell: bash
       env:
-        SCCACHE_DIR_PATH: ${{ env.SCCACHE_DIR }}
         LLVM_INSTALL_DIR: ${{ env.llvm_install_dir }}
       run: |
-        rm -rf "${SCCACHE_DIR_PATH}" "${LLVM_INSTALL_DIR}"
+        rm -rf "${LLVM_INSTALL_DIR}"
         tar xzf llvm.tar.gz
         mv install "${LLVM_INSTALL_DIR}"
         tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
-        tar xzf sccache.tar.gz
-        rm -f llvm.tar.gz sccache.tar.gz
+        rm -f llvm.tar.gz
 
     - name: Upload Build Artifacts
       uses: actions/upload-artifact@v4
@@ -245,4 +250,5 @@ jobs:
         obsutil/obsutil cp -u "${{ env.llvm_install_dir }}.tar.gz" obs://triton-ascend-artifacts/llvm-builds/
 
     - name: Dump Sccache Statistics
+      if: matrix.config.target-os == 'ubuntu'
       run: sccache --show-stats

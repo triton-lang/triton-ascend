@@ -45,16 +45,17 @@ jobs:
       - name: Add git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Cache build dependencies
-        uses: actions/cache@v4
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: .github/workflows/scripts/triton-deps-cache-key.sh
+
+      - name: Restore build dependencies
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.triton/llvm
             ~/.triton/json
-            ~/.triton/nvidia
-            ~/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann9.1.0-ubuntu22.04-950-py3.12-tla-${{ hashFiles('cmake/llvm-hash.txt', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/patch/llvm_patch_*.patch') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann9.1.0-ubuntu22.04-950-py3.12-tla-
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Download and install Bisheng compiler
         shell: bash

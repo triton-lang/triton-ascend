@@ -36,17 +36,6 @@ jobs:
       - name: Add git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Cache build dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.triton/llvm
-            ~/.triton/json
-            ~/.triton/nvidia
-            ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-910b-py3.11-dcv-${{ hashFiles('cmake/llvm-hash.txt', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/llvm_patch/*.patch') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-910b-py3.11-dcv
-
       - name: Checkout base
         uses: actions/checkout@v4
         with:
@@ -61,6 +50,18 @@ jobs:
           fetch-depth: 0
           submodules: "true"
           path: pr
+
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: pr/.github/workflows/scripts/triton-deps-cache-key.sh base
+
+      - name: Restore build dependencies for the base build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Build triton-ascend base
         shell: bash
@@ -157,6 +158,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Use the workflow revision of the key script even when a manual run targets an older PR.
+      - name: Checkout workflow script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/workflows/scripts
+          persist-credentials: false
+
       - name: Checkout PR
         uses: actions/checkout@v4
         with:
@@ -204,15 +212,17 @@ jobs:
           python3.12 -m pip install pytest==8.3.5 einops==0.8.1
           python3.12 -c 'import torch, torch_npu, numpy, packaging; print("Mojo import dependencies are available")'
 
-      - name: Cache Mojo build dependencies
-        uses: actions/cache@v4
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: .github/workflows/scripts/triton-deps-cache-key.sh pr
+
+      - name: Restore build dependencies
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.triton/llvm
             ~/.triton/json
-            ~/.triton/nvidia
-            ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann9.1.0-ubuntu22.04-950-py3.12-dcv-mojo-${{ hashFiles('pr/cmake/llvm-hash.txt', 'pr/cmake/json-version.txt', 'pr/cmake/nvidia-toolchain-version.json', 'pr/third_party/ascend/patch/llvm_patch_*.patch') }}
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Install Bisheng compiler
         shell: bash

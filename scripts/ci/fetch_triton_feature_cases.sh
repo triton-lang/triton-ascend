@@ -10,23 +10,6 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     echo "::add-mask::$TRITON_AUTOMATION_TOKEN"
 fi
 
-read -r -a suites <<< "${SUITES//$'\n'/ }"
-if (( ${#suites[@]} == 0 )); then
-    echo "Select at least one TritonAutomation suite" >&2
-    exit 1
-fi
-paths=()
-for suite in "${suites[@]}"; do
-    if [[ ! "$suite" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
-        echo "Expected a suite directory name under testcase/tritonfeaturecases" >&2
-        exit 1
-    fi
-    paths+=("testcase/tritonfeaturecases/$suite")
-done
-if [[ " ${suites[*]} " == *" triton_community_cases "* ]]; then
-    echo "community=true" >> "$GITHUB_OUTPUT"
-fi
-
 checkout=$(mktemp -d "$RUNNER_TEMP/triton-automation.XXXXXXXX")
 echo "checkout=$checkout" >> "$GITHUB_OUTPUT"
 cd "$checkout"
@@ -43,13 +26,29 @@ if [[ "$(git remote get-url origin)" != "$repo_url" ]]; then
     echo "Private checkout requires the GitCode HTTPS origin" >&2
     exit 1
 fi
-git sparse-checkout set --cone -- "${paths[@]}"
 export GIT_TERMINAL_PROMPT=0
 # Restrict authentication to GitCode, including lazy fetches during checkout.
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=''
 export GIT_CONFIG_KEY_1=credential.https://gitcode.com.helper
 export GIT_CONFIG_VALUE_1='!f() { if [ "$1" = get ]; then printf "username=oauth2\npassword=%s\n" "$TRITON_AUTOMATION_TOKEN"; fi; }; f'
-git fetch --quiet --no-tags --depth=1 --filter=blob:none -- origin "refs/heads/$CASES_BRANCH"
+if [[ "${RESOLVE_CASES_REV:-false}" == true ]]; then
+    ref=$(git ls-remote --exit-code origin "refs/heads/$CASES_BRANCH")
+    revision=${ref%%$'\t'*}
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+    echo "revision=$revision" >> "$GITHUB_OUTPUT"
+    exit 0
+fi
+
+read -r -a directories <<< "$CASE_DIRECTORIES"
+(( ${#directories[@]} > 0 ))
+paths=()
+for directory in "${directories[@]}"; do
+    [[ "$directory" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]
+    paths+=("testcase/tritonfeaturecases/$directory")
+done
+git sparse-checkout set --cone -- "${paths[@]}"
+[[ "$CASES_REV" =~ ^[0-9a-f]{40}$ ]]
+git fetch --quiet --no-tags --depth=1 --filter=blob:none -- origin "$CASES_REV"
 git checkout --quiet --detach FETCH_HEAD
 for path in "${paths[@]}"; do
     if [[ ! -d "$path" || -L "$path" ]]; then

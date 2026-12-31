@@ -146,6 +146,15 @@ add_triton_plugin(TritonAscend
   MLIRAVEDialect
 )
 
+# The pinned AscendNPU-IR predates the TLA Schedule builders. Enable
+# them when the selected standalone IR tree provides the dialect and API.
+if(TARGET BiShengIRScheduleDialect AND
+   EXISTS "${ASCENDNPU_IR_SRC_DIR}/bishengir/include/bishengir/Dialect/HIVM/IR/TLASchedule.h")
+  add_dependencies(TritonAscend BiShengIRScheduleIncGen)
+  target_link_libraries(TritonAscend PUBLIC BiShengIRScheduleDialect)
+  target_compile_definitions(TritonAscend PRIVATE TRITON_ASCEND_HAS_TLA_SCHEDULE=1)
+endif()
+
 option(TRITON_ENABLE_COVERAGE_LLVM_COV "Enable code llvm-cov coverage tool for Ascend plugin " OFF)
 if(TRITON_ENABLE_COVERAGE_LLVM_COV)
   message(STATUS "Enabling llvm-cov coverage tool flags for TritonAscend")

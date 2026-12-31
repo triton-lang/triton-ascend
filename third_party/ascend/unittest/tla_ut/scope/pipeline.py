@@ -1,5 +1,6 @@
 """Pipeline lowering, experimental diagnostics and staged copies on A5."""
 import linecache
+import re
 
 import pytest
 import torch
@@ -55,6 +56,7 @@ def _signature(mix):
     (False, False, ()),
     (True, False, ()),
     (True, True, ()),
+    (True, False, ("--enable-tla-schedule=false", )),
     (True, False, ("--enable-tla-cv-pipelining=false", )),
 ])
 def test_ir(mix, single, extra):
@@ -69,14 +71,62 @@ def test_ir(mix, single, extra):
     # Auto synchronization is required even with no surviving preload stages.
     features = ascend_ir.get_tla_kernel_features(module)
     assert features.uses_pipeline
-    assert features.pipeline_preload == (not single and not extra)
+    preload = not single and "--enable-tla-cv-pipelining=false" not in extra
+    assert features.pipeline_preload == preload
     assert infer_sync_options(features, None, extra) == ()
     text = str(lower_offline(module, ctx))
     assert "tla.pipeline" not in text
-    assert text.count("hivm.cv_pipelined_loop") == int(not single and not extra)
-    assert text.count("hivm.preload_num") == (2 if not single and not extra else 0)
+    assert "sched.pipeline" not in text
+    assert text.count("hivm.cv_pipelined_loop") == int(preload)
+    assert text.count("hivm.preload_num") == (2 if preload else 0)
     if mix:
         assert 'mix_mode = "mix"' in text
+
+
+@tla.jit
+def shared_offset_copy(X, Y, count):
+    for i in tla.pipeline(count):
+        tile = tla.alloc((16, 16), tl.float16, space="ub")
+        with tla.scope.cube().task("load", stage=0):
+            l1 = tla.alloc((1, 1, 16, 16), tl.float16, space="l1")
+            tla.load_gm_to_l1(tla.view(X + i * 256, (16, 16)), l1)
+            tla.copy_l1_to_ub(l1, tile)
+        with tla.scope.vector().task("store", stage=0):
+            if tla.sub_block_id() == 0:
+                tla.store_ub_to_gm(tile, tla.view(Y + i * 256, (16, 16)))
+
+
+@pytest.mark.parametrize("mix", [False, True])
+def test_direct_schedule(mix):
+    options = Options()
+    options.npuir_extra_options = ("--enable-tla-schedule=true", )
+    fn = shared_offset_copy if mix else staged_copy
+    constants = {} if mix else {"MIX": False, "SINGLE": False, "INVALID": ""}
+    ctx = make_context()
+    if not hasattr(ascend_ir.tla_builder, "create_tla_pipeline"):
+        with pytest.raises(CompilationError, match="requires a Triton build with AscendNPU-IR Schedule support"):
+            ast_to_ttir(fn, _signature(mix), constants, ctx, options)
+        return
+
+    module = ast_to_ttir(fn, _signature(mix), constants, ctx, options)
+    assert module.verify()
+    # Check before the TTIR pipeline and again at the backend boundary.
+    for text in (str(module), str(lower_offline(module, ctx))):
+        assert text.count("sched.pipeline") == 1
+        assert "hivm.preload_num" not in text and "hivm.cv_pipelined_loop" not in text
+        stages = [line for line in text.splitlines() if "sched.stage " in line]
+        if mix:
+            # Two tasks share a buffer at offset 0 but retain their own placement.
+            assert len(stages) == 2
+            assert "offset 0" in stages[0] and "#hivm.tcore_type<CUBE>" in stages[0]
+            assert "offset 0" in stages[1] and "#hivm.tcore_type<VECTOR>" in stages[1]
+            shared, = re.findall(r"writes\((%\w+) :", stages[0])
+            assert f"reads({shared} :" in stages[1]
+        else:
+            # Both iterations of the static range emit a distinct load task.
+            assert re.findall(r"sched.stage offset (\d+)", text) == ["0", "0", "1"]
+    features = ascend_ir.get_tla_kernel_features(module)
+    assert features.uses_pipeline and features.pipeline_preload
 
 
 @pytest.mark.parametrize("invalid,message", [("nested", "direct children"), ("carry", "loop-carried values")])

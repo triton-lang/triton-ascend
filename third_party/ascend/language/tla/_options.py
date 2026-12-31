@@ -52,6 +52,10 @@ def preload_override(argv):
     return _flag_override(_PRELOAD_OPTION, argv)
 
 
+def schedule_enabled(argv):
+    return _flag_override("enable-tla-schedule", argv) is True
+
+
 def infer_sync_options(features, disable_block_sync, argv):
     manual_intra = features.has_intra_core_sync
     intra = _flag_override(_INTRA, argv)

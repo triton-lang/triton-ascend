@@ -401,8 +401,8 @@ def get_llvm_system_suffix(helper_args: BuildHelperArgs):
     elif system == "Darwin":
         system_suffix = f"macos-{arch}"
     elif system == "Linux":
-        if arch == "arm64" and is_linux_os("almalinux"):
-            system_suffix = "almalinux-arm64"
+        if arch in ("x64", "arm64")  and is_linux_os("almalinux"):
+            system_suffix = f"almalinux-{arch}"
         elif arch == "arm64":
             system_suffix = "ubuntu-arm64"
         elif arch == "x64":

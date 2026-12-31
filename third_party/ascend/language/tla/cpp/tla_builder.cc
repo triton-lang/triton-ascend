@@ -2045,8 +2045,8 @@ void init_tla_builder(py::module_ &&m) {
           "create_hivm_load_mx_scale",
           [](TLABuilder &self, Value src, Value dst, bool isTransposed) {
             checkDmaBuffers(src, dst);
-            self.create<hivm::LoadMXScaleOp>(TypeRange{}, src, dst,
-                                             isTransposed);
+            self.create<hivm::LoadMXScaleOp>(
+                TypeRange{}, src, dst, isTransposed, /*pre_alloc=*/nullptr);
           },
           py::arg("src"), py::arg("dst"), py::arg("is_transposed") = false)
       .def("create_scope_op",

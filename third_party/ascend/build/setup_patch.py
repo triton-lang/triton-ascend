@@ -294,7 +294,6 @@ def _apply_triton_ascend_patch():
             raise RuntimeError(f"patch({patch}) has no file sections.")
         checkout_file(patch_files)
         _apply_patch(str(patch))
-    _apply_npuir_patch()
 
 
 def _print_patch_restore_warning():

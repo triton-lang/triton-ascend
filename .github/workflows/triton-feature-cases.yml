@@ -199,6 +199,8 @@ jobs:
           INVENTORY_REV: 5e83275f01fee245b97c4e60cbc9511b4647555c
           GIT_TERMINAL_PROMPT: '0'
         run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
           if [[ "$RUN_COMMUNITY" == 'true' ]]; then
             # The runner syncs RUNNER_TEMP between steps and cannot copy venv symlinks.
             COMMUNITY_WORK=$(mktemp -d /tmp/triton-community.XXXXXXXX)
@@ -209,13 +211,23 @@ jobs:
             git -C "$COMMUNITY_WORK" fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$INVENTORY_REV"
             git -C "$COMMUNITY_WORK" show "$INVENTORY_REV:workspace/docs/TA_3.10_回归用例清单.xlsx" > "$COMMUNITY_WORK/inventory.xlsx"
             "$PYTHON" -m pip install openpyxl==3.1.5
-            "$PYTHON" -m venv --system-site-packages "$COMMUNITY_WORK/venv"
-            "$COMMUNITY_WORK/venv/bin/python" -m pip install pytest pytest-xdist numpy==1.26.4 scipy==1.16.3
+            # Resolve the community stack separately from the image's profiler and simulator.
+            "$PYTHON" -m venv "$COMMUNITY_WORK/venv"
+            community_python="$COMMUNITY_WORK/venv/bin/python"
+            "$community_python" -I -m pip install pytest pytest-xdist numpy==1.26.4 scipy==1.16.3 'pandas<3'
+            "$community_python" -I -m pip check
+            # Keep the resolved packages first on sys.path and reuse the built wheel and NPU runtime.
+            "$PYTHON" -m venv --without-pip --system-site-packages "$COMMUNITY_WORK/venv"
+            "$community_python" - <<'PY'
+          import numpy, pandas, scipy, torch, torch_npu, triton
+
+          print(f"Community runtime: numpy={numpy.__version__}, scipy={scipy.__version__}, pandas={pandas.__version__}")
+          if (numpy.__version__, scipy.__version__) != ("1.26.4", "1.16.3"):
+              raise SystemExit("Community runtime did not load the inventory's NumPy and SciPy versions")
+          PY
             echo "TA 3.10 inventory commit: $INVENTORY_REV" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          source /usr/local/Ascend/cann/set_env.sh
-          export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
           cd "$CASES_CHECKOUT/testcase/tritonfeaturecases"
           "$PYTHON" "$GITHUB_WORKSPACE/scripts/ci/run_triton_feature_cases.py"
 

@@ -1,13 +1,56 @@
 """Run selected TritonAutomation pytest suites from testcase/tritonfeaturecases."""
 import os
+import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 import torch
 import torch_npu  # noqa: F401
+
+
+# JUnit errors contain private source lines. Only emit dependency identifiers.
+PUBLIC_MODULE = r"(?:triton|numpy|scipy|pandas|torch|torch_npu)(?:\.[A-Za-z_]\w*)*"
+IMPORT_ERROR = re.compile(
+    rf"^(?:E\s+)?(?:ImportError: cannot import name '([A-Za-z_]\w*)' from '({PUBLIC_MODULE})'"
+    rf"|ModuleNotFoundError: No module named '({PUBLIC_MODULE})')", re.MULTILINE)
+OPTIONAL_COMMUNITY_IMPORTS = {
+    "triton._internal_testing.is_hip_gfx11",
+    "triton._internal_testing.is_hip_gfx12",
+    "triton.tools.triton_to_gluon_translater",
+}
+
+
+def public_import_errors(message):
+    return {module or f"{package}.{symbol}" for symbol, package, module in IMPORT_ERROR.findall(message)}
+
+
+def write_summary(message):
+    print(message, flush=True)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+        print(message, file=stream)
+
+
+def community_collection_skips(suite, python, options, nodes):
+    # A single uncollectable explicit node can abort pytest before any healthy tests run.
+    # Probe all selected nodes once, without starting xdist workers or running test bodies.
+    print(f"Checking collection of {len(nodes)} community entries", flush=True)
+    arguments = [*options, "--collect-only", "--rootdir=.", "-o", "junit_family=xunit1", "--", *nodes]
+    status, report = run_pytest(suite, python, arguments)
+    blocked = {}
+    if status in (1, 2, 4) and report is not None:
+        for case in report.findall("testcase"):
+            error = case.find("error[@message='collection failure']")
+            if case.get("classname") or not case.get("file") or error is None:
+                continue
+            # Only the final exception explains why collection stopped.
+            last_line = (error.text or "").rstrip().rpartition("\n")[2]
+            for reason in public_import_errors(last_line) & OPTIONAL_COMMUNITY_IMPORTS:
+                blocked[case.attrib["file"]] = reason
+    return blocked
 
 
 def pytest_batches(suite):
@@ -38,17 +81,29 @@ def pytest_batches(suite):
     if not any(groups.values()):
         raise ValueError(f"No retained entries for {suite} on {branch} in the TA 3.10 inventory")
 
-    for mode, nodes in groups.items():
+    python = str(work / "venv/bin/python")
+    options = ["--device=npu", "--import-mode=importlib"]
+    blocked = community_collection_skips(suite, python, options, [node for nodes in groups.values() for node in nodes])
+    for mode, selected in groups.items():
+        nodes = []
+        reasons = Counter()
+        for node in selected:
+            reason = blocked.get(node.partition("::")[0])
+            if reason:
+                reasons[reason] += 1
+            else:
+                nodes.append(node)
+        if reasons:
+            details = ", ".join(f"{reason} ({count})" for reason, count in sorted(reasons.items()))
+            write_summary(f"{suite} ({mode}): skipped {len(selected) - len(nodes)}/{len(selected)} inventory entries "
+                          f"due to unavailable imports: {details}. Remaining entries: {len(nodes)}.")
         if nodes:
-            options = ["--device=npu", "--import-mode=importlib"]
-            if mode == "-n 16":
-                options.extend(["-n", "16", "--max-worker-restart=0"])
+            workers = ["-n", "16", "--max-worker-restart=0"] if mode == "-n 16" else []
             label = f"{suite} ({mode}, {len(nodes)} entries)"
-            yield label, str(work / "venv/bin/python"), [*options, "--", *nodes]
+            yield label, python, [*options, *workers, "--", *nodes]
 
 
-def run_batch(suite, label, python, arguments):
-    print(f"Running {label}", flush=True)
+def run_pytest(suite, python, arguments):
     with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         report = Path(temp) / "results.xml"
         env = dict(os.environ, TMPDIR=temp)
@@ -63,18 +118,28 @@ def run_batch(suite, label, python, arguments):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
         )
-        status = result.returncode
         try:
-            totals = ElementTree.parse(report).getroot().find("testsuite").attrib
-            counts = ", ".join(f"{key}={int(totals[key])}" for key in ("tests", "failures", "errors", "skipped"))
-            summary = f"{label}: {counts}"
+            suite_xml = ElementTree.parse(report).getroot().find("testsuite")
         except (FileNotFoundError, ElementTree.ParseError):
-            summary = f"{label}: pytest exited with code {status} without a complete report"
-            status = status or 1
-        print(summary)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
-            print(summary, file=stream)
-        return status
+            suite_xml = None
+        return result.returncode, suite_xml
+
+
+def run_batch(suite, label, python, arguments):
+    print(f"Running {label}", flush=True)
+    status, report = run_pytest(suite, python, arguments)
+    if report is None:
+        write_summary(f"{label}: pytest exited with code {status} without a complete report")
+        return status or 1
+    counts = ", ".join(f"{key}={int(report.attrib[key])}" for key in ("tests", "failures", "errors", "skipped"))
+    summary = f"{label}: {counts}"
+    missing = set()
+    for error in report.iter("error"):
+        missing.update(public_import_errors(error.text or ""))
+    if missing:
+        summary += "\nFailed imports: " + ", ".join(sorted(missing))
+    write_summary(summary)
+    return status
 
 
 def main():

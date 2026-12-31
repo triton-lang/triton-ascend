@@ -45,16 +45,16 @@
 - Python版本：3.11（推荐配套版本；支持范围3.10-3.14）
 - TorchNPU版本：2.10.0.post8
 
-在CANN安装完成后，执行以下命令安装torch_npu（该命令会自动安装对应版本的PyTorch）：
+安装 CANN 后，**x86_64** 用户需先从 PyTorch CPU 源安装 CPU 版 PyTorch。**aarch64** 用户可跳过此步骤。
+
+```bash
+pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+```
+
+两种架构均需从 PyPI 安装 TorchNPU。在 aarch64 上，pip 会自动安装配套的 PyTorch。
 
 ```bash
 pip install torch_npu==2.10.0.post8
-```
-
-如果默认源找不到torch_npu，可使用华为云镜像安装：
-
-```bash
-pip install torch_npu==2.10.0.post8 --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
 > torch_npu安装报错时，见[安装常见问题](./installation_guide.md#installation-faq)问题一。

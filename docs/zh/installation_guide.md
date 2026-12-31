@@ -91,7 +91,7 @@ pip install ninja cmake wheel pybind11 # build-time dependencies
 git clone https://github.com/triton-lang/triton-ascend.git
 cd triton-ascend
 git checkout main
-pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
+pip install -e .
 ```
 
 > 提醒：`pip install`传入`--no-build-isolation`参数，可加快无变更构建速度。
@@ -387,13 +387,12 @@ python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
 
-**注**：`pytest_ut`中的门禁用例会随功能开发持续演进并新增，其中部分用例覆盖release版本尚未支持的特性，在release版本上无法通过，属于预期现象。若需跑通全量单元测试，请先安装最新的Nightly（日构建）测试包：
+**注**：`pytest_ut`中的门禁用例会随功能开发持续演进并新增，其中部分用例覆盖release版本尚未支持的特性，在release版本上无法通过，属于预期现象。
+
+运行全量单元测试前，请从[Nightly 包列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中选择并指定版本，避免 pip 选择正式版。以下命令以 `3.6.1.dev2` 为例。
 
 ```bash
-# 若已安装release版本，请先卸载（否则pip可能保持旧版本）
-pip uninstall -y triton-ascend triton
-# 安装最新Nightly包
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
 另外，部分用例依赖三方Python包（例如`einops`、`scipy`），若未安装，相关用例将无法运行，请按需安装，例如：`pip install einops scipy`。
@@ -402,14 +401,15 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 ## 安装常见问题
 
-### 问题一：安装TorchNPU时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”
+### 问题一：安装TorchNPU时出现报错“ERROR: No matching distribution found for torch==2.10.0+cpu”
 
 **解决措施**：
 
-可以尝试手动安装Torch后再安装TorchNPU：
+在 x86_64 上，先安装 CPU 版 PyTorch，再安装 TorchNPU。
 
 ```bash
-pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+pip install torch_npu==2.10.0.post8
 ```
 
 ### 问题二：编译安装Triton Ascend时，如果GCC < 9.4.0，可能报错“ld.lld: error: unable to find library -lstdc++fs”
@@ -437,7 +437,7 @@ Triton Ascend目录被Triton覆盖，导致Triton Ascend功能受损。
 
 ```bash
 pip uninstall triton-ascend triton
-pip install triton-ascend==3.2.1
+pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 ### 问题四：Triton Ascend 3.2.1版本为何新增依赖Triton？

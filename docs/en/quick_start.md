@@ -45,16 +45,16 @@ Determine and install the CANN, Python, and TorchNPU software versions. For the 
 - Python version: 3.11 (recommended; supported range: 3.10-3.14)
 - TorchNPU version: 2.10.0.post8
 
-After CANN is installed, run the following command to install torch_npu (it installs the matching PyTorch version automatically):
+After installing CANN, install the CPU build of PyTorch from the PyTorch CPU index on **x86_64**. Skip this step on **aarch64**.
+
+```bash
+pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+```
+
+On both architectures, install TorchNPU from PyPI. On aarch64, pip also installs the matching PyTorch version.
 
 ```bash
 pip install torch_npu==2.10.0.post8
-```
-
-If torch_npu cannot be found in the default source, install it from the Huawei Cloud mirror:
-
-```bash
-pip install torch_npu==2.10.0.post8 --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
 > If the torch_npu installation fails, see Question 1 in the [Installation FAQ](./installation_guide.md#installation-faq).

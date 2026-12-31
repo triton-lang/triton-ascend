@@ -85,15 +85,11 @@ pip install triton-ascend
 
 ### Nightly Build Installation
 
-We provide weekly-updated nightly test packages. Use the command below to install:
+Choose a version from the [nightly package list](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/) and pin it explicitly so pip does not select a stable release. The following example installs `3.6.1.dev2`.
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
-
-> Note: If a release version of `triton-ascend` is already installed, pip may report `Requirement already satisfied` and keep the old version. Uninstall it first (`pip uninstall -y triton-ascend triton`) or pin the nightly version explicitly.
-
-All nightly packages can be found in the [package list](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/).
 
 > Note: Nightly builds are for testing only and not intended for production.
 
@@ -120,7 +116,7 @@ pip install ninja cmake wheel pybind11 # build-time dependencies
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 git checkout main
-pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
+pip install -e .
 ```
 
 > Tip: Pass `--no-build-isolation` to `pip install` to make nop builds faster.

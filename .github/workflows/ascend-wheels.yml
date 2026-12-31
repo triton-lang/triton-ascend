@@ -190,7 +190,6 @@ jobs:
     timeout-minutes: 120
     env:
       PYTHON: python3
-      PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
     strategy:
       fail-fast: false
       matrix:

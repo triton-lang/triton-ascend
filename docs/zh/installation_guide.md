@@ -389,7 +389,7 @@ python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 
 **注**：`pytest_ut`中的门禁用例会随功能开发持续演进并新增，其中部分用例覆盖release版本尚未支持的特性，在release版本上无法通过，属于预期现象。
 
-运行全量单元测试前，请从[Nightly 包列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中选择并指定版本，避免 pip 选择正式版。以下命令以 `3.6.1.dev2` 为例。
+运行全量单元测试前，请从[Nightly包列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中选择并指定版本，避免pip选择正式版。以下命令以`3.6.1.dev2`为例。
 
 ```bash
 pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
@@ -405,7 +405,7 @@ pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huawei
 
 **解决措施**：
 
-在 x86_64 上，先安装 CPU 版 PyTorch，再安装 TorchNPU。
+在x86_64上，先安装CPU版PyTorch，再安装TorchNPU。
 
 ```bash
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu

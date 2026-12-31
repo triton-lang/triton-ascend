@@ -85,7 +85,7 @@ pip install triton-ascend
 
 ### Nightly包安装
 
-从[Nightly 包列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中选择并指定版本，避免 pip 选择正式版。以下命令以 `3.6.1.dev2` 为例。
+从[Nightly包列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中选择并指定版本，避免pip选择正式版。以下命令以`3.6.1.dev2`为例。
 
 ```bash
 pip install "triton-ascend==3.6.1.dev2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly

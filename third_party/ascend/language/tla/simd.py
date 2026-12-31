@@ -154,6 +154,7 @@ __all__ = [
     "vxor",
     "vmod",
     "vsel",
+    "vargmax_update",
     "vabs",
     "vneg",
     "vnot",
@@ -2932,6 +2933,43 @@ def vsel(mask, true_val, false_val, _semantic=None) -> vector:
     _check_mask(mask, true_val.type.lanes)
     handle = _semantic.builder.create_simd_vsel(mask.handle, true_val.handle, false_val.handle)
     return vector(handle, true_val.type)
+
+
+@builtin
+def vargmax_update(best: vector, best_index: vector, value: vector, index: vector,
+                   _semantic=None) -> tuple[vector, vector]:
+    """
+    Merge two ordered segments' maxima and first indices lane by lane.
+
+    All inputs must be 64-lane registers. Every position in the first
+    segment must precede every position in the second. Ties (including
+    signed zeros) retain the earlier value and index. A NaN wins over
+    any number, and the first NaN wins over later NaNs.
+
+    :param best: First segment's maximum (float32 or int32).
+    :param best_index: First index of ``best`` (int32).
+    :param value: Second segment's maximum, with the same dtype as ``best``.
+    :param index: First index of ``value`` (int32).
+    :return: Updated ``(best, best_index)`` registers.
+    """
+    for name, reg in (("best", best), ("best_index", best_index), ("value", value), ("index", index)):
+        _require_vector(reg, name)
+        if reg.type.lanes != 64:
+            raise ValueError(f"vargmax_update requires a 64-lane {name} register, got {reg.type}")
+    if best.dtype != value.dtype or best.dtype not in (tl.float32, tl.int32):
+        raise ValueError(
+            f"vargmax_update requires matching float32 or int32 values, got {best.dtype} and {value.dtype}")
+    if best_index.dtype != tl.int32 or index.dtype != tl.int32:
+        raise ValueError(f"vargmax_update requires int32 indices, got {best_index.dtype} and {index.dtype}")
+
+    if best.dtype == tl.float32:
+        # Ordered <= is false for a new NaN. Gate the inversion to keep an earlier NaN.
+        best_is_number = vcmp(best, best, op=CMP.EQ, _semantic=_semantic)
+        keep = vcmp(value, best, op=CMP.LE, _semantic=_semantic)
+        take = pnot(keep, mask=best_is_number, _semantic=_semantic)
+    else:
+        take = vcmp(value, best, op=CMP.GT, _semantic=_semantic)
+    return vsel(take, value, best, _semantic=_semantic), vsel(take, index, best_index, _semantic=_semantic)
 
 
 def _unary(name, src, _semantic):

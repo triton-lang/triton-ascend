@@ -29,6 +29,7 @@
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/Utils/DebugUtils.h"
 #include "ascend/include/Utils/Utils.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -1041,6 +1042,13 @@ ReduceSingleCanonicalizer::matchAndRewrite(triton::ReduceOp reduceOp,
   if (reduceOp.getSrcs().size() > 2)
     return rewriter.notifyMatchFailure(
         reduceOp, "only canonicalizes value and value/index reductions");
+  if (reduceOp.getSrcs().size() == 2) {
+    auto params = getReduceWithIndexParams(reduceOp);
+    if (failed(params) || params->withIndexType == ReduceWithIndexType::None) {
+      return rewriter.notifyMatchFailure(
+          reduceOp, "only canonicalizes value and value/index reductions");
+    }
+  }
   auto src = reduceOp.getSrcs()[0];
   auto srcType = cast<RankedTensorType>(src.getType());
   auto srcShape = srcType.getShape();
@@ -1529,33 +1537,55 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
   auto operands = adaptor.getOperands();
-
-  // BiShengIR's VReduce lowering only supports a single value input (or a
-  // value/index pair).  A multi-input `tt.reduce`, such as Welford's
-  // (mean, count, m2) reduction, cannot be represented by that VReduceOp.
-  // Keep the current reduction body, but lower the static rank-1 scalar case
-  // to an explicit scalar loop so it never reaches the variadic VReduce path.
-  if (operands.size() > 2) {
+  auto params = getReduceWithIndexParams(op);
+  bool isReduceWithIndex =
+      succeeded(params) && params->withIndexType != ReduceWithIndexType::None;
+  // BiShengIR's VReduce lowering only supports a single value input or a
+  // value/index pair (argmin/argmax). Lower other multi-input `tt.reduce` ops
+  // (e.g., 2-tuple custom combines or Welford's reduction) to explicit
+  // `scf.for` scalar loops so they never reach the variadic VReduce path.
+  if (operands.size() > 2 || (operands.size() == 2 && !isReduceWithIndex)) {
     auto inputType = dyn_cast<RankedTensorType>(operands.front().getType());
-    if (!inputType || inputType.getRank() != 1 || adaptor.getAxis() != 0 ||
-        ShapedType::isDynamic(inputType.getShape()[0]) ||
-        inputType.getShape()[0] < 1) {
+    int64_t axis = adaptor.getAxis();
+    if (!inputType || inputType.getRank() < 1 || axis < 0 ||
+        axis >= inputType.getRank() || !inputType.hasStaticShape() ||
+        inputType.getShape()[axis] < 1) {
       return rewriter.notifyMatchFailure(
-          op, "multi-input reduce fallback requires static rank-1 axis-0 "
-              "inputs");
+          op, "multi-input reduce fallback requires static-shape inputs with "
+              "valid axis and non-empty reduction dim");
     }
     if (op.getResult().size() != operands.size()) {
       return rewriter.notifyMatchFailure(
           op, "multi-input reduce results do not match input count");
     }
+    // Compute expected output shape with axis removed.
+    SmallVector<int64_t> expectedResultShape;
+    for (int64_t i = 0; i < inputType.getRank(); ++i) {
+      if (i != axis) {
+        expectedResultShape.push_back(inputType.getShape()[i]);
+      }
+    }
+    bool isScalarResult = inputType.getRank() == 1;
 
+    // Verify output types
     for (auto [i, operand] : llvm::enumerate(operands)) {
       auto operandType = dyn_cast<RankedTensorType>(operand.getType());
-      if (!operandType || operandType.getShape() != inputType.getShape() ||
-          op.getResult()[i].getType() != operandType.getElementType()) {
+      if (!operandType || operandType.getShape() != inputType.getShape()) {
         return rewriter.notifyMatchFailure(
-            op, "multi-input reduce fallback requires matching scalar "
-                "results");
+            op, "multi-input reduce operands must have matching shapes");
+      }
+
+      if (isScalarResult) {
+        if (op.getResult()[i].getType() != operandType.getElementType())
+          return rewriter.notifyMatchFailure(
+              op, "1D multi-input reduce requires matching scalar results");
+      } else {
+        auto resType = dyn_cast<RankedTensorType>(op.getResult()[i].getType());
+        if (!resType ||
+            resType.getShape() != ArrayRef<int64_t>(expectedResultShape) ||
+            resType.getElementType() != operandType.getElementType())
+          return rewriter.notifyMatchFailure(
+              op, "N-D multi-input reduce requires matching tensor results");
       }
     }
 
@@ -1566,38 +1596,137 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
           op, "unexpected multi-input reduce combine region");
     }
 
-    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
     Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-    Value upper =
-        rewriter.create<arith::ConstantIndexOp>(loc, inputType.getShape()[0]);
-    SmallVector<Value> initialValues;
-    initialValues.reserve(operands.size());
-    for (Value operand : operands)
-      initialValues.push_back(
-          rewriter.create<tensor::ExtractOp>(loc, operand, zero));
+    Value upper = rewriter.create<arith::ConstantIndexOp>(
+        loc, inputType.getShape()[axis]);
+    if (isScalarResult) {
+      Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      SmallVector<Value> initialValues;
+      initialValues.reserve(operands.size());
+      for (Value operand : operands)
+        initialValues.push_back(
+            rewriter.create<tensor::ExtractOp>(loc, operand, zero));
 
-    auto loop = rewriter.create<scf::ForOp>(
-        loc, one, upper, one, initialValues,
-        [&](OpBuilder &builder, Location loopLoc, Value inductionVar,
-            ValueRange iterArgs) {
-          IRMapping mapping;
-          for (auto [i, operand] : llvm::enumerate(operands)) {
-            Value current = builder.create<tensor::ExtractOp>(loopLoc, operand,
-                                                              inductionVar);
-            mapping.map(reduceBlock->getArgument(i), current);
-            mapping.map(reduceBlock->getArgument(i + operands.size()),
-                        iterArgs[i]);
-          }
-          for (Operation &innerOp : reduceBlock->without_terminator())
-            builder.clone(innerOp, mapping);
+      auto loop = rewriter.create<scf::ForOp>(
+          loc, one, upper, one, initialValues,
+          [&](OpBuilder &builder, Location loopLoc, Value inductionVar,
+              ValueRange iterArgs) {
+            IRMapping mapping;
+            for (auto [i, operand] : llvm::enumerate(operands)) {
+              Value current = builder.create<tensor::ExtractOp>(
+                  loopLoc, operand, inductionVar);
+              mapping.map(reduceBlock->getArgument(i), current);
+              mapping.map(reduceBlock->getArgument(i + operands.size()),
+                          iterArgs[i]);
+            }
+            for (Operation &innerOp : reduceBlock->without_terminator())
+              builder.clone(innerOp, mapping);
 
-          SmallVector<Value> yielded;
-          yielded.reserve(operands.size());
-          for (Value value : reduceBlock->getTerminator()->getOperands())
-            yielded.push_back(mapping.lookup(value));
-          builder.create<scf::YieldOp>(loopLoc, yielded);
-        });
-    rewriter.replaceOp(op, loop.getResults());
+            SmallVector<Value> yielded;
+            yielded.reserve(operands.size());
+            for (Value value : reduceBlock->getTerminator()->getOperands())
+              yielded.push_back(mapping.lookup(value));
+            builder.create<scf::YieldOp>(loopLoc, yielded);
+          });
+      rewriter.replaceOp(op, loop.getResults());
+      return success();
+    }
+    // Lower N-D (rank >= 2) multi-input reductions to nested `scf.for` loops
+    // over the non-reduction dimensions with an inner scalar reduction loop
+    // along `axis`, avoiding `linalg.generic` which is illegal in BiShengIR.
+    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+
+    SmallVector<Value> initialOuts;
+    initialOuts.reserve(operands.size());
+    for (auto [i, operand] : llvm::enumerate(operands)) {
+      auto resType = cast<RankedTensorType>(op.getResult()[i].getType());
+      initialOuts.push_back(rewriter.create<tensor::EmptyOp>(
+          loc, resType.getShape(), resType.getElementType()));
+    }
+
+    SmallVector<Value> outerUppers;
+    outerUppers.reserve(expectedResultShape.size());
+    for (int64_t dimSize : expectedResultShape) {
+      outerUppers.push_back(
+          rewriter.create<arith::ConstantIndexOp>(loc, dimSize));
+    }
+
+    // Recursively build nested `scf.for` loops over all non-reduction dims.
+    auto buildOuterLoops = [&](auto &&self, size_t outDimIdx, OpBuilder &b,
+                               Location curLoc, SmallVector<Value> &outIndices,
+                               ValueRange currentOuts) -> SmallVector<Value> {
+      // Base case: reduce along `axis` for the current output coordinates.
+      if (outDimIdx == expectedResultShape.size()) {
+        SmallVector<Value> initIndices;
+        initIndices.reserve(inputType.getRank());
+        size_t outPos = 0;
+        for (int64_t d = 0; d < inputType.getRank(); ++d) {
+          if (d == axis)
+            initIndices.push_back(zero);
+          else
+            initIndices.push_back(outIndices[outPos++]);
+        }
+
+        SmallVector<Value> initialValues;
+        initialValues.reserve(operands.size());
+        for (Value operand : operands) {
+          initialValues.push_back(
+              b.create<tensor::ExtractOp>(curLoc, operand, initIndices));
+        }
+
+        auto innerLoop = b.create<scf::ForOp>(
+            curLoc, one, upper, one, initialValues,
+            [&](OpBuilder &innerBuilder, Location loopLoc, Value inductionVar,
+                ValueRange iterArgs) {
+              SmallVector<Value> curIndices = initIndices;
+              curIndices[axis] = inductionVar;
+
+              IRMapping mapping;
+              for (auto [i, operand] : llvm::enumerate(operands)) {
+                Value current = innerBuilder.create<tensor::ExtractOp>(
+                    loopLoc, operand, curIndices);
+                mapping.map(reduceBlock->getArgument(i), current);
+                mapping.map(reduceBlock->getArgument(i + operands.size()),
+                            iterArgs[i]);
+              }
+              for (Operation &innerOp : reduceBlock->without_terminator())
+                innerBuilder.clone(innerOp, mapping);
+
+              SmallVector<Value> yielded;
+              yielded.reserve(operands.size());
+              for (Value value : reduceBlock->getTerminator()->getOperands())
+                yielded.push_back(mapping.lookup(value));
+              innerBuilder.create<scf::YieldOp>(loopLoc, yielded);
+            });
+
+        SmallVector<Value> updatedOuts;
+        updatedOuts.reserve(operands.size());
+        for (size_t i = 0; i < operands.size(); ++i) {
+          updatedOuts.push_back(b.create<tensor::InsertOp>(
+              curLoc, innerLoop.getResults()[i], currentOuts[i], outIndices));
+        }
+        return updatedOuts;
+      }
+
+      auto outerLoop = b.create<scf::ForOp>(
+          curLoc, zero, outerUppers[outDimIdx], one, currentOuts,
+          [&](OpBuilder &loopBuilder, Location loopLoc, Value iv,
+              ValueRange iterOuts) {
+            outIndices.push_back(iv);
+            SmallVector<Value> nextOuts = self(self, outDimIdx + 1, loopBuilder,
+                                               loopLoc, outIndices, iterOuts);
+            outIndices.pop_back();
+            loopBuilder.create<scf::YieldOp>(loopLoc, nextOuts);
+          });
+      return SmallVector<Value>(outerLoop.getResults().begin(),
+                                outerLoop.getResults().end());
+    };
+
+    SmallVector<Value> outIndices;
+    outIndices.reserve(expectedResultShape.size());
+    SmallVector<Value> finalResults = buildOuterLoops(
+        buildOuterLoops, 0, rewriter, loc, outIndices, initialOuts);
+    rewriter.replaceOp(op, finalResults);
     return success();
   }
 
@@ -1635,7 +1764,6 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
         b.create<linalg::YieldOp>(loc, results);
       });
 
-  auto params = getReduceWithIndexParams(op);
   if (failed(params)) {
     return rewriter.notifyMatchFailure(op, "meaningless reduce operation");
   } else if (params->withIndexType != ReduceWithIndexType::None) {

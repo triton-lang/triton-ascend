@@ -30,7 +30,7 @@ Supports:
   2. Multi-substage fused launches (``stages_per_launch = 2..8``) executing chunked producer
      waves inside a single ``HcommCcuKernelLaunch`` with double-buffered UB DMA pipelining.
   3. Direct-to-output zero-receiver-copy mode (``publish_ready=False``).
-  4. Chunked single-put exchange mode (``num_chunks = 2..8``) with per-chunk ready cachelines.
+  4. Chunked single-put exchange mode (``num_chunks = 2..16``) with per-chunk ready cachelines.
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ _CHUNK_CONFIG_WORD = 6
 _STEP_CONFIG_WORD = 7
 _READY_SRC_BASE_WORD = 72
 _READY_STRIDE_WORDS = 8  # 64 bytes per ready slot
+_MAX_CHUNKS = 16  # Each chunk uses one bit of the uint16_t CCU_NOTIFY_DONE mask.
 MAX_CCU_WRITE_BYTES = 256 * 1024 * 1024  # CANN CCU_MAX_COMM_DATA
 READY_STRIDE = tl.constexpr(_READY_STRIDE_WORDS)
 _CHUNK_CONFIG = tl.constexpr(_CHUNK_CONFIG_WORD)
@@ -66,17 +67,20 @@ def compute_ready_base_word(num_slices: int) -> int:
 
 
 def plan_chunk_rows(rows: int, row_bytes: int, tile_rows: int, num_chunks: int) -> tuple[int, int]:
-    """Return ``(rows per chunk, actual chunks)`` for a contiguous, tile-aligned put (each ``<= 256 MiB``)."""
-    if type(num_chunks) is not int or not 1 <= num_chunks <= 8:
-        raise ValueError("num_chunks must be an integer in [1, 8]")
+    """Return ``(rows per chunk, actual chunks)`` for a contiguous put.
+
+    Tile alignment may reduce the requested count. The 256 MiB write limit may increase it.
+    """
+    if type(num_chunks) is not int or not 1 <= num_chunks <= _MAX_CHUNKS:
+        raise ValueError(f"num_chunks must be an integer in [1, {_MAX_CHUNKS}]")
     if min(rows, row_bytes, tile_rows) < 1:
         raise ValueError("expected positive rows, row_bytes and tile_rows")
     step = min(rows, triton.cdiv(rows, tile_rows * num_chunks) * tile_rows)
     max_rows = MAX_CCU_WRITE_BYTES // row_bytes
     if step > max_rows:
         step = max_rows // tile_rows * tile_rows
-    if step == 0 or rows > 8 * step:
-        raise ValueError("a peer shard must fit in at most 8 tile-aligned CCU writes")
+    if step == 0 or rows > _MAX_CHUNKS * step:
+        raise ValueError(f"a peer shard must fit in at most {_MAX_CHUNKS} tile-aligned CCU writes")
     return step, triton.cdiv(rows, step)
 
 
@@ -211,8 +215,8 @@ class CcuPipelinedMailbox:
             import torch_npu  # noqa: F401
 
         self.ctx = ctx
-        if type(num_chunks) is not int or not 1 <= num_chunks <= 8:
-            raise ValueError("num_chunks must be an integer in [1, 8]")
+        if type(num_chunks) is not int or not 1 <= num_chunks <= _MAX_CHUNKS:
+            raise ValueError(f"num_chunks must be an integer in [1, {_MAX_CHUNKS}]")
         if chunk_bytes is not None and (num_chunks == 1 or type(chunk_bytes) is not int
                                         or not 1 <= chunk_bytes <= MAX_CCU_WRITE_BYTES):
             raise ValueError("chunk_bytes requires num_chunks > 1 and a size in [1, 256 MiB]")

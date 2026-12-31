@@ -312,6 +312,8 @@ InterleaveStatusOptimization(SmallVector<Operation *> materializeVec) {
       loc, insertSecond.getResult(), newCastOp.getResult());
   // Setting writable is necessary as dst is memref type
   newStoreOp.setWritable(true);
+  newStoreOp->setDiscardableAttrs(
+      materializeVec[0]->getDiscardableAttrDictionary());
 
   // 6. Erase origin materialization
   materializeVec[0]->erase();
@@ -482,6 +484,8 @@ InterleaveStatusWithMaskOptimization(SmallVector<Operation *> materializeVec) {
       loc, newSrcExtractSlice.getResult(), newSubviewOpOfReCast.getResult());
   // Setting writable is necessary as dst is memref type
   newStoreOp.setWritable(true);
+  newStoreOp->setDiscardableAttrs(
+      materializeVec[0]->getDiscardableAttrDictionary());
 
   // 8. Erase origin operation
   materializeVec[0]->erase();

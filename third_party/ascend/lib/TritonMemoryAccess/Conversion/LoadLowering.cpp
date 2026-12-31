@@ -446,6 +446,25 @@ Value loadPadding(LoadOp op, Type element,
   return rewriter.create<arith::ConstantOp>(op.getLoc(), padding);
 }
 
+// Cache policies belong to individual GM transfers. Several loads may
+// share the same view with different policies.
+static void setLoadAttrs(LoadOp op, Operation *transfer, PatternRewriter &rw) {
+  auto cache = op.getCache();
+  if (cache == CacheModifier::CA || cache == CacheModifier::CG ||
+      cache == CacheModifier::CV)
+    transfer->setAttr("cache_modifier",
+                      rw.getStringAttr(stringifyCacheModifier(cache)));
+  if (op.getIsVolatile() && !isa<LLVM::LoadOp>(transfer))
+    transfer->setAttr("isVolatile", rw.getBoolAttr(true));
+  propagateWasBoolToInt8Attr(op, transfer, rw);
+}
+
+void copyFromView(LoadOp op, Value source, Value buffer,
+                  ConversionPatternRewriter &rw) {
+  auto copy = rw.create<memref::CopyOp>(op.getLoc(), source, buffer);
+  setLoadAttrs(op, copy, rw);
+}
+
 FailureOr<Value> emitLoadLane(LoadOp op, LaneAddress addr,
                               ConversionPatternRewriter &rw) {
   Location loc = op.getLoc();
@@ -461,6 +480,7 @@ FailureOr<Value> emitLoadLane(LoadOp op, LaneAddress addr,
     Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
     result = rw.create<memref::LoadOp>(loc, view, ValueRange{zero});
   }
+  setLoadAttrs(op, result.getDefiningOp(), rw);
   result =
       castMemoryElement(result, getElementTypeOrSelf(op.getType()), loc, rw);
   if (!result)
@@ -477,11 +497,12 @@ static FailureOr<Value> loadElement(LoadOp op, const AccessInfo &access,
   return emitLoadLane(op, *addr, rw);
 }
 
-Value copyTileToTensor(Value source, RankedTensorType tile, Location loc,
-                       ConversionPatternRewriter &rw) {
+static Value copyTileToTensor(LoadOp op, Value source, RankedTensorType tile,
+                              ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
   Value buffer = rw.create<memref::AllocOp>(
       loc, MemRefType::get(tile.getShape(), tile.getElementType()));
-  rw.create<memref::CopyOp>(loc, source, buffer);
+  copyFromView(op, source, buffer, rw);
   return rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true);
 }
 
@@ -517,8 +538,7 @@ static LogicalResult emitLoadFromViewImpl(triton::LoadOp op,
     auto createScalarLoad = [&]() -> Value {
       auto load = rewriter.create<memref::LoadOp>(loc, resTy, scalarMemref,
                                                   idxZero.getResult());
-      propagateWasBoolToInt8Attr(op.getOperation(), load.getOperation(),
-                                 rewriter);
+      setLoadAttrs(op, load, rewriter);
       return load.getResult();
     };
     if (!mask) {
@@ -662,9 +682,7 @@ static LogicalResult emitLoadFromViewImpl(triton::LoadOp op,
         ptr, srcOffsets, boundarySizes, loc, rewriter);
     auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
         allocOp, dstOffsets, boundarySizes, loc, rewriter);
-    auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, dstSubview);
-    propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                               rewriter);
+    copyFromView(op, srcSubView, dstSubview, rewriter);
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
@@ -682,9 +700,7 @@ static LogicalResult emitLoadFromViewImpl(triton::LoadOp op,
       op->emitError("meeting unexpected UCC in LoadConverter!");
       return failure();
     }
-    auto copyOp = rewriter.create<memref::CopyOp>(loc, ptr, allocOp);
-    propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                               rewriter);
+    copyFromView(op, ptr, allocOp, rewriter);
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, allocOp);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
@@ -732,9 +748,7 @@ static LogicalResult emitLoadFromViewImpl(triton::LoadOp op,
           makeStridedLinearLayoutMap(srcStrides, srcOffset,
                                      rewriter.getContext()));
       auto castOp = rewriter.create<memref::CastOp>(loc, castType, dstSubView);
-      auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
-      propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                                 rewriter);
+      copyFromView(op, srcSubView, castOp, rewriter);
     }
 
     if (mayImplicitTransposeWithLastAxis) {
@@ -820,7 +834,7 @@ static FailureOr<Value> copyTile(LoadOp op, LoadOp::Adaptor adaptor,
       materializeMemoryPointer(op.getPtr(), adaptor.getPtr(), analysis, rw);
   if (failed(view))
     return failure();
-  return copyTileToTensor(*view, tile, op.getLoc(), rw);
+  return copyTileToTensor(op, *view, tile, rw);
 }
 
 // On buffer-based targets a direct matrix operand can be transferred on

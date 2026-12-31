@@ -173,7 +173,9 @@ void optimizeLoadCopies(ModuleOp moduleOp) {
 // disjoint layout. Check the full view that the rewrite will construct,
 // including when a mask selects only a subview of it.
 static bool canMergeInterleavedStores(ArrayRef<Operation *> stores) {
-  if (stores.size() != 2 || stores[0]->getBlock() != stores[1]->getBlock())
+  if (stores.size() != 2 || stores[0]->getBlock() != stores[1]->getBlock() ||
+      stores[0]->getDiscardableAttrDictionary() !=
+          stores[1]->getDiscardableAttrDictionary())
     return false;
 
   // Both rewrites insert at the second store, where both sets of offsets

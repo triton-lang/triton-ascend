@@ -85,8 +85,8 @@ enum class MatrixLoad { Rows, DynamicPitch, DynamicInner, Gather };
 Value initializeLoadBuffer(Value buffer, Value other, Location loc,
                            ConversionPatternRewriter &rewriter,
                            bool partialCopy = false);
-Value copyTileToTensor(Value source, RankedTensorType tile, Location loc,
-                       ConversionPatternRewriter &rw);
+void copyFromView(LoadOp op, Value source, Value buffer,
+                  ConversionPatternRewriter &rw);
 FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
                                 ptr::PtrAnalysis &analysis,
                                 const AccessInfo &access, MatrixLoad plan,
@@ -107,7 +107,9 @@ LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
                             ptr::PtrAnalysis &analysis,
                             const AccessInfo &access, AccessTarget target,
                             ConversionPatternRewriter &rewriter);
-void storeToView(Value value, Value destination, Location loc,
+void copyToView(StoreOp op, Value buffer, Value destination,
+                ConversionPatternRewriter &rw);
+void storeToView(StoreOp op, Value value, Value destination,
                  ConversionPatternRewriter &rw);
 LogicalResult emitBlockStore(triton::StoreOp op,
                              triton::StoreOp::Adaptor adaptor,

@@ -412,7 +412,7 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
         if (tile.getRank() == 2) {
           Value source = ConverterUtils::makeExtractSliceOp(
               adaptor.getValue(), offsets, sizes, loc, rewriter);
-          storeToView(source, gm, loc, rewriter);
+          storeToView(op, source, gm, rewriter);
           return Value{};
         }
       }
@@ -425,9 +425,9 @@ FailureOr<Value> emitSlices(Op op, typename Op::Adaptor adaptor,
     Value row =
         makeTransferSubview(local, shape, offsets, sizes, loc, rewriter);
     if constexpr (std::is_same_v<Op, LoadOp>)
-      rewriter.create<memref::CopyOp>(loc, gm, row);
+      copyFromView(op, gm, row, rewriter);
     else
-      rewriter.create<memref::CopyOp>(loc, row, gm);
+      copyToView(op, row, gm, rewriter);
   }
   if constexpr (std::is_same_v<Op, LoadOp>) {
     Value loaded = rewriter.create<bufferization::ToTensorOp>(loc, tile, local,

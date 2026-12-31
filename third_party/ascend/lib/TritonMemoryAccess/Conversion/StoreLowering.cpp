@@ -37,11 +37,27 @@
 
 namespace mlir::triton::memory_access {
 
-void storeToView(Value value, Value destination, Location loc,
+static void setStoreCache(StoreOp op, Operation *transfer) {
+  auto cache = op.getCache();
+  if (cache == CacheModifier::WB || cache == CacheModifier::CG ||
+      cache == CacheModifier::CS || cache == CacheModifier::WT)
+    transfer->setAttr(
+        "cache_modifier",
+        StringAttr::get(op.getContext(), stringifyCacheModifier(cache)));
+}
+
+void copyToView(StoreOp op, Value buffer, Value destination,
+                ConversionPatternRewriter &rw) {
+  auto copy = rw.create<memref::CopyOp>(op.getLoc(), buffer, destination);
+  setStoreCache(op, copy);
+}
+
+void storeToView(StoreOp op, Value value, Value destination,
                  ConversionPatternRewriter &rw) {
   auto store = rw.create<bufferization::MaterializeInDestinationOp>(
-      loc, value, destination);
+      op.getLoc(), value, destination);
   store.setWritable(true);
+  setStoreCache(op, store);
 }
 
 // A lane can share its GM cache line with other programs. Write only its
@@ -56,7 +72,7 @@ LogicalResult emitStoreLane(StoreOp op, Value value, LaneAddress addr,
   Value view = accessView(addr, {rw.getIndexAttr(1)}, {1}, loc, rw);
   Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
   rw.create<memref::StoreOp>(loc, value, buffer, ValueRange{zero});
-  rw.create<memref::CopyOp>(loc, buffer, view);
+  copyToView(op, buffer, view, rw);
   return success();
 }
 
@@ -100,7 +116,7 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
   {
     OpBuilder::InsertionGuard insertionGuard(rewriter);
     rewriter.setInsertionPointToStart(guard.thenBlock());
-    storeToView(value, pointer, loc, rewriter);
+    storeToView(op, value, pointer, rewriter);
   }
   rewriter.eraseOp(op);
   return success();
@@ -147,7 +163,7 @@ LogicalResult emitBlockStore(triton::StoreOp op,
     val = bounds.getExtractSlice(val, loc, rewriter);
     ptr = bounds.getSubview(ptr, loc, rewriter);
   }
-  storeToView(val, ptr, loc, rewriter);
+  storeToView(op, val, ptr, rewriter);
   rewriter.eraseOp(op);
   return success();
 }

@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-linalg --canonicalize --cse --verify-each --split-input-file | FileCheck %s --implicit-check-not=cache_modifier
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --canonicalize --cse --verify-each --split-input-file | FileCheck %s --implicit-check-not=cache_modifier
 
 // Hints belong to individual reads, even when they share a source pointer.
 // CHECK-LABEL: func.func @per_load_cache_modifier(
@@ -50,7 +50,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-LABEL: func.func @scalar_policy(
 // CHECK: memref.load {{.*}}cache_modifier = "ca"
 // CHECK: memref.load {{.*}}cache_modifier = "cv"
-// CHECK: memref.load {{.*}}isVolatile = true
+// CHECK: llvm.load volatile {{.*}}cache_modifier = "ca"
 // CHECK-NOT: memref.load
 // CHECK: scf.if
 // CHECK: memref.load {{.*}}cache_modifier = "cg"
@@ -64,7 +64,7 @@ module {
     %a = tt.load %src cacheModifier = ca : !tt.ptr<f32>
     %b = tt.load %src cacheModifier = cv : !tt.ptr<f32>
     %c = tt.load %src cacheModifier = cv : !tt.ptr<f32>
-    %d = tt.load %src {isVolatile = true} : !tt.ptr<f32>
+    %d = tt.load %src cacheModifier = ca {isVolatile = true} : !tt.ptr<f32>
     %e = tt.load %src, %mask, %other cacheModifier = cg : !tt.ptr<f32>
     %ab = arith.addf %a, %b : f32
     %cd = arith.addf %c, %d : f32
@@ -79,7 +79,8 @@ module {
 
 // CHECK-LABEL: func.func @tensor_refresh(
 // CHECK: memref.copy {{.*}}cache_modifier = "cv"
-// CHECK: memref.copy {{.*}}isVolatile = true
+// CHECK: scf.for
+// CHECK: llvm.load volatile
 // CHECK: bufferization.materialize_in_destination
 module {
   tt.func public @tensor_refresh(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {

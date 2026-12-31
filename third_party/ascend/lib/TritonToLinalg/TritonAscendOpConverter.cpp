@@ -153,7 +153,9 @@ static Value zeroPadDimTo(Value v, int64_t dim, int64_t target,
       loc, cast<MemRefType>(subviewTy), padded, offsets, sizes, strides);
 
   if (memref::CopyOp loadCopy = findRedirectableLoad(v)) {
-    rewriter.create<memref::CopyOp>(loc, loadCopy.getSource(), subview);
+    auto copy =
+        rewriter.create<memref::CopyOp>(loc, loadCopy.getSource(), subview);
+    copy->setDiscardableAttrs(loadCopy->getDiscardableAttrDictionary());
     rewriter.eraseOp(loadCopy);
   } else {
     auto srcBufferTy = MemRefType::get(t.getShape(), elemTy);

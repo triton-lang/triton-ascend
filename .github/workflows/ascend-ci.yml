@@ -22,6 +22,7 @@ on:
       - '.github/workflows/ascend-ci.yml'
       - '.github/workflows/integration-tests-ascend.yml'
       - '.github/workflows/ascend-runner-preparation.yml'
+      - '.github/workflows/build/cgroup-resources.sh'
   merge_group:
     branches: [main, 'release/**', '**-dev']
     types: [checks_requested]

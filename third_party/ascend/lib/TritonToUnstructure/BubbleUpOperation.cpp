@@ -24,6 +24,8 @@
 #include "Utils/Utils.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
@@ -79,6 +81,102 @@ struct FoldExtractOfReshapedBroadcast : OpRewritePattern<tensor::ExtractOp> {
     return success();
   }
 };
+
+// An index load can feed both scalar lookups and a full-vector mask.
+// Propagating a short, trailing broadcast through the latter splits the
+// consumers' UB buffers into rows that cannot be padded across the collapse.
+// Keep the compact load, including its padding, and expand directly in 1-D.
+static void flattenUnalignedIndexBroadcast(tensor::ReshapeOp op) {
+  auto result = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!result || result.getRank() != 1 || !result.hasStaticShape() ||
+      !isa<IntegerType>(result.getElementType()))
+    return;
+
+  auto broadcast = op.getSource().getDefiningOp<linalg::BroadcastOp>();
+  if (!broadcast || broadcast.getDimensions() != ArrayRef<int64_t>{1})
+    return;
+  Value input = broadcast.getInput();
+  auto load = input.getDefiningOp<triton::LoadOp>();
+  auto matrix = cast<RankedTensorType>(op.getSource().getType());
+  if (!load || matrix.getRank() != 2 || !matrix.hasStaticShape())
+    return;
+
+  constexpr int64_t ubAlignBits = 32 * 8;
+  int64_t width = matrix.getDimSize(1);
+  if (width <= 1 ||
+      (width * result.getElementTypeBitWidth()) % ubAlignBits == 0)
+    return;
+
+  IRRewriter rewriter(op);
+  Location loc = op.getLoc();
+  Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+  Value size =
+      rewriter.create<arith::ConstantIndexOp>(loc, result.getDimSize(0));
+  Value group = rewriter.create<arith::ConstantIndexOp>(loc, width);
+  Value init = rewriter.create<tensor::EmptyOp>(loc, result.getShape(),
+                                                result.getElementType());
+  auto loop = rewriter.create<scf::ForOp>(
+      loc, zero, size, one, ValueRange{init},
+      [&](OpBuilder &b, Location loc, Value i, ValueRange args) {
+        Value slot = b.create<arith::DivUIOp>(loc, i, group);
+        Value key = b.create<tensor::ExtractOp>(loc, input, ValueRange{slot});
+        Value next =
+            b.create<tensor::InsertOp>(loc, key, args.front(), ValueRange{i});
+        b.create<scf::YieldOp>(loc, next);
+      });
+  // Treat this expansion like the other scalarized loads so the backend
+  // can keep the loop-carried tensor in local memory.
+  loop->setAttr("ExtractedLoadOrStore", rewriter.getUnitAttr());
+  rewriter.replaceOp(op, loop.getResults());
+}
+
+// After scalar lookups have been folded, the vector mask can still use the
+// original range quotient and remainder. Signed division truncates toward
+// zero, so only reduce these operations when every lane is nonnegative.
+static void simplifyRangeMask(arith::DivSIOp op) {
+  auto range = op.getLhs().getDefiningOp<triton::MakeRangeOp>();
+  if (!range || range.getStartAttr().getInt() < 0)
+    return;
+  // A paged loop may add its tile offset before the bounds check. Leave
+  // address and print expressions for their own scalarization passes.
+  auto isComparison = [](Operation *user) { return isa<arith::CmpIOp>(user); };
+  for (Operation *user : op->getUsers())
+    if (!isComparison(user) && !(isa<arith::AddIOp>(user) &&
+                                 llvm::all_of(user->getUsers(), isComparison)))
+      return;
+
+  DenseIntElementsAttr divisor;
+  if (!matchPattern(op.getRhs(), m_Constant(&divisor)) || !divisor.isSplat())
+    return;
+  APInt value = divisor.getSplatValue<APInt>();
+  if (value.isNegative() || !value.isPowerOf2())
+    return;
+
+  IRRewriter rewriter(op);
+  auto constant = [&](Location loc, APInt v) {
+    return rewriter.create<arith::ConstantOp>(
+        loc, DenseIntElementsAttr::get(divisor.getType(), v));
+  };
+  // Select analysis needs divsi to recognize continuous masks such as
+  // base + arange(0, N) / N < bound. Only reduce a paired div/rem.
+  bool matchedRemainder = false;
+  for (Operation *user : llvm::make_early_inc_range(range->getUsers())) {
+    auto rem = dyn_cast<arith::RemSIOp>(user);
+    if (!rem || rem.getLhs() != op.getLhs() || rem.getRhs() != op.getRhs())
+      continue;
+    rewriter.setInsertionPoint(rem);
+    rewriter.replaceOpWithNewOp<arith::AndIOp>(
+        rem, rem.getLhs(), constant(rem.getLoc(), value - 1));
+    matchedRemainder = true;
+  }
+  if (!matchedRemainder)
+    return;
+
+  rewriter.setInsertionPoint(op);
+  rewriter.replaceOpWithNewOp<arith::ShRUIOp>(
+      op, op.getLhs(), constant(op.getLoc(), APInt(32, value.logBase2())));
+}
 
 } // namespace
 
@@ -670,6 +768,17 @@ void BubbleUpOperationPass::runOnOperation() {
   if (failed(applyPatternsGreedily(moduleOp, std::move(patterns)))) {
     moduleOp->emitError("failed to apply Patterns");
     signalPassFailure();
+    return;
+  }
+
+  // Let FoldExtractOfReshapedBroadcast eliminate scalar-only uses first.
+  if (!compileOn91095) {
+    moduleOp.walk(flattenUnalignedIndexBroadcast);
+    // A matching remainder may be the next operation in the same block.
+    SmallVector<arith::DivSIOp> quotients;
+    moduleOp.walk([&](arith::DivSIOp op) { quotients.push_back(op); });
+    for (auto op : quotients)
+      simplifyRangeMask(op);
   }
 
   PassManager pm(&getContext(), moduleOp.getOperationName());

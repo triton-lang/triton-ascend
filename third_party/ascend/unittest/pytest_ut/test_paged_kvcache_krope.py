@@ -70,3 +70,51 @@ def test_bubbleup_extract_nonzero_offset():
         buggy[token_id] = (torch.arange(rope_dim, dtype=torch.float32) + token_id * 100)
 
     assert torch.allclose(output, expected, atol=1e-5)
+
+
+@triton.jit
+def paged_attention_kernel(Q, K, V, Blocks, Pages, Out, n_blocks, n_tokens, D: tl.constexpr):
+    m = tl.arange(0, 16)
+    n = tl.arange(0, 64)
+    d = tl.arange(0, D)
+    q = tl.load(Q + m[:, None] * D + d[None, :])
+
+    # Each block index is shared by four tokens. Its validity feeds both
+    # the second lookup and the full attention mask.
+    slot = n // 4
+    block = tl.load(Blocks + slot, mask=slot < n_blocks, other=-1)
+    valid = (block >= 0) & (block < n_blocks)
+    safe_block = tl.where(valid, block, 0)
+    page = tl.load(Pages + safe_block // 4, mask=valid, other=0)
+    valid = valid & (block * 4 + n % 4 < n_tokens)
+    row = page.to(tl.int64) * 16 + (safe_block % 4) * 4 + n % 4
+    offsets = row[:, None] * D + d[None, :]
+    k = tl.load(K + offsets, mask=valid[:, None], other=0.)
+    v = tl.load(V + offsets, mask=valid[:, None], other=0.)
+
+    scores = tl.dot(q, tl.trans(k))
+    scores = tl.where(valid[None, :], scores, -float("inf"))
+    weights = tl.exp(scores - tl.max(scores, axis=1)[:, None])
+    out = tl.dot(weights.to(tl.bfloat16), v) / tl.sum(weights, axis=1)[:, None]
+    tl.store(Out + m[:, None] * D + d[None, :], out)
+
+
+def test_paged_attention_masked_block_indices():
+    # Regression for #4184. Include a masked tail, repeated blocks and an invalid entry.
+    blocks = torch.tensor([12, 0, 5, -1, 3, 7, 1, 8, 9, 5, 2, 11, 4], dtype=torch.int32)
+    pages = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    n_tokens = 50
+    q = torch.randint(-4, 5, (16, 256)).bfloat16() / 4
+    k = torch.randint(-4, 5, (64, 256)).bfloat16() / 4
+    v = torch.randint(-4, 5, (64, 256)).bfloat16() / 4
+    out = torch.full((16, 256), float("nan"), device="npu")
+    paged_attention_kernel[(1, )](q.npu(), k.npu(), v.npu(), blocks.npu(), pages.npu(), out, len(blocks), n_tokens,
+                                  D=256)
+
+    tokens = (blocks[:, None] * 4 + torch.arange(4)).flatten()
+    tokens = tokens[(tokens >= 0) & (tokens < n_tokens)]
+    rows = pages[tokens // 16] * 16 + tokens % 16
+    scores = q.float() @ k[rows].float().T
+    weights = torch.exp(scores - scores.amax(dim=1, keepdim=True))
+    expected = weights.bfloat16().float() @ v[rows].float() / weights.sum(dim=1, keepdim=True)
+    torch.testing.assert_close(out.cpu(), expected, atol=1e-3, rtol=1e-3)

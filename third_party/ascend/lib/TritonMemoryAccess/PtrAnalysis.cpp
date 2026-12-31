@@ -989,18 +989,26 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
   }
 
   // Restrict element-unit conversion to the supported storage widths.
-  auto storageWidth = [](Type ptrType) -> unsigned {
+  auto storageWidth = [](Type ptrType, Value result = {}) -> unsigned {
     Type type = cast<triton::PointerType>(ptrType).getPointeeType();
     if (!isa<IntegerType, FloatType>(type))
       return 0;
-    // Boolean pointers address bytes, including before bool-to-i8 lowering.
-    if (type.isInteger(1))
-      return 8;
+    // Only a hinted scalar cast introduces bit addressing. The source
+    // displacement still uses its original storage units.
+    if (type.isInteger(1)) {
+      if (!result)
+        return 8;
+      auto packed = hasPackedBoolUser(result);
+      if (!packed)
+        return 0;
+      return *packed ? 1 : 8;
+    }
     unsigned width = type.getIntOrFloatBitWidth();
     return width == 8 || width == 16 || width == 32 || width == 64 ? width : 0;
   };
   unsigned sourceElementWidth = storageWidth(sourcePtrType);
-  unsigned targetElementWidth = storageWidth(targetPtrType);
+  unsigned targetElementWidth =
+      storageWidth(targetPtrType, targetTensor ? Value{} : op.getResult());
   if (!sourceElementWidth || !targetElementWidth) {
     // An opaque scalar cast can still serve as an exact address.
     if (!targetTensor)

@@ -605,6 +605,8 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         ascend.passes.ttir.add_bubble_up_operation(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_mark_redundant_reduce_index(pm)
+        if _is_a5_target_arch(getattr(metadata.get("target"), "arch", None)):
+            ascend.passes.ttir.add_normalize_packed_bool_pointer_joins(pm)
         ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, False, enable_select_analysis, compile_on_910_95,
                                                 compile_mode)
         # MergeConcatLoadBuffer is A5-only; A6 must not be enabled by its register-based flag.
@@ -787,18 +789,28 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     metadata["has_full_row_copy"] = bool(module_attrs and re.search(r'\btt\.full_row_copy\b', module_attrs.group(1)))
     # Force disable auto tile and bind subblock if attribute is present in module
     metadata["auto_tile_and_bind_subblock"] = not re.search(DISABLE_AUTO_TILE_AND_BIND_SUBBLOCK_REGEX, linalg)
+    # Accept both the legacy unit marker and the native lock ordering enum.
+    # Missing the native form would use ordered-lock launch policy for a
+    # bakery lock, including the wrong pure-AIV subblock configuration.
+    native_unordered = (r"hivm\.hir\.sync_block_lock\s*\{[^}]*"
+                        r"\bordering\s*=\s*#hivm\.ordering\s*<\s*unordered\s*>")
+    has_unordered_sync_block_lock = bool(
+        re.search(r"\bsync_block_lock_unordered\b", linalg) or re.search(native_unordered, linalg))
     # Turn off auto-blockify only for the ORDERED (token-ring) sync_block_lock:
-    if re.search(SYNC_BLOCK_LOCK_REGEX, linalg) and not re.search(r"sync_block_lock_unordered", linalg):
+    if re.search(SYNC_BLOCK_LOCK_REGEX, linalg) and not has_unordered_sync_block_lock:
         metadata["has_auto_blockify_blacklist_op"] = True
     # Mixed kernels use (block, subblock) as the unordered-lock participant
     # identity. Pure AIV kernels keep subblock tiling disabled: they neither
     # need it nor necessarily have the FFTS runtime resource it requires.
-    has_unordered_sync_block_lock = re.search(r"sync_block_lock_unordered", linalg) is not None
     metadata["has_unordered_sync_block_lock"] = has_unordered_sync_block_lock
     if has_unordered_sync_block_lock:
         mix_mode = re.search(MIX_MODE_REGEX, linalg).group(1)
         if mix_mode != "mix":
             metadata["auto_tile_and_bind_subblock"] = False
+        elif "hivm.packed_bool_disable_subblock" in linalg and metadata.get("set_workspace_multibuffer") is None:
+            # Locked packed stores keep the full unsplit tile. Pipelining another
+            # Cube result into UB can double its footprint before the scalar merge.
+            metadata["set_workspace_multibuffer"] = 1
         # One metadata cache line for runtime participant_num, plus one
         # choosing and one ticket cache line per participant. Each cache line is
         # 8 i64. This fallback is for one lock; the bishengir callback supplies

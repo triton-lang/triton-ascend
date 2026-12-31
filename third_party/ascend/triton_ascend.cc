@@ -249,6 +249,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createMarkRedundantReduceIndexPass());
   });
 
+  m.def("add_normalize_packed_bool_pointer_joins", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createNormalizePackedBoolPointerJoinsPass());
+  });
+
   m.def("add_triton_to_linalg",
         [](mlir::PassManager &pm, bool globalKernel, bool namedOps,
            bool enableNd2nzOnVector, bool enableSelectAnalysis,

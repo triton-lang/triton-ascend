@@ -1079,6 +1079,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += ["--enable-debug-variables=true"]
         if _enable_print_ub_bits():
             _compile_option_list += ["--enable-print-memory-allocated-size"]
+        if _enable_dump_memory_info():
+            _compile_option_list += ["--enable-memory-display=true"]
 
         enable_hivm_auto_cv_balance = metadata["enable_hivm_auto_cv_balance"]
         if enable_hivm_auto_cv_balance is not None:

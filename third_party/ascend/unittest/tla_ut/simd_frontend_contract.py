@@ -271,7 +271,7 @@ def _last(sem):
 def test_exports_and_module_mode_constants():
     for name in ("MODE", "POS", "vdiv", "vmax", "vmin", "vmaxs", "vexp", "vdup", "vdups", "vdupv", "vabs", "vneg",
                  "vnot", "vrelu", "vsqrt", "vabsdif", "vexpdif", "vpack", "vshl", "vshls", "vshr", "vshrs", "vlrelu",
-                 "vprelu"):
+                 "vprelu", "vargmax_update"):
         assert name in simd.__all__, f"{name} missing from simd.__all__"
         assert hasattr(simd, name), f"{name} missing from simd"
     assert simd.MODE.ZEROING == "MODE_ZEROING"
@@ -466,6 +466,27 @@ def test_vmax_vmin_unsigned_selects_u_ops():
         sem = _Semantic()
         op(_vec(64, tl.int64), _vec(64, tl.int64), _semantic=sem)
         assert _last(sem)[1][0] == signed_kind
+
+
+def test_vargmax_update_rejects_invalid_registers():
+    f = _vec(64, tl.float32)
+    i = _vec(64, tl.int32)
+    u = _vec(64, tl.uint32)
+    sem = _NoBuilder()
+    with pytest.raises(TypeError, match="best must be a tla.vector"):
+        simd.vargmax_update(None, i, f, i, _semantic=sem)
+    with pytest.raises(ValueError, match="64-lane value"):
+        simd.vargmax_update(f, i, _vec(32, tl.float32), i, _semantic=sem)
+    with pytest.raises(ValueError, match="64-lane index"):
+        simd.vargmax_update(i, i, i, _vec(32, tl.int32), _semantic=sem)
+    with pytest.raises(ValueError, match="matching float32 or int32"):
+        simd.vargmax_update(f, i, i, i, _semantic=sem)
+    with pytest.raises(ValueError, match="matching float32 or int32"):
+        simd.vargmax_update(u, i, u, i, _semantic=sem)
+    with pytest.raises(ValueError, match="int32 indices"):
+        simd.vargmax_update(i, u, i, i, _semantic=sem)
+    with pytest.raises(ValueError, match="int32 indices"):
+        simd.vargmax_update(f, i, f, f, _semantic=sem)
 
 
 def test_vmaxs_signedness_and_scalar_operand():

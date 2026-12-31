@@ -1,0 +1,337 @@
+name: TritonAutomation feature tests on Ascend
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/triton-feature-cases.yml'
+      - 'scripts/ci/fetch_triton_feature_cases.sh'
+      - 'scripts/ci/run_triton_feature_cases.py'
+      - 'scripts/ci/triton_community_progress.py'
+      - 'scripts/ci/triton_feature_inventory.py'
+      - 'scripts/ci/run_triton_feature_suite.sh'
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: All retained main-branch inventory suites, or space-separated suite names
+        type: string
+        required: true
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Select main-branch inventory
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.repository == 'triton-lang/triton-ascend' &&
+       github.event.pull_request.head.repo.full_name == 'xuedinge233/triton-ascend' &&
+       github.head_ref == 'ci/nightly-test-pipeline')
+    runs-on: linux-amd64-cpu-16
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.2.2-950-ubuntu22.04-py3.11-clang20-v1
+    outputs:
+      suites: ${{ steps.inventory.outputs.suites }}
+      pythons: ${{ steps.inventory.outputs.pythons }}
+      revision: ${{ steps.cases.outputs.revision }}
+    env:
+      CASES_BRANCH: main
+      INVENTORY_REV: 5e83275f01fee245b97c4e60cbc9511b4647555c
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read pinned case inventory
+        id: inventory
+        shell: bash
+        env:
+          SUITES: ${{ inputs.suites || 'all' }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          git init --quiet "$work"
+          git -C "$work" remote add origin https://gitcode.com/charlesgoo/agent-coding.git
+          git -C "$work" fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$INVENTORY_REV"
+          export CASE_INVENTORY="$GITHUB_WORKSPACE/inventory.xlsx"
+          git -C "$work" show "$INVENTORY_REV:workspace/docs/TA_3.10_回归用例清单.xlsx" > "$CASE_INVENTORY"
+          python3.11 -m pip install openpyxl==3.1.5
+          python3.11 scripts/ci/triton_feature_inventory.py
+          echo "TA 3.10 inventory commit: $INVENTORY_REV" >> "$GITHUB_STEP_SUMMARY"
+      - name: Pin TritonAutomation revision for all suites
+        id: cases
+        shell: bash
+        env:
+          TRITON_AUTOMATION_TOKEN: ${{ secrets.TRITON_AUTOMATION_TOKEN }}
+          RESOLVE_CASES_REV: 'true'
+        run: bash scripts/ci/fetch_triton_feature_cases.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feature-case-inventory
+          path: inventory.xlsx
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - name: Remove temporary Git directory
+        if: always() && steps.cases.outputs.checkout != ''
+        env:
+          CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
+        run: rm -rf -- "$CASES_CHECKOUT"
+
+  build:
+    needs: plan
+    name: Build Triton (${{ matrix.target.device }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(needs.plan.outputs.pythons) }}
+        target:
+          - {device: A3, chip_type: a3, runs_on: [linux-aarch64-a3-800i-4, cn12-001]}
+          - {device: A5, chip_type: '950', runs_on: [linux-amd64-a5-2]}
+    runs-on: ${{ matrix.target.runs_on }}
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.2.2-${{ matrix.target.chip_type }}-ubuntu22.04-py3.11-clang20-v1
+    timeout-minutes: 300
+    env:
+      PYTHON: python3.11
+      PIP_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Add git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+            ~/.triton/nvidia
+            ~/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-${{ matrix.target.chip_type }}-py${{ matrix.python }}-triton-${{ hashFiles('cmake/llvm-info.json', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/patch/llvm_patch_*.patch') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-${{ matrix.target.chip_type }}-py${{ matrix.python }}-triton-
+
+      - name: Download and install Bisheng compiler
+        shell: bash
+        run: |
+          if [ ! -f cmake/bisheng-version.txt ]; then
+            echo "cmake/bisheng-version.txt not found, skipping"
+            exit 0
+          fi
+
+          # The ascendnpu-ir package is arch-specific: aarch64 (a3) and
+          # x86_64 (a5) each have their own; select by the container's arch.
+          ARCH=$(uname -m)
+          OBS_BASE="https://triton-ascend-artifacts.obs.cn-southwest-2.myhuaweicloud.com"
+          BISHENG_FILENAME=$(sed -n "s/^${ARCH}: //p" cmake/bisheng-version.txt | xargs)
+          BISHENG_SHA256=$(sed -n "s/^${ARCH}_sha256: //p" cmake/bisheng-version.txt | xargs)
+
+          if [ -z "${BISHENG_FILENAME}" ]; then
+            echo "Error: cmake/bisheng-version.txt has no entry for arch ${ARCH}." >&2
+            exit 1
+          fi
+
+          echo "Downloading: ${BISHENG_FILENAME} (arch=${ARCH})"
+          # Retry with resume: this download has been killed mid-flight
+          # (exit 137, k8s memory limit / node OOM) and can drop on flaky
+          # networks; -C - resumes from where the previous attempt stopped.
+          curl -fL --connect-timeout 30 --retry 5 --retry-all-errors \
+            --retry-delay 10 -C - \
+            "${OBS_BASE}/cann/${BISHENG_FILENAME}" -o bisheng.pkg
+
+          if [ -n "${BISHENG_SHA256}" ]; then
+            echo "Verifying SHA256 checksum..."
+            echo "${BISHENG_SHA256}  bisheng.pkg" | sha256sum -c -
+          else
+            echo "Warning: No SHA256 checksum provided, skipping verification"
+          fi
+
+          # Two package formats are supported, selected by file extension:
+          #   *.run    official self-extracting installer
+          #   *.tar.gz plain payload tarball with bin/, lib/, ... at the
+          #            archive root (e.g. extracted from a wheel's bundled
+          #            payload and published by upload-wheels.yml)
+          case "${BISHENG_FILENAME}" in
+            *.run)
+              chmod +x bisheng.pkg
+              ./bisheng.pkg --quiet --install --install-path=/usr/local/bisheng
+              ;;
+            *.tar.gz)
+              mkdir -p /usr/local/bisheng/tools/bishengir
+              tar xzf bisheng.pkg -C /usr/local/bisheng/tools/bishengir
+              # Only chmod when bin/ exists; a payload without it is caught
+              # with a clear message by the guard below.
+              if [ -d /usr/local/bisheng/tools/bishengir/bin ]; then
+                chmod -R a+x /usr/local/bisheng/tools/bishengir/bin
+              fi
+              ;;
+            *)
+              echo "Error: unsupported Bisheng package format: ${BISHENG_FILENAME} (expected .run or .tar.gz)" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ ! -x /usr/local/bisheng/tools/bishengir/bin/bishengir-compile ]; then
+            echo "Error: bishengir-compile not found under /usr/local/bisheng/tools/bishengir/bin after install" >&2
+            exit 1
+          fi
+          echo "/usr/local/bisheng/tools/bishengir/bin" >> $GITHUB_PATH
+
+      - name: Prepare Python 3.12 build environment
+        if: matrix.python == '3.12'
+        shell: bash
+        run: |
+          python3.11 -m pip install uv
+          uv venv --managed-python --python 3.12 --seed /opt/triton-feature-build
+          /opt/triton-feature-build/bin/python -m pip install setuptools wheel 'cmake>=3.20,<4' ninja nanobind==2.10.2 pybind11
+          echo "PYTHON=/opt/triton-feature-build/bin/python" >> "$GITHUB_ENV"
+          echo "/opt/triton-feature-build/bin" >> "$GITHUB_PATH"
+
+      - name: Build triton-ascend wheel
+        shell: bash
+        env:
+          TRITON_BUILD_WITH_CCACHE: "true"
+          TRITON_BUILD_WITH_CLANG_LLD: "TRUE"
+          TRITON_DISABLE_LINE_INFO: 1
+          CCACHE_COMPRESS: "true"
+          TRITON_BUILD_WITH_O1: true
+          TRITON_BUILD_TD: OFF
+          TRITON_BUILD_PROTON: ON
+          TRITON_WHEEL_NAME: triton-ascend
+          TRITON_ASCEND_BISHENGIR_PATH: /usr/local/bisheng/tools/bishengir
+          TRITON_APPEND_CMAKE_ARGS: "-DTRITON_BUILD_UT=ON"
+        run: |
+          nproc
+          source /usr/local/Ascend/cann/set_env.sh
+          export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
+          npu-smi info
+          if [ -n "${ASCEND_TOOLKIT_HOME}" ] && [ -f "${ASCEND_TOOLKIT_HOME}/cann/version.info" ]; then
+            cat "${ASCEND_TOOLKIT_HOME}/cann/version.info"
+          fi
+
+          ccache --zero-stats
+          source .github/workflows/build/cgroup-resources.sh
+          NUM_PROCS=$(cg_cpus)
+          MEM_JOBS=$(cg_mem_bytes | awk '{print int($1 / (2500 * 1024 * 1024))}')
+          if (( NUM_PROCS > MEM_JOBS )); then NUM_PROCS=$MEM_JOBS; fi
+          if (( NUM_PROCS > 32 )); then NUM_PROCS=32; fi
+          if (( NUM_PROCS < 1 )); then NUM_PROCS=1; fi
+          echo "Building with MAX_JOBS=$NUM_PROCS"
+          if [ -f setup_ascend.py ]; then
+            SETUP_DIR="./"
+            SETUP_PY="setup_ascend.py"
+          elif [ -f setup.py ]; then
+            SETUP_DIR="./"
+            SETUP_PY="setup.py"
+          elif [ -f python/setup.py ]; then
+            SETUP_DIR="python"
+            SETUP_PY="setup.py"
+          else
+            echo "ERROR: setup.py or setup_ascend.py not found" >&2
+            exit 1
+          fi
+          cd "$SETUP_DIR"
+          MAX_JOBS="$NUM_PROCS" \
+          ${PYTHON} ${SETUP_PY} bdist_wheel
+          mkdir -p "$GITHUB_WORKSPACE/wheelhouse"
+          cp dist/*.whl "$GITHUB_WORKSPACE/wheelhouse/"
+
+      - name: CCache stats
+        run: ccache --print-stats
+
+      - name: Publish wheel for suite jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: feature-wheel-${{ matrix.target.device }}-py${{ matrix.python }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
+
+  feature-tests:
+    needs: [plan, build]
+    # A failed wheel build for another ABI or chip must not suppress available wheels.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    name: ${{ matrix.suite.name }} (${{ matrix.target.device }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
+        target:
+          - {device: A3, chip_type: a3, runs_on: [linux-aarch64-a3-800i-4, cn12-001]}
+          - {device: A5, chip_type: '950', runs_on: [linux-amd64-a5-2]}
+    runs-on: ${{ matrix.target.runs_on }}
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/${{ matrix.suite.python == '3.12' && 'cann' || 'triton' }}:9.2.2-${{ matrix.target.chip_type }}-ubuntu22.04-py${{ matrix.suite.python }}-${{ matrix.suite.python == '3.12' && 'devel' || 'clang20-v1' }}
+    timeout-minutes: 300
+    env:
+      CASES_BRANCH: main
+      CASE_SUITE: ${{ matrix.suite.name }}
+      PYTHON: python${{ matrix.suite.python }}
+      CASE_REPORT_FOLDER: triton-case-reports-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target.device }}-${{ matrix.suite.name }}
+      PIP_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi
+      PROTON_SKIP_PC_SAMPLING_TEST: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: feature-case-inventory
+          path: case-inventory
+      - uses: actions/download-artifact@v4
+        with:
+          name: feature-wheel-${{ matrix.target.device }}-py${{ matrix.suite.python }}
+          path: wheelhouse
+
+      - name: Fetch selected private case directories
+        id: cases
+        shell: bash
+        env:
+          TRITON_AUTOMATION_TOKEN: ${{ secrets.TRITON_AUTOMATION_TOKEN }}
+          CASE_DIRECTORIES: ${{ matrix.suite.directories }}
+          CASES_REV: ${{ needs.plan.outputs.revision }}
+        run: bash scripts/ci/fetch_triton_feature_cases.sh
+
+      - name: Run inventory suite
+        id: run_cases
+        shell: bash
+        env:
+          CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
+          SUITE_TIMEOUT_SECONDS: ${{ matrix.suite.timeout }}
+          COMMUNITY_CASE_TIMEOUT_SECONDS: '120'
+        run: bash scripts/ci/run_triton_feature_suite.sh
+
+      - name: Verify test runner completed
+        if: steps.run_cases.outcome == 'success'
+        shell: bash
+        run: |
+          if ! grep -qx '0' "$CASE_REPORT_FOLDER/exit-code.txt"; then
+            echo "::error::Test step ended without a successful completion record. See progress.log."
+            exit 1
+          fi
+
+      - name: Upload test reports
+        if: always() && steps.run_cases.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.CASE_REPORT_FOLDER }}
+          path: |
+            ${{ env.CASE_REPORT_FOLDER }}/progress.log
+            ${{ env.CASE_REPORT_FOLDER }}/*.xml
+            ${{ env.CASE_REPORT_FOLDER }}/exit-code.txt
+          if-no-files-found: error
+
+      - name: Remove private checkout
+        if: always() && steps.cases.outputs.checkout != ''
+        shell: bash
+        env:
+          CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
+        run: rm -rf -- "$CASES_CHECKOUT"

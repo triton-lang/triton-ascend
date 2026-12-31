@@ -38,6 +38,7 @@ def triton_acos(in_ptr0, out_ptr0, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexp
         x0 = offset + (loop1 * XBLOCK_SUB) + base1
         tmp0 = tl.load(in_ptr0 + (x0), None)
         tmp1 = libdevice.acos(tmp0)
+        tl.static_assert(tmp1.dtype == tmp0.dtype)
         tl.store(out_ptr0 + (x0), tmp1, None)
 
 

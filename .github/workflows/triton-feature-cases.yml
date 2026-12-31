@@ -6,6 +6,7 @@ on:
       - '.github/workflows/triton-feature-cases.yml'
       - 'scripts/ci/fetch_triton_feature_cases.sh'
       - 'scripts/ci/run_triton_feature_cases.py'
+      - 'scripts/ci/triton_community_progress.py'
   workflow_dispatch:
     inputs:
       suites:
@@ -43,6 +44,7 @@ jobs:
       PYTHON: python3.11
       PIP_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi
       PROTON_SKIP_PC_SAMPLING_TEST: 1
+      CASE_REPORT_FOLDER: triton-case-reports-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.device }}
       CASES_BRANCH: main
       SUITES: ${{ inputs.suites || 'triton_community_cases' }}
 
@@ -192,13 +194,19 @@ jobs:
           "$PYTHON" -m pip install pytest pytest-xdist scipy
 
       - name: Run TritonAutomation suites on NPU
+        id: run_cases
         shell: bash
         env:
           CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
           RUN_COMMUNITY: ${{ steps.cases.outputs.community }}
+          COMMUNITY_CASE_TIMEOUT_SECONDS: '120'
           INVENTORY_REV: 5e83275f01fee245b97c4e60cbc9511b4647555c
           GIT_TERMINAL_PROMPT: '0'
         run: |
+          set -o pipefail
+          export CASE_REPORT_DIR="$GITHUB_WORKSPACE/$CASE_REPORT_FOLDER"
+          mkdir "$CASE_REPORT_DIR"
+          echo "Preparing test execution for $SUITES" > "$CASE_REPORT_DIR/progress.log"
           source /usr/local/Ascend/cann/set_env.sh
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
           if [[ "$RUN_COMMUNITY" == 'true' ]]; then
@@ -214,7 +222,7 @@ jobs:
             # Resolve the community stack separately from the image's profiler and simulator.
             "$PYTHON" -m venv "$COMMUNITY_WORK/venv"
             community_python="$COMMUNITY_WORK/venv/bin/python"
-            "$community_python" -I -m pip install pytest pytest-xdist numpy==1.26.4 scipy==1.16.3 'pandas<3'
+            "$community_python" -I -m pip install pytest pytest-xdist pytest-timeout==2.4.0 numpy==1.26.4 scipy==1.16.3 'pandas<3'
             "$community_python" -I -m pip check
             # Keep the resolved packages first on sys.path and reuse the built wheel and NPU runtime.
             "$PYTHON" -m venv --without-pip --system-site-packages "$COMMUNITY_WORK/venv"
@@ -229,7 +237,27 @@ jobs:
           fi
 
           cd "$CASES_CHECKOUT/testcase/tritonfeaturecases"
-          "$PYTHON" "$GITHUB_WORKSPACE/scripts/ci/run_triton_feature_cases.py"
+          "$PYTHON" -u "$GITHUB_WORKSPACE/scripts/ci/run_triton_feature_cases.py" | tee -a "$CASE_REPORT_DIR/progress.log"
+
+      - name: Verify test runner completed
+        if: steps.run_cases.outcome == 'success'
+        shell: bash
+        run: |
+          if ! grep -qx '0' "$CASE_REPORT_FOLDER/exit-code.txt"; then
+            echo "::error::Test step ended without a successful completion record. See progress.log."
+            exit 1
+          fi
+
+      - name: Upload test reports
+        if: always() && steps.run_cases.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.CASE_REPORT_FOLDER }}
+          path: |
+            ${{ env.CASE_REPORT_FOLDER }}/progress.log
+            ${{ env.CASE_REPORT_FOLDER }}/*.xml
+            ${{ env.CASE_REPORT_FOLDER }}/exit-code.txt
+          if-no-files-found: error
 
       - name: Remove private checkout
         if: always() && steps.cases.outputs.checkout != ''

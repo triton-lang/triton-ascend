@@ -1,30 +1,25 @@
-name: TritonAutomation feature tests on Ascend
+name: Triton community cases on Ascend
 
 on:
   pull_request:
     paths:
-      - '.github/workflows/triton-feature-cases.yml'
-      - 'scripts/ci/fetch_triton_feature_cases.sh'
-      - 'scripts/ci/run_triton_feature_cases.py'
+      - '.github/workflows/triton-community-cases.yml'
+      - '.github/workflows/scripts/fetch_triton_feature_cases.sh'
+      - '.github/workflows/scripts/run_triton_feature_cases.py'
+      - '.github/workflows/scripts/triton_community_progress.py'
   workflow_dispatch:
-    inputs:
-      suites:
-        description: Space-separated suite directories under testcase/tritonfeaturecases on TritonAutomation main
-        type: string
-        required: true
-        default: triton_community_cases
 
 permissions:
   contents: read
 
 jobs:
   feature-tests:
-    name: TritonAutomation feature tests (${{ matrix.device }})
+    name: triton_community_cases (${{ matrix.device }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.repository == 'triton-lang/triton-ascend' &&
        github.event.pull_request.head.repo.full_name == 'xuedinge233/triton-ascend' &&
-       github.head_ref == 'ci/nightly-test-pipeline')
+       github.head_ref == 'ci/triton-community-cases')
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +39,7 @@ jobs:
       PIP_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi
       PROTON_SKIP_PC_SAMPLING_TEST: 1
       CASES_BRANCH: main
-      SUITES: ${{ inputs.suites || 'triton_community_cases' }}
+      SUITES: triton_community_cases
 
     steps:
       - name: Checkout
@@ -61,7 +56,7 @@ jobs:
         shell: bash
         env:
           TRITON_AUTOMATION_TOKEN: ${{ secrets.TRITON_AUTOMATION_TOKEN }}
-        run: bash scripts/ci/fetch_triton_feature_cases.sh
+        run: bash .github/workflows/scripts/fetch_triton_feature_cases.sh
 
       - name: Cache build dependencies
         uses: actions/cache@v4
@@ -185,13 +180,7 @@ jobs:
       - name: CCache stats
         run: ccache --print-stats
 
-      - name: Install dependencies for directory suites
-        if: env.SUITES != 'triton_community_cases'
-        shell: bash
-        run: |
-          "$PYTHON" -m pip install pytest pytest-xdist scipy
-
-      - name: Run TritonAutomation suites on NPU
+      - name: Run triton_community_cases on NPU
         shell: bash
         env:
           CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
@@ -229,7 +218,7 @@ jobs:
           fi
 
           cd "$CASES_CHECKOUT/testcase/tritonfeaturecases"
-          "$PYTHON" "$GITHUB_WORKSPACE/scripts/ci/run_triton_feature_cases.py"
+          "$PYTHON" "$GITHUB_WORKSPACE/.github/workflows/scripts/run_triton_feature_cases.py"
 
       - name: Remove private checkout
         if: always() && steps.cases.outputs.checkout != ''

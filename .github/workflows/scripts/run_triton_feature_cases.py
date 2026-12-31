@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -104,17 +105,29 @@ def pytest_batches(suite):
 
 
 def run_pytest(suite, python, arguments):
-    with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
+    with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp, ExitStack() as stack:
         report = Path(temp) / "results.xml"
         env = dict(os.environ, TMPDIR=temp)
         if python != sys.executable:
             bin_dir = Path(python).parent
             env.update(VIRTUAL_ENV=str(bin_dir.parent), PATH=f"{bin_dir}{os.pathsep}{env['PATH']}")
+        plugins = []
+        pass_fds = ()
+        if suite == "triton_community_cases":
+            # Keep raw pytest output private. Only the controller's progress hook writes to this descriptor.
+            progress_fd = os.dup(sys.stdout.fileno())
+            stack.callback(os.close, progress_fd)
+            pass_fds = (progress_fd,)
+            env["COMMUNITY_PROGRESS_FD"] = str(progress_fd)
+            ci_dir = str(Path(__file__).resolve().parent)
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (ci_dir, env.get("PYTHONPATH"))))
+            plugins = ["-p", "triton_community_progress"]
         # Pytest tracebacks and compiler diagnostics can contain private kernel source.
         result = subprocess.run(
-            [python, "-m", "pytest", "-s", "--tb=short", f"--junitxml={report}", *arguments],
+            [python, "-m", "pytest", *plugins, "-s", "--tb=short", f"--junitxml={report}", *arguments],
             cwd=suite,
             env=env,
+            pass_fds=pass_fds,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
         )

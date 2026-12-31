@@ -271,7 +271,7 @@ def _last(sem):
 def test_exports_and_module_mode_constants():
     for name in ("MODE", "POS", "vdiv", "vmax", "vmin", "vmaxs", "vexp", "vdup", "vdups", "vdupv", "vabs", "vneg",
                  "vnot", "vrelu", "vsqrt", "vabsdif", "vexpdif", "vpack", "vshl", "vshls", "vshr", "vshrs", "vlrelu",
-                 "vprelu"):
+                 "vprelu", "tail_mask_b16"):
         assert name in simd.__all__, f"{name} missing from simd.__all__"
         assert hasattr(simd, name), f"{name} missing from simd"
     assert simd.MODE.ZEROING == "MODE_ZEROING"
@@ -999,6 +999,12 @@ def test_all_eight_apis_forward_the_exact_custom_mask_handle():
         name, call = _last(sem)
         assert call[index] is mask.handle, (op.__name__, name, call)
         assert all(c[0] != "pge" for c in sem.builder.calls), op.__name__
+
+
+@pytest.mark.parametrize("count", [-1, tl.constexpr(129), True, 1.0, tl.tensor(_Handle("count"), tl.int32)])
+def test_tail_mask_b16_rejects_invalid_count(count):
+    with pytest.raises(ValueError, match=r"tail_mask_b16 count must be a compile-time integer in \[0, 128\]"):
+        simd.tail_mask_b16(count, _semantic=_NoBuilder())
 
 
 def test_mask_validation_and_custom_mask():

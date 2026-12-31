@@ -170,6 +170,7 @@ __all__ = [
     "vcmax",
     "vcmin",
     "vcmp",
+    "tail_mask_b16",
     "vpack",
     "vreduce_min",
     "vci",
@@ -2591,6 +2592,25 @@ def tail_mask(value, width: tl.constexpr = 32, _semantic=None) -> vector:
     idx = vci(0, _semantic=_semantic)
     bc = vdup(value, tl.int32, _semantic=_semantic)
     return vcmp(idx, bc, op=CMP.ULT, _semantic=_semantic)
+
+
+@builtin
+def tail_mask_b16(count: tl.constexpr, _semantic=None) -> vector:
+    """
+    Return a 128-lane predicate for 16-bit elements. Lane ``i`` is true
+    exactly when ``i < count``.
+
+    :param count: compile-time integer in [0, 128], inclusive
+    """
+    count = _unwrap_if_constexpr(count)
+    lanes = _lanes_for("i16")
+    if type(count) is not int or not 0 <= count <= lanes:
+        raise ValueError(f"tail_mask_b16 count must be a compile-time integer in [0, {lanes}]")
+    builder = _semantic.builder
+    base = builder.create_simd_scalar("i16", 0.0)
+    handle = builder.create_simd_vci(base, "i16", lanes, False)
+    indices = vector(handle, vector_type(lanes, tl.int16))
+    return vcmps(indices, count, op=CMP.LT, _semantic=_semantic)
 
 
 @builtin

@@ -185,6 +185,7 @@ jobs:
         env:
           CASES_CHECKOUT: ${{ steps.cases.outputs.checkout }}
           RUN_COMMUNITY: ${{ steps.cases.outputs.community }}
+          COMMUNITY_CASE_TIMEOUT_SECONDS: '120'
           INVENTORY_REV: 5e83275f01fee245b97c4e60cbc9511b4647555c
           GIT_TERMINAL_PROMPT: '0'
         run: |
@@ -203,7 +204,7 @@ jobs:
             # Resolve the community stack separately from the image's profiler and simulator.
             "$PYTHON" -m venv "$COMMUNITY_WORK/venv"
             community_python="$COMMUNITY_WORK/venv/bin/python"
-            "$community_python" -I -m pip install pytest pytest-xdist numpy==1.26.4 scipy==1.16.3 'pandas<3'
+            "$community_python" -I -m pip install pytest pytest-xdist pytest-timeout==2.4.0 numpy==1.26.4 scipy==1.16.3 'pandas<3'
             "$community_python" -I -m pip check
             # Keep the resolved packages first on sys.path and reuse the built wheel and NPU runtime.
             "$PYTHON" -m venv --without-pip --system-site-packages "$COMMUNITY_WORK/venv"

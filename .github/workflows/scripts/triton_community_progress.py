@@ -35,6 +35,8 @@ class CommunityProgress:
     def pytest_runtest_logreport(self, report):
         if report.when == "call" or report.failed or report.skipped:
             outcome = report.outcome.upper()
+            if report.failed and "from pytest-timeout." in report.longreprtext:
+                outcome = "TIMEOUT"
             if hasattr(report, "wasxfail"):
                 outcome = "XFAIL" if report.skipped else "XPASS"
             label = self.active.get(report.nodeid, "selected case")

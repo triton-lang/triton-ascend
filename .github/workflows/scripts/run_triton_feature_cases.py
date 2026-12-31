@@ -85,6 +85,8 @@ def pytest_batches(suite):
     python = str(work / "venv/bin/python")
     options = ["--device=npu", "--import-mode=importlib"]
     blocked = community_collection_skips(suite, python, options, [node for nodes in groups.values() for node in nodes])
+    timeout = os.environ["COMMUNITY_CASE_TIMEOUT_SECONDS"]
+    options.extend([f"--timeout={timeout}", "--timeout-method=signal"])
     for mode, selected in groups.items():
         nodes = []
         reasons = Counter()

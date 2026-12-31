@@ -24,6 +24,9 @@
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include <algorithm>
+#include <limits>
+#include <optional>
 
 namespace mlir::triton::ptr {
 
@@ -501,6 +504,71 @@ PtrInfo refineDivRem(Value value, const PtrInfo &lhsInfo,
 }
 
 // Offset shape transformations.
+// Preserve affine axes across a reshape when the source is a contiguous
+// row-major view. General reshapes can change the mixed-radix coordinate
+// mapping, so they continue to retain only fullOffsets and unit axes below.
+static std::optional<SmallVector<AxisInfo>>
+tryReshapeContiguousAxes(const OffsetInfo &sourceInfo,
+                         RankedTensorType sourceType,
+                         RankedTensorType targetType, OpBuilder &builder) {
+  if (!sourceType.hasStaticShape() || !targetType.hasStaticShape() ||
+      sourceType.getEncoding() != targetType.getEncoding())
+    return std::nullopt;
+  SmallVector<unsigned> sourceAxes;
+  for (auto [axis, size] : llvm::enumerate(sourceType.getShape()))
+    if (size != 1)
+      sourceAxes.push_back(axis);
+
+  if (sourceAxes.empty())
+    return SmallVector<AxisInfo>(targetType.getRank(),
+                                 makeInvariantAxisInfo(builder));
+
+  SmallVector<int64_t> sourceStrides;
+  sourceStrides.reserve(sourceAxes.size());
+  for (unsigned axis : sourceAxes) {
+    const auto &info = sourceInfo.axes[axis];
+    if (info.kind != AxisKind::Structured)
+      return std::nullopt;
+    auto stride = detail::getIntegerConstant(info.stride, 64);
+    if (failed(stride))
+      return std::nullopt;
+    sourceStrides.push_back(stride->getSExtValue());
+  }
+
+  // The last source axis determines the element step. Every preceding axis
+  // must advance by the full extent of the axes to its right.
+  int64_t elementStride = sourceStrides.back();
+  __int128 expected = elementStride;
+  for (int i = static_cast<int>(sourceAxes.size()) - 1; i >= 0; --i) {
+    if (sourceStrides[i] != expected)
+      return std::nullopt;
+    expected *= sourceType.getDimSize(sourceAxes[i]);
+    if (expected < std::numeric_limits<int64_t>::min() ||
+        expected > std::numeric_limits<int64_t>::max())
+      return std::nullopt;
+  }
+
+  SmallVector<AxisInfo> result;
+  result.reserve(targetType.getRank());
+  __int128 stride = elementStride;
+  for (int axis = targetType.getRank() - 1; axis >= 0; --axis) {
+    int64_t size = targetType.getDimSize(axis);
+    if (size == 1) {
+      result.push_back(makeInvariantAxisInfo(builder));
+      continue;
+    }
+    if (stride < std::numeric_limits<int64_t>::min() ||
+        stride > std::numeric_limits<int64_t>::max())
+      return std::nullopt;
+    result.push_back(buildAxisInfo(
+        builder.getIntegerAttr(builder.getIndexType(),
+                               static_cast<int64_t>(stride))));
+    stride *= size;
+  }
+  std::reverse(result.begin(), result.end());
+  return result;
+}
+
 OffsetInfo reshapeOffsetInfo(OpFoldResult complete, RankedTensorType targetType,
                              const OffsetInfo &sourceInfo, OpBuilder &builder) {
   auto fromType = cast<RankedTensorType>(sourceInfo.valueType);
@@ -539,6 +607,15 @@ OffsetInfo reshapeOffsetInfo(OpFoldResult complete, RankedTensorType targetType,
         info.axes.push_back(sourceInfo.axes[sourceAxis++]);
       }
     }
+    return info;
+  }
+
+  // A contiguous source can be regrouped without losing its affine address
+  // axes. Keep the exact fullOffsets as the source of truth even when this
+  // proof is unavailable.
+  if (auto axes = tryReshapeContiguousAxes(sourceInfo, fromType, targetType,
+                                           builder)) {
+    info.axes = std::move(*axes);
     return info;
   }
 

@@ -86,6 +86,18 @@ LogicalResult optimizeMemoryAccesses(ModuleOp moduleOp,
     populateSharedAddressPatterns(layouts);
     if (failed(applyPatternsGreedily(func, std::move(layouts))))
       return failure();
+  }
+
+  // Combine accesses while their original pointer producers and sub-axis
+  // relationships are still visible. Implicit permutation below may rebuild
+  // those producers and would otherwise make the pair proof depend on an
+  // optimization history detail.
+  if (failed(optimizeMaskedLoads(moduleOp)))
+    return failure();
+  const auto combineTarget = AccessTarget::get(moduleOp, options, mode);
+  combineInterleavedAccesses(moduleOp, combineTarget);
+
+  for (auto func : moduleOp.getOps<triton::FuncOp>()) {
     RewritePatternSet permute(moduleOp.getContext());
     populateImplicitPermutePatterns(permute, target, hasDot,
                                     options.forceExplicitLoadTranspose);
@@ -103,8 +115,6 @@ LogicalResult optimizeMemoryAccesses(ModuleOp moduleOp,
     if (failed(run(layout, moduleOp)))
       return failure();
   }
-  if (failed(optimizeMaskedLoads(moduleOp)))
-    return failure();
   // Record tensor kinds for profiling before changing scalar memory operands.
   OpPassManager pm(moduleOp.getOperationName());
   pm.addPass(triton::createMarkTensorKindPass());
@@ -113,9 +123,6 @@ LogicalResult optimizeMemoryAccesses(ModuleOp moduleOp,
   if (failed(run(pm, moduleOp)))
     return failure();
 
-  // Reachability may have changed after folding store masks.
-  const auto finalTarget = AccessTarget::get(moduleOp, options, mode);
-  combineInterleavedAccesses(moduleOp, finalTarget);
   return success();
 }
 

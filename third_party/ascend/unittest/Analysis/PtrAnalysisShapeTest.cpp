@@ -153,10 +153,20 @@ TEST(PtrAnalysisShape, OrderedReshapeKeepsAddressesWithoutRebuildingAxes) {
           }
       expectLanes(result->offsets, expected, env);
       expectLanes(result->offsets.scalarOffset, {0});
-      EXPECT_EQ(test::axisKinds(result->offsets),
-                (SmallVector<AxisKind>{AxisKind::Unknown, AxisKind::Unknown}));
-      for (const auto &axis : result->offsets.axes)
-        EXPECT_TRUE(axis.subAxes.empty());
+      bool contiguous = strides == SmallVector<int64_t>{8, 4, 1};
+      SmallVector<AxisKind> expectedKinds =
+          contiguous ? SmallVector<AxisKind>{AxisKind::Structured,
+                                             AxisKind::Structured}
+                     : SmallVector<AxisKind>{AxisKind::Unknown,
+                                             AxisKind::Unknown};
+      EXPECT_EQ(test::axisKinds(result->offsets), expectedKinds);
+      if (contiguous) {
+        expectLanes(result->offsets.axes[0].stride, {4});
+        expectLanes(result->offsets.axes[1].stride, {1});
+      } else {
+        for (const auto &axis : result->offsets.axes)
+          EXPECT_TRUE(axis.subAxes.empty());
+      }
       unsigned count = operations(*module);
       ASSERT_TRUE(succeeded(analysis.analyze(reshape)));
       EXPECT_EQ(operations(*module), count);
@@ -893,9 +903,11 @@ TEST(PtrAnalysisShape, RegroupingReshapeKeepsExactOffsetsForAddPtr) {
   auto offsets = test::getOffsets(analysis.analyze(tagged(f, "reshape")));
   ASSERT_TRUE(succeeded(offsets));
   expectLanes(*offsets, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
-  EXPECT_FALSE(offsets->hasStructuredDecomposition());
+  EXPECT_TRUE(offsets->hasStructuredDecomposition());
   EXPECT_EQ(test::axisKinds(*offsets),
-            (SmallVector<AxisKind>{AxisKind::Unknown, AxisKind::Unknown}));
+            (SmallVector<AxisKind>{AxisKind::Structured, AxisKind::Structured}));
+  expectLanes(offsets->axes[0].stride, {4});
+  expectLanes(offsets->axes[1].stride, {1});
   expectLanes(offsets->scalarOffset, {0});
   auto ptr = test::getInfo(analysis.analyze(tagged(f, "ptr")));
   ASSERT_TRUE(succeeded(ptr));

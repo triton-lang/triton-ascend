@@ -116,10 +116,9 @@ SmallVector<int32_t> getMemoryAccessPermutation(const ptr::PtrInfo &pointer) {
     return order == identity ? SmallVector<int32_t>{} : order;
   }
   for (auto [axis, info] : llvm::enumerate(offsets.axes)) {
-    // Mixed-radix axes need a change of shape, handled separately
-    // from rank-preserving permutations.
-    if (info.kind == ptr::AxisKind::Unknown && !info.subAxes.empty())
-      return {};
+    // Keep exact mixed-radix offsets available to permutePointer. A reshaped
+    // unknown axis can still participate in a rank-preserving permutation
+    // because that helper rematerializes the residual from fullOffsets.
     // Repeated lanes are handled by MemoryShape, which also checks mask/value
     // invariance. A layout rewrite must keep every original lane.
     if (info.kind == ptr::AxisKind::Invariant && shape[axis] != 1)

@@ -8,6 +8,7 @@ def pytest_configure(config):
 
 
 class CommunityProgress:
+
     def __init__(self, selectors, fd):
         self.fd = fd
         self.selectors = set(selectors)

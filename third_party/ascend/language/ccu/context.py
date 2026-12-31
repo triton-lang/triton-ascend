@@ -138,11 +138,11 @@ class CcuContext:
         self.ccu_stream.synchronize()
         self._async_event_ptrs = [int(_ev.npu_event) for _ev in self._async_event_pool]
         self._async_event_idx = 0
-        self.thread_handle = int(self.ext.acquire_thread(self.hccl_comm, self._ccu_stream_ptr, int(notify_slots)))
+        self._notify_slots = int(notify_slots)
+        self.thread_handle = int(self.ext.acquire_thread(self.hccl_comm, self._ccu_stream_ptr, self._notify_slots))
         self.channels = tuple(
             int(c)
-            for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers, int(notify_slots), 0))
-        self._notify_slots = int(notify_slots)
+            for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers, self._notify_slots, 0))
         self._channel_lanes: list[tuple[int, ...]] = [self.channels]
 
         self._named_buffers: dict[str, tuple[torch.Tensor, list[tuple[int, int]]]] = {}

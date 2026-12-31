@@ -614,6 +614,9 @@ mlir::Value InterCoreTransferAndSyncPass::alignShapeByInsertSlice(
   attachCommonTags(linalgFillOp, originBlockId, CVPipeline::kCoreTypeVector);
   attachCommonTags(tensorInsertSliceOp, originBlockId,
                    CVPipeline::kCoreTypeVector);
+  // Let CV1:2 tiling exclude the partially filled dimensions.
+  tensorInsertSliceOp->setAttr("hivm.convert_layout_padding",
+                               builder.getUnitAttr());
 
   return tensorInsertSliceOp.getResult();
 }

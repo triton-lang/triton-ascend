@@ -43,6 +43,9 @@ from typing import Dict, Iterable
 
 import triton.knobs as _knobs
 
+# Fix bool semantics at import time so a process never mixes JIT specializations.
+BOOL_I1_ENABLED = _knobs.env_bool("TRITON_ENABLE_BOOL_I1", False).get()
+
 
 class ascend_knobs(_knobs.base_knobs):
     """Knobs for the Ascend backend.

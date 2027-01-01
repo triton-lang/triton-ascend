@@ -24,7 +24,7 @@ import triton.language as tl
 from triton.compiler.code_generator import CodeGenerator, enter_sub_region, flatten_values_to_ir
 from triton.language.core import _unwrap_if_constexpr, base_value
 
-from ._options import _EXTRA_OPTIONS, _PIPELINE_MODE, _PRELOAD_LOOP, preload_override
+from ._options import _EXTRA_OPTIONS, _ORDERED_PIPELINE, _PIPELINE_MODE, _PRELOAD_LOOP, preload_override
 from .scope import cube, pipeline, vector
 
 __all__ = ["TLACodeGenerator", "handle_scope_with"]
@@ -88,6 +88,7 @@ class _PipelineTasks:
     def __init__(self, body):
         self.body_id = body.id()
         self.stages = {}
+        self.issue_orders = {}
         self.names = {}
 
     def add_scope(self, node, spec, op, block_id):
@@ -102,6 +103,9 @@ class _PipelineTasks:
             raise ValueError(f"duplicate task name in pipeline: {spec.name}")
         if self.stages and spec.stage < next(reversed(self.stages)):
             raise ValueError("pipeline stages must be nondecreasing in source order")
+        if spec.issue_order is not None:
+            if self.issue_orders.setdefault(spec.stage, spec.issue_order) != spec.issue_order:
+                raise ValueError(f"tasks sharing stage {spec.stage} must agree on issue_order")
         self.stages.setdefault(spec.stage, []).append(op)
 
     def mark_preload(self, builder, loop):
@@ -111,6 +115,8 @@ class _PipelineTasks:
             op = builder.create_tla_stage(tasks)
             op.set_attr("hivm.preload_num", builder.get_int32_attr(depth - 1 - stage))
             op.set_attr("hivm.max_preload_num", builder.get_int32_attr(depth))
+            if self.issue_orders:
+                op.set_attr("issue_order", builder.parse_attr(f"{self.issue_orders[stage]} : i64"))
             op.set_attr("no_inline", builder.get_unit_attr())
 
 
@@ -162,7 +168,15 @@ class TLACodeGenerator(CodeGenerator):
             if not tasks.stages:
                 raise ValueError("tla.pipeline requires at least one direct vector/cube task")
             extra = getattr(builder.options, _EXTRA_OPTIONS, ())
-            preload = can_preload and preload_override(extra) is not False
+            enable_preload = preload_override(extra)
+            if tasks.issue_orders:
+                if set(tasks.issue_orders.values()) != set(range(len(tasks.stages))):
+                    raise ValueError(f"issue_order ranks must form a permutation of 0 through {len(tasks.stages) - 1}")
+                if enable_preload is False:
+                    raise ValueError("task issue_order requires enabled TLA CV pipelining")
+                if can_preload:
+                    self.module.set_attr(_ORDERED_PIPELINE, builder.get_int32_attr(1))
+            preload = can_preload and enable_preload is not False
             if preload:
                 tasks.mark_preload(builder, loop)
             # A kernel can contain several independent pipeline loops.

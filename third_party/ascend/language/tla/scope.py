@@ -72,20 +72,32 @@ class _TaskScope:
     kind: type
     name: str
     stage: int | None
+    issue_order: int | None = None
 
 
 class _TaskScopeKind(scope):
 
     @classmethod
-    def task(cls, name, *, stage=None):
-        """Create a named core scope, optionally scheduled within a pipeline."""
+    def task(cls, name, *, stage=None, issue_order=None):
+        """Group a task by stage offset and optionally rank the stage in steady state.
+
+        With explicit ranks, the distinct stages must cover 0 through N-1.
+        Tasks sharing an offset inherit its rank and may repeat the same rank.
+        Filling and draining the pipeline always use source order.
+        """
         name = _unwrap_if_constexpr(name)
         if not isinstance(name, str) or not name:
             raise ValueError("task name must be a nonempty compile-time string")
         stage = _unwrap_if_constexpr(stage)
         if stage is not None and (type(stage) is not int or not 0 <= stage < 64):
             raise ValueError("task stage must be a compile-time integer in [0, 64)")
-        return _TaskScope(cls, name, stage)
+        issue_order = _unwrap_if_constexpr(issue_order)
+        if issue_order is not None:
+            if stage is None:
+                raise ValueError("task issue_order requires a stage")
+            if type(issue_order) is not int or not 0 <= issue_order < 64:
+                raise ValueError("task issue_order must be a compile-time integer in [0, 64)")
+        return _TaskScope(cls, name, stage, issue_order)
 
 
 class vector(_TaskScopeKind):

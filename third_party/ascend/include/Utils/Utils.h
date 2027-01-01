@@ -269,7 +269,13 @@ void addReduceWithIndexAttr(ReduceWithIndexParams params,
                             ConversionPatternRewriter &rewriter,
                             linalg::ReduceOp reduceOp);
 
-enum class TypelessValue { Undefined = 0, Zero = 1, Min = 2, Max = 3 };
+enum class TypelessValue {
+  Undefined = 0,
+  Zero = 1,
+  Min = 2,
+  Max = 3,
+  AllOnes = 4,
+};
 
 FailureOr<TypedAttr> specializeTypelessValueToAttr(TypelessValue, Type,
                                                    OpBuilder &);

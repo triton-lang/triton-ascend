@@ -1157,9 +1157,16 @@ getReduceWithIndexParams(triton::ReduceOp op) {
                                .isUnsignedSrc = isUnsignedSrc};
 }
 
-// Specialize the Typeless Value (Zero, Min, Max) into a mlir TypedAttr
+// Specialize the Typeless Value (Zero, Min, Max, AllOnes) into a mlir TypedAttr
 FailureOr<TypedAttr> specializeTypelessValueToAttr(TypelessValue value,
                                                    Type type, OpBuilder &b) {
+  if (value == TypelessValue::AllOnes) {
+    if (auto intType = dyn_cast<IntegerType>(type);
+        intType && intType.getWidth() > 0)
+      return success(IntegerAttr::get(
+          intType, llvm::APInt::getAllOnes(intType.getWidth())));
+    return failure();
+  }
   mlir::Type f16Ty = Float16Type::get(b.getContext());
   mlir::Type bf16Ty = BFloat16Type::get(b.getContext());
   mlir::Type f32Ty = Float32Type::get(b.getContext());
@@ -1281,7 +1288,8 @@ FailureOr<TypedAttr> specializeTypelessValueToAttr(TypelessValue value,
   return failure();
 }
 
-// Specialize the Typeless Value (Zero, Min, Max) into a mlir constant value
+// Specialize the Typeless Value (Zero, Min, Max, AllOnes) into a mlir constant
+// value
 FailureOr<Value> specializeTypelessValueToConstant(TypelessValue value,
                                                    Type type, Location loc,
                                                    OpBuilder &b) {

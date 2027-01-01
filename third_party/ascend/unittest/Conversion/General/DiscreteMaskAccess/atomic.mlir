@@ -101,7 +101,7 @@ tt.func @atomic_min_i32(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
 }
 
 // CHECK-LABEL: tt.func @atomic_umin_i32
-// CHECK: %[[default:.*]] = arith.constant dense<2147483647> : tensor<1024xi32>
+// CHECK: %[[default:.*]] = arith.constant dense<-1> : tensor<1024xi32>
 // CHECK: %[[value:.*]] = arith.select %[[mask:.*]], %[[origin:.*]], %[[default]]
 // CHECK: %[[result:.*]] = tt.atomic_rmw umin, acq_rel, gpu, %[[ptr:.*]], %[[value]]
 tt.func @atomic_umin_i32(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
@@ -121,7 +121,7 @@ tt.func @atomic_umin_i32(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
 }
 
 // CHECK-LABEL: tt.func @atomic_and_i32
-// CHECK: %[[default:.*]] = arith.constant dense<2147483647> : tensor<1024xi32>
+// CHECK: %[[default:.*]] = arith.constant dense<-1> : tensor<1024xi32>
 // CHECK: %[[value:.*]] = arith.select %[[mask:.*]], %[[origin:.*]], %[[default]]
 // CHECK: %[[result:.*]] = tt.atomic_rmw and, acq_rel, gpu, %[[ptr:.*]], %[[value]]
 tt.func @atomic_and_i32(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
@@ -137,6 +137,46 @@ tt.func @atomic_and_i32(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
   %7 = tt.addptr %6, %0 : tensor<1024x!tt.ptr<i32>>, tensor<1024xi32>
   %8 = tt.load %7 : tensor<1024x!tt.ptr<i32>>
   %9 = tt.atomic_rmw and, acq_rel, gpu, %5, %8, %3 : (tensor<1024x!tt.ptr<i32>>, tensor<1024xi32>, tensor<1024xi1>) -> tensor<1024xi32>
+  tt.return
+}
+
+// CHECK-LABEL: tt.func @atomic_umin_i64
+// CHECK: %[[default:.*]] = arith.constant dense<-1> : tensor<1024xi64>
+// CHECK: %[[value:.*]] = arith.select %[[mask:.*]], %[[origin:.*]], %[[default]]
+// CHECK: %[[result:.*]] = tt.atomic_rmw umin, acq_rel, gpu, %[[ptr:.*]], %[[value]]
+tt.func @atomic_umin_i64(%arg0: !tt.ptr<i64>, %arg1: !tt.ptr<i64>) {
+  %cst = arith.constant dense<200> : tensor<1024xi32>
+  %cst_0 = arith.constant dense<400> : tensor<1024xi32>
+  %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+  %1 = arith.cmpi slt, %0, %cst : tensor<1024xi32>
+  %2 = arith.cmpi sgt, %0, %cst_0 : tensor<1024xi32>
+  %3 = arith.ori %1, %2 : tensor<1024xi1>
+  %4 = tt.splat %arg0 : !tt.ptr<i64> -> tensor<1024x!tt.ptr<i64>>
+  %5 = tt.addptr %4, %0 : tensor<1024x!tt.ptr<i64>>, tensor<1024xi32>
+  %6 = tt.splat %arg1 : !tt.ptr<i64> -> tensor<1024x!tt.ptr<i64>>
+  %7 = tt.addptr %6, %0 : tensor<1024x!tt.ptr<i64>>, tensor<1024xi32>
+  %8 = tt.load %7 : tensor<1024x!tt.ptr<i64>>
+  %9 = tt.atomic_rmw umin, acq_rel, gpu, %5, %8, %3 : (tensor<1024x!tt.ptr<i64>>, tensor<1024xi64>, tensor<1024xi1>) -> tensor<1024xi64>
+  tt.return
+}
+
+// CHECK-LABEL: tt.func @atomic_and_i64
+// CHECK: %[[default:.*]] = arith.constant dense<-1> : tensor<1024xi64>
+// CHECK: %[[value:.*]] = arith.select %[[mask:.*]], %[[origin:.*]], %[[default]]
+// CHECK: %[[result:.*]] = tt.atomic_rmw and, acq_rel, gpu, %[[ptr:.*]], %[[value]]
+tt.func @atomic_and_i64(%arg0: !tt.ptr<i64>, %arg1: !tt.ptr<i64>) {
+  %cst = arith.constant dense<200> : tensor<1024xi32>
+  %cst_0 = arith.constant dense<400> : tensor<1024xi32>
+  %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+  %1 = arith.cmpi slt, %0, %cst : tensor<1024xi32>
+  %2 = arith.cmpi sgt, %0, %cst_0 : tensor<1024xi32>
+  %3 = arith.ori %1, %2 : tensor<1024xi1>
+  %4 = tt.splat %arg0 : !tt.ptr<i64> -> tensor<1024x!tt.ptr<i64>>
+  %5 = tt.addptr %4, %0 : tensor<1024x!tt.ptr<i64>>, tensor<1024xi32>
+  %6 = tt.splat %arg1 : !tt.ptr<i64> -> tensor<1024x!tt.ptr<i64>>
+  %7 = tt.addptr %6, %0 : tensor<1024x!tt.ptr<i64>>, tensor<1024xi32>
+  %8 = tt.load %7 : tensor<1024x!tt.ptr<i64>>
+  %9 = tt.atomic_rmw and, acq_rel, gpu, %5, %8, %3 : (tensor<1024x!tt.ptr<i64>>, tensor<1024xi64>, tensor<1024xi1>) -> tensor<1024xi64>
   tt.return
 }
 

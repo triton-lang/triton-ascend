@@ -2148,6 +2148,8 @@ class AutoTilingTuner(Autotuner):
         key.append(("compile_mode", compile_mode))
         if self.user_specified_multibuffer_mode is not None:
             key.append(("multibuffer_mode", self.user_specified_multibuffer_mode))
+        if knobs.ascend.use_reliable_bench and not self.user_defined_do_bench:
+            key.append(("bench_reliable", True))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2645,6 +2647,8 @@ class AutoTilingTuner(Autotuner):
             cv_mode = parser_mode in ("cube", "mix") and cv_parse_result is not None
             warmup = getattr(self, "cv_warmup", 5) if cv_mode else 5
             active = getattr(self, "cv_repeat", 30) if cv_mode else 30
+            if cv_mode and knobs.ascend.bench_reliable:
+                active = min(active, 30)
             target_kernel_name = self._resolve_target_kernel_name(kernels_call, run_fns.keys())
             try:
                 time_cost = do_bench_npu(
@@ -2653,6 +2657,7 @@ class AutoTilingTuner(Autotuner):
                     active=active,
                     clear_l2_cache=True,
                     target_kernel_name=target_kernel_name,
+                    _active_limit=active if cv_mode else None,
                 )
                 assert len(time_cost) == len(run_fns)
                 timings = dict(zip(run_fns.keys(), time_cost))

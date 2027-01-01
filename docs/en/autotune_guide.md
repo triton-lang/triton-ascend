@@ -153,6 +153,8 @@ This behavior is enabled by default and can be disabled with `TRITON_AUTOTUNE_PA
 
 Triton-Ascend supports switching the performance-collection method used during autotune benchmark. In addition to the default benchmark path, you can use profiler-based collection for each candidate configuration. This path focuses on on-chip execution time and is more accurate than the default method for short-running kernels, but it also increases autotune time. This feature can be enabled by setting `TRITON_BENCH_METHOD="npu"`.
 
+With `TRITON_BENCH_METHOD=npu`, set `TRITON_NPU_BENCH_RELIABLE=1` to trade extra tuning time for more reliable configuration selection when device performance varies. The autotuner retries only configurations with fewer than four scores within 1.5% of their minimum, counting the minimum itself. After five batches, it reports unconfirmed configurations and still selects the lowest score.
+
 ## Scope and Behavior of Automatic Tiling Generation
 
 The first extension above shows that Triton-Ascend supports automatic generation of candidate configurations with `configs=[]`. The following points further clarify the behavior of this capability.

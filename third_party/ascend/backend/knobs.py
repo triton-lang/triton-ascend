@@ -61,6 +61,11 @@ class ascend_knobs(_knobs.base_knobs):
     enable_ubtuner: str = _knobs.env_str("TRITON_ENABLE_UBTUNER", "")
     autotune_parallel_compile: bool = _knobs.env_bool("TRITON_AUTOTUNE_PARALLEL_COMPILE", True)
     bench_method: str = _knobs.env_str("TRITON_BENCH_METHOD", "default")
+    bench_reliable: bool = _knobs.env_bool("TRITON_NPU_BENCH_RELIABLE", False)
+
+    @property
+    def use_reliable_bench(self):
+        return self.bench_reliable and self.bench_method.lower() == "npu"
 
     # Launcher / runtime switches.
     compile_only: bool = _knobs.env_bool("TRITON_COMPILE_ONLY", False)

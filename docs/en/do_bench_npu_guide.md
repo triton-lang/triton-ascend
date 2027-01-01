@@ -109,6 +109,8 @@ ms = do_bench_npu(fn, warmup=1, active=1)
 
 `warmup` represents the number of times fn is run before actual timing, used for preheating. `active` represents the actual number of runs of fn, and the final result is the average of these active iterations.
 
+With `TRITON_BENCH_METHOD=npu` and `TRITON_NPU_BENCH_RELIABLE=1`, direct calls also return the lowest series score in milliseconds. Each batch runs four interleaved series per pending function. Each series uses `ceil(active / 10)` warmup launches and averages the middle 50% of sorted timings (all timings if `active < 10`). Before the first retry, a 3 ms budget may increase `active`, resetting the pending functions’ histories. CV limits disable this adjustment.
+
 ## Scope and Behavior of the Timing Collection
 
 The core extensions of `do_bench_npu` over community `do_bench` are focused on accuracy and hardware affinity.

@@ -243,12 +243,13 @@ index cc0b4fa15..82f52f87e 100644
    TritonTestDialect
    TritonTestProton
 diff --git a/bin/RegisterTritonDialects.h b/bin/RegisterTritonDialects.h
-index 48049f026..78eabc5f9 100644
+index 48049f026..b22bc7bfe 100644
 --- a/bin/RegisterTritonDialects.h
 +++ b/bin/RegisterTritonDialects.h
-@@ -1,6 +1,36 @@
+@@ -1,6 +1,37 @@
  #pragma once
 +#include "ascend/include/AutoBlockify/Passes.h"
++#include "ascend/include/L1SoftwarePrefetchPasses/Passes.h"
 +#include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
 +#include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 +#include "ascend/include/DynamicCVPipeline/AllocMultiCache/AddMultiBufferInnerScope.h"
@@ -283,7 +284,7 @@ index 48049f026..78eabc5f9 100644
  #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
  #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
  #include "proton/Dialect/include/Conversion/ProtonGPUToLLVM/Passes.h"
-@@ -85,6 +115,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -85,6 +116,20 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerConvertTritonGPUToLLVMPass();
    mlir::triton::registerConvertNVGPUToLLVMPass();
    mlir::triton::registerAllocateSharedMemoryNvPass();
@@ -297,13 +298,14 @@ index 48049f026..78eabc5f9 100644
 +  mlir::triton::registerTritonToHFusionPasses();
 +  mlir::triton::registerTritonToLLVMPasses();
 +  mlir::triton::registerAutoBlockifyPasses();
++  mlir::triton::registerL1SoftwarePrefetchPasses();
 +  mlir::triton::cfg::registerTritonToGraphPasses();
 +  mlir::triton::registerBubbleUpOperationPass();
 +
    mlir::registerLLVMDIScope();
    mlir::LLVM::registerInlinerInterface(registry);
    mlir::NVVM::registerInlinerInterface(registry);
-@@ -136,16 +179,39 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -136,16 +181,39 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::proton::gpu::registerScheduleBufferStorePass();
    mlir::triton::proton::gpu::registerAddSchedBarriersPass();
  
@@ -692,7 +694,7 @@ index c572f81e3..4b4332368 100644
  
  
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index d4872a4..c75fff2 100644
+index d4872a463..e06f96500 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
 @@ -1,4 +1,5 @@
@@ -798,7 +800,7 @@ index d4872a4..c75fff2 100644
                  src=src,
                  metadata=res.metadata._asdict(),
                  metadata_group=metadata_group,
-@@ -275,89 +322,118 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -275,89 +322,125 @@ def compile(src, target=None, options=None, _env_vars=None):
              )
          return res
  
@@ -970,7 +972,14 @@ index d4872a4..c75fff2 100644
 +            module = next_module
 +            if compilation_listener:
 +                timer.stage_finished(ext)
++        # Refresh auxiliary members on forced recompilation, including when the new
++        # binary is ordinary and has no companion.
++        metadata_group = {name: path for name, path in metadata_group.items() if not name.startswith("__aux_")}
 +        # write-back metadata
++        for name, payload in metadata.pop("_auxiliary_payloads", {}).items():
++            if not name.startswith("__aux_") or "/" in name:
++                raise RuntimeError("invalid auxiliary artifact name")
++            metadata_group[name] = stage_cache_manager.put(payload, name)
 +        metadata_group[metadata_filename] = stage_cache_manager.put(json.dumps(metadata, default=vars), metadata_filename,
 +                                                                 binary=False)
 +        commit = getattr(stage_cache_manager, "commit", None)
@@ -996,7 +1005,7 @@ index d4872a4..c75fff2 100644
  
  
  def make_backend(target: GPUTarget) -> BaseBackend:
-@@ -402,7 +478,9 @@ def _raise_error(err, *args, **kwargs):
+@@ -402,10 +485,13 @@ def _raise_error(err, *args, **kwargs):
  
  
  class CompiledKernel:
@@ -1006,8 +1015,22 @@ index d4872a4..c75fff2 100644
 +    _initialization_lock_guard = threading.Lock()
      def __init__(self, src, metadata_group, hash):
          from collections import namedtuple
-         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
-@@ -432,8 +510,38 @@ class CompiledKernel:
+-        metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
++        primary = {name: path for name, path in metadata_group.items() if not name.startswith("__aux_")}
++        metadata_path = next((Path(p) for c, p in primary.items() if c.endswith(".json")))
+         metadata = json.loads(metadata_path.read_text())
+         # JSON serialization dumps the target as a dict. Restore it to a GPUTarget.
+         target = metadata['target']
+@@ -418,7 +504,7 @@ class CompiledKernel:
+         self.hash = hash
+         self.name = self.metadata.name
+         # stores the text of each level of IR that was generated during compilation
+-        asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
++        asm_files = [Path(p) for c, p in primary.items() if not c.endswith(".json")]
+         binary_ext = backend.binary_ext
+         self.asm = AsmDict({
+             file.suffix[1:]: file.read_bytes() if file.suffix[1:] == binary_ext else file.read_text()
+@@ -432,8 +518,38 @@ class CompiledKernel:
          self.module = None
          self.function = None
          self._run = None
@@ -1046,7 +1069,7 @@ index d4872a4..c75fff2 100644
          if self.module is not None:
              return
  
-@@ -459,20 +567,19 @@ class CompiledKernel:
+@@ -459,20 +575,19 @@ class CompiledKernel:
              max_tmem_size = 512  # tmem size in number of columns
              if self.metadata.tmem_size > max_tmem_size:
                  raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))
@@ -2096,10 +2119,55 @@ index 75a1157a52f9..a86605bfaf6a 100644
 
 
 diff --git a/lib/Dialect/Triton/Transforms/Combine.cpp b/lib/Dialect/Triton/Transforms/Combine.cpp
-index 1e9830c06..ddf1531da 100644
+index 1e9830c06..9830cc591 100644
 --- a/lib/Dialect/Triton/Transforms/Combine.cpp
 +++ b/lib/Dialect/Triton/Transforms/Combine.cpp
-@@ -160,7 +160,7 @@ public:
+@@ -61,6 +61,44 @@ bool isAddPtrOffsetCombinable(Value first, Value second) {
+   return false;
+ }
+
++// Reconstruct a flattened index before pointer analysis: (x / d) * d + x % d.
++// The quotient and remainder must have the same signedness and operands. Keep
++// overflow-flagged arithmetic and exceptional divisors unchanged; this rule must
++// not erase poison/undefined-execution conditions or infer runtime contiguity.
++template <typename DivOp, typename RemOp>
++class CombineDivRemIndexPattern : public OpRewritePattern<arith::AddIOp> {
++public:
++  using OpRewritePattern<arith::AddIOp>::OpRewritePattern;
++
++  LogicalResult matchAndRewrite(arith::AddIOp add,
++                                PatternRewriter &rewriter) const override {
++    if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
++      return failure();
++    for (unsigned side = 0; side != 2; ++side) {
++      auto mul = add->getOperand(side).getDefiningOp<arith::MulIOp>();
++      auto rem = add->getOperand(1 - side).template getDefiningOp<RemOp>();
++      if (!mul || !rem ||
++          mul.getOverflowFlags() != arith::IntegerOverflowFlags::none)
++        continue;
++      llvm::APInt divisor;
++      if (!matchPattern(rem.getRhs(), m_ConstantInt(&divisor)) ||
++          divisor.isZero() ||
++          (std::is_same_v<DivOp, arith::DivSIOp> && divisor.isAllOnes()))
++        continue;
++      for (unsigned factor = 0; factor != 2; ++factor) {
++        auto div = mul->getOperand(factor).template getDefiningOp<DivOp>();
++        if (div && div.getLhs() == rem.getLhs() &&
++            div.getRhs() == rem.getRhs() &&
++            mul->getOperand(1 - factor) == rem.getRhs()) {
++          rewriter.replaceOp(add, rem.getLhs());
++          return success();
++        }
++      }
++    }
++    return failure();
++  }
++};
++
+ // TODO(csigg): remove after next LLVM integrate.
+ using FastMathFlags = arith::FastMathFlags;
+
+@@ -160,7 +198,7 @@ public:
      auto broadcastLhsShape =
          cast<ShapedType>(broadcastLhsOp.getType()).getShape();
      auto broadcastRhsShape =
@@ -2108,7 +2176,7 @@ index 1e9830c06..ddf1531da 100644
      if (broadcastLhsShape[2] < 16 || broadcastRhsShape[0] < 16)
        return failure();
      Type newAccType = RankedTensorType::get(
-@@ -173,7 +173,7 @@ public:
+@@ -173,7 +211,7 @@ public:
                                                    rewriter.getF32FloatAttr(0)));
      rewriter.replaceOpWithNewOp<DotOp>(op, expandLhsOp.getSrc(),
                                         expandRhsOp.getSrc(), newAcc,
@@ -2117,6 +2185,15 @@ index 1e9830c06..ddf1531da 100644
      return success();
    }
  };
+@@ -282,6 +320,8 @@ public:
+     RewritePatternSet patterns(context);
+     ModuleOp m = getOperation();
+
++    patterns.add<CombineDivRemIndexPattern<arith::DivSIOp, arith::RemSIOp>,
++                 CombineDivRemIndexPattern<arith::DivUIOp, arith::RemUIOp>>(context);
+     patterns.add<CombineDotAddIPattern>(context);
+     patterns.add<CombineDotAddFPattern>(context);
+     patterns.add<CombineSelectMaskedLoadPattern>(context);
 diff --git a/include/triton/Dialect/Triton/IR/TritonTypes.td b/include/triton/Dialect/Triton/IR/TritonTypes.td
 index 96df0707b..d055657c9 100644
 --- a/include/triton/Dialect/Triton/IR/TritonTypes.td

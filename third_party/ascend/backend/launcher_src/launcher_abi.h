@@ -68,6 +68,8 @@ enum TritonNpuLaunchFlag {
   // unchanged.
   TRITON_NPU_IAT64 = 1 << 11,
   TRITON_NPU_ATOMIC_REMOVE = 1 << 12,
+  TRITON_NPU_L1_PAIRS = 1 << 13,
+  TRITON_NPU_L1_ADAPTIVE = 1 << 14,
 };
 
 typedef struct {

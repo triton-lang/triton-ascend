@@ -1,4 +1,4 @@
-// RUN: triton-opt %s | FileCheck %s
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @cond_br
 // CHECK: cf.cond_br %{{.*}}, ^{{.*}}(%{{.*}} : i32), ^{{.*}}(%{{.*}} : i32)
 // CHECK: return %{{.*}} : i32

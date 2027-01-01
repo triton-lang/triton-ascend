@@ -1,9 +1,8 @@
-// RUN: triton-opt %s | FileCheck %s
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @callee
 // CHECK-LABEL: func.func @call
-// CHECK: %{{.*}} = call @callee(%{{.*}}) : (i32) -> i32
+// CHECK: %{{.*}} = call @callee(%{{.*}}) {no_inline} : (i32) -> i32
 // CHECK: return %{{.*}} : i32
-// CHECK-NOT: no_inline
 
 func.func @callee(%x: i32) -> i32 {
   return %x : i32

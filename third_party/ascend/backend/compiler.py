@@ -384,6 +384,13 @@ def _serialize_module(mod, opt):
     return mod.str_nodebug()
 
 
+def _export_ttadapter(mod, opt):
+    pm = ir.pass_manager(mod.context)
+    ascend.passes.ttir.add_export_bishengir(pm)
+    pm.run(mod, 'export_bishengir')
+    return _serialize_module(mod, opt)
+
+
 def make_tla_ttir(mod, metadata, opt):
     from triton.language.extra.tla.compiler import add_ttir_pipeline
 
@@ -537,7 +544,7 @@ def tla_to_ttadapter(mod, metadata, opt):
     lower_ttir(mod, mod.context)
     _export_profile_metadata(mod, metadata)
     _export_program_grid_metadata(mod, metadata)
-    text = _serialize_module(mod, opt)
+    text = _export_ttadapter(mod, opt)
     if opt.debug:
         get_dump_manager(metadata["hash"]).put(text, "kernel.ttadapter.mlir", binary=False)
     return text
@@ -681,7 +688,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
                 raise BatchCompileError("MAPPING_OWNER_LOST", stage="ttadapter")
 
         _export_profile_metadata(mod, metadata)
-        linalg_text = _serialize_module(mod, opt)
+        linalg_text = _export_ttadapter(mod, opt)
         if "block_batching" in metadata:
             # Check the actual lowered GM helpers, not the presence of scan,
             # reduction or internal SIMT arithmetic in the compute body.

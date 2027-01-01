@@ -1,4 +1,4 @@
-// RUN: triton-opt %s | FileCheck %s
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @inttoptr
 // CHECK: %{{.*}} = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr
 // CHECK: return %{{.*}} : !llvm.ptr

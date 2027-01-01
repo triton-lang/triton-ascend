@@ -30,7 +30,7 @@ module {
 """)
     module = ir.parse_mlir_module(str(path), context)
     original = str(module)
-    assert "overflow" not in original
+    assert "overflow<nsw>" in original
     assert compiler._serialize_module(module, SimpleNamespace(debug=True)) == original
     assert str(module) == original
     assert module.verify()

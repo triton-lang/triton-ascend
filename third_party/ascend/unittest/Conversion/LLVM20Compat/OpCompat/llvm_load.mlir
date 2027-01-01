@@ -1,4 +1,4 @@
-// RUN: triton-opt %s | FileCheck %s
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @load
 // CHECK: %{{.*}} = llvm.load %{{.*}} : !llvm.ptr -> i32
 // CHECK: return %{{.*}} : i32

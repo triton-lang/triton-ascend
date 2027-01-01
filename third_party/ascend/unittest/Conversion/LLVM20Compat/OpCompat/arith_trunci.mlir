@@ -1,4 +1,4 @@
-// RUN: triton-opt %s | FileCheck %s
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @trunci
 // CHECK: %{{.*}} = arith.trunci %{{.*}} : i32 to i16
 // CHECK: return %{{.*}} : i16

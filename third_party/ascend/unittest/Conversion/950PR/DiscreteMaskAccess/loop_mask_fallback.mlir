@@ -80,3 +80,49 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     tt.return
   }
 }
+
+// -----
+
+// The predicate is rebuilt from loop-carried row indices. A dynamic increment
+// can move a whole tile past the last row, so the load must consume the mask.
+// MASK-LABEL: tt.func public @loop_row_bounds
+// MASK: %[[VALID:.*]] = tt.broadcast {{.*}} : tensor<4x1xi1> -> tensor<4x8xi1>
+// MASK: tt.load %{{.*}}, %[[VALID]], %{{.*}} {MixCompileDiscreteMask}
+// LOWER-LABEL: func.func @loop_row_bounds
+// LOWER: scf.for
+// LOWER: %[[VALID:.*]] = linalg.broadcast ins({{.*}} : tensor<4xi1>)
+// LOWER: func.call @triton_indirect_load({{.*}}%[[VALID]],
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @loop_row_bounds(%x: !tt.ptr<f32>, %out: !tt.ptr<f32>, %n: i32, %advance: i32, %steps: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %rows = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+    %stride = arith.constant dense<8> : tensor<4x1xi32>
+    %limit = tt.splat %n : i32 -> tensor<4x1xi32>
+    %delta = tt.splat %advance : i32 -> tensor<4xi32>
+    %cols = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+    %col = tt.expand_dims %cols {axis = 0 : i32} : tensor<8xi32> -> tensor<1x8xi32>
+    %grid = tt.broadcast %col : tensor<1x8xi32> -> tensor<4x8xi32>
+    %base = tt.splat %x : !tt.ptr<f32> -> tensor<4x8x!tt.ptr<f32>>
+    %zeros = arith.constant dense<0.0> : tensor<4x8xf32>
+    %result:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%r = %rows, %acc = %zeros) -> (tensor<4xi32>, tensor<4x8xf32>) : i32 {
+      %row = tt.expand_dims %r {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
+      %start = arith.muli %row, %stride : tensor<4x1xi32>
+      %offset = tt.broadcast %start : tensor<4x1xi32> -> tensor<4x8xi32>
+      %idx = arith.addi %offset, %grid : tensor<4x8xi32>
+      %ptrs = tt.addptr %base, %idx : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
+      %valid = arith.cmpi slt, %row, %limit : tensor<4x1xi32>
+      %mask = tt.broadcast %valid : tensor<4x1xi1> -> tensor<4x8xi1>
+      %value = tt.load %ptrs, %mask, %zeros : tensor<4x8x!tt.ptr<f32>>
+      %sum = arith.addf %acc, %value : tensor<4x8xf32>
+      %next = arith.addi %r, %delta : tensor<4xi32>
+      scf.yield %next, %sum : tensor<4xi32>, tensor<4x8xf32>
+    }
+    %linear = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+    %dst = tt.splat %out : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>>
+    %ptr = tt.addptr %dst, %linear : tensor<32x!tt.ptr<f32>>, tensor<32xi32>
+    %flat = tt.reshape %result#1 : tensor<4x8xf32> -> tensor<32xf32>
+    tt.store %ptr, %flat : tensor<32x!tt.ptr<f32>>
+    tt.return
+  }
+}

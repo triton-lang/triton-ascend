@@ -201,7 +201,7 @@ struct CanonicalizeLoopPrefixMask : OpRewritePattern<scf::ForOp> {
   }
 };
 
-static bool dependsOnLoopMask(Value mask) {
+static bool dependsOnLoopTensor(Value mask, bool includeIndices) {
   if (!mask)
     return false;
   SmallVector<Value> worklist{mask};
@@ -211,9 +211,11 @@ static bool dependsOnLoopMask(Value mask) {
     if (!visited.insert(value).second)
       continue;
     auto type = dyn_cast<RankedTensorType>(value.getType());
-    bool isMask = type && type.getElementType().isInteger(1);
+    bool relevant =
+        type && (includeIndices ? type.getElementType().isIntOrIndex()
+                                : type.getElementType().isInteger(1));
     if (auto argument = dyn_cast<BlockArgument>(value)) {
-      if (isMask &&
+      if (relevant &&
           isa<LoopLikeOpInterface>(argument.getOwner()->getParentOp()))
         return true;
       continue;
@@ -221,7 +223,7 @@ static bool dependsOnLoopMask(Value mask) {
     Operation *producer = value.getDefiningOp();
     if (!producer)
       continue;
-    if (isMask && isa<LoopLikeOpInterface>(producer))
+    if (relevant && isa<LoopLikeOpInterface>(producer))
       return true;
     llvm::append_range(worklist, producer->getOperands());
     // Follow captured masks through region results, e.g. scf.if yields.
@@ -241,7 +243,7 @@ static void markRuntimeLoopMasks(ModuleOp module) {
       mask = store.getMask();
     else if (auto atomic = dyn_cast<triton::AtomicRMWOp>(op))
       mask = atomic.getMask();
-    if (!dependsOnLoopMask(mask))
+    if (!dependsOnLoopTensor(mask, /*includeIndices=*/false))
       return;
     OpBuilder builder(op);
     MaskState state;
@@ -405,7 +407,10 @@ static bool isAxisDiscreteMask(Value mask, PatternRewriter &rewriter) {
       return false;
     mask = lhsIsContinuous ? andOp.getRhs() : andOp.getLhs();
   }
-  return isa_and_nonnull<triton::BroadcastOp>(mask.getDefiningOp());
+  // A predicate recomputed from loop-carried indices can be the only bound
+  // on a partial tile. Keep it on the load instead of selecting after a copy.
+  return isa_and_nonnull<triton::BroadcastOp>(mask.getDefiningOp()) &&
+         !dependsOnLoopTensor(mask, /*includeIndices=*/true);
 }
 
 static bool isAxisDiscreteMaskLoad(triton::LoadOp op,
